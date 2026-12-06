@@ -1,0 +1,744 @@
+#!/usr/bin/env python3
+"""End-to-end Tier-1 & Taylor-series AD verification CLI for CMAQ-JAX ``12SE1`` bundles.
+
+Verifies mathematical self-consistency across all four CMAQ-JAX automatic
+differentiation modes (``DDM``, ``Adjoint``, ``HDDM``, ``HVP``) against centered
+finite differences (``FD``) on real or synthetic ``12SE1`` hourly bundles in a
+single process (reusing compiled XLA kernels across perturbations):
+
+  1. ``aqchem_smooth_ph`` forward parity check (exact vs. smooth cloud-pH branch).
+  2. 1st-order inner-product identity: ``<grad_adj, v> == ddm_d1`` and
+     ``ddm_d1 == (J(1 + eps*v) - J(1 - eps*v)) / (2*eps)``.
+  3. 2nd-order consistency (when ``--skip-second-order`` is not set):
+     ``<hvp(v), v> == hddm_d2`` and
+     ``hddm_d2 == (d1(1 + eps*v) - d1(1 - eps*v)) / (2*eps)``.
+  4. Optional nonlinear Taylor-series check (``--taylor-deltas=-0.2,-0.5``):
+     compares 1st-order (``DDM``) and 2nd-order (``HDDM``) expansions against
+     brute-force emission perturbation forward runs.
+
+Example usage::
+
+    python scripts/verify_12se1_sensitivities.py \\
+        --bundle-dir ./data/bundle_12se1_48h \\
+        --output-dir ./outputs/verify_ad_2h \\
+        --cache-dir ./outputs/xla_cache \\
+        --start-hour 16 --hours 2 --objective o3_pm25 \\
+        --ctrl-species NO,NO2,SO2,NH3 --fd-eps 1e-4 \\
+        --taylor-deltas=-0.2,-0.5
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+from pathlib import Path
+import time
+from typing import Sequence
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from cmaq_jax.aero import build_aero_mech_map, compute_pm25
+from cmaq_jax.aq_data import build_aq_data_table
+from cmaq_jax.box import CB6r5Model
+from cmaq_jax.config import parse_args_with_config, save_resolved_config
+from cmaq_jax.driver_3d import (
+    Grid3D,
+    HourlyStepOutput,
+    Met3D,
+    State3D,
+    _normalize_state3d,
+    run_3d_hour,
+    run_hourly_adjoint,
+    run_hourly_hvp,
+)
+from cmaq_jax.io_cmaq import HourlyBundleLoader, load_bundle_mech_name, load_init_state_bundle
+from cmaq_jax.mechanisms import (
+    DEFAULT_MECHANISM,
+    SUPPORTED_MECHANISMS,
+    get_mechanism_spec,
+    normalize_mechanism_name,
+)
+from cmaq_jax.phot_data import load_csqy_data, load_optics_data
+from cmaq_jax.solvers.ros3 import ROS3Config
+
+
+def _peak_vram_gb() -> float | None:
+    try:
+        dev = jax.devices()[0]
+        if dev.platform == "cpu":
+            return None
+        stats = dev.memory_stats()
+        if stats and "peak_bytes_in_use" in stats:
+            return float(stats["peak_bytes_in_use"]) / 1.0e9
+    except Exception:
+        pass
+    return None
+
+
+def _rel_diff(a: float, b: float) -> float:
+    denom = max(abs(a), abs(b), 1.0e-30)
+    return abs(a - b) / denom
+
+
+def _scale_met_emissions(
+    met: Met3D,
+    scale: jax.Array,
+    ctrl_gas_idx: Sequence[int],
+    ctrl_nr_idx: Sequence[int],
+) -> Met3D:
+    """Scale selected gas/NR emission species by ``scale: (n_ctrl,)`` ``[dimensionless]``."""
+    emis = met.emis
+    nr_emis = met.nr_emis
+    for k, (gi, ni) in enumerate(zip(ctrl_gas_idx, ctrl_nr_idx)):
+        s_k = scale[..., k]
+        if gi >= 0:
+            emis = emis.at[..., gi].multiply(s_k)
+        if ni >= 0 and nr_emis is not None:
+            nr_emis = nr_emis.at[..., ni].multiply(s_k)
+    return dataclasses.replace(met, emis=emis, nr_emis=nr_emis)
+
+
+def _zero_jvp_tangent(tree):
+    return jax.tree_util.tree_map(
+        lambda x: jnp.zeros_like(x)
+        if jnp.issubdtype(jnp.asarray(x).dtype, jnp.floating)
+        else np.zeros(jnp.asarray(x).shape, dtype=jax.dtypes.float0),
+        tree,
+    )
+
+
+def _build_receptor_mask(
+    ny: int,
+    nx: int,
+    receptor_y: int | None,
+    receptor_x: int | None,
+    receptor_radius: int,
+) -> np.ndarray:
+    """Return normalized 2D surface receptor weights ``(ny, nx)`` summing to 1.0."""
+    if receptor_y is None and receptor_x is None:
+        return np.full((ny, nx), 1.0 / float(ny * nx), dtype=np.float64)
+    if receptor_y is None or receptor_x is None:
+        raise ValueError("Specify both --receptor-y and --receptor-x together.")
+    y0 = max(0, receptor_y - receptor_radius)
+    y1 = min(ny, receptor_y + receptor_radius + 1)
+    x0 = max(0, receptor_x - receptor_radius)
+    x1 = min(nx, receptor_x + receptor_radius + 1)
+    mask = np.zeros((ny, nx), dtype=np.float64)
+    mask[y0:y1, x0:x1] = 1.0 / float((y1 - y0) * (x1 - x0))
+    return mask
+
+
+def _compute_objective(
+    hr_out: HourlyStepOutput,
+    *,
+    objective: str,
+    o3_idx: int,
+    aero_table,
+    receptor_mask: jax.Array,
+) -> jax.Array:
+    """Scalar surface objective ``()``: ``o3`` ``[ppbV]``, ``pm25`` ``[ug m^-3]``, or sum."""
+    o3_sfc = jnp.sum(hr_out.aconc[0, :, :, o3_idx] * receptor_mask) * 1.0e3
+    if hr_out.aero_aconc is not None:
+        aero_sfc = jax.tree_util.tree_map(lambda x: x[0], hr_out.aero_aconc)
+        pm25_sfc = jnp.sum(compute_pm25(aero_table, aero_sfc) * receptor_mask)
+    else:
+        pm25_sfc = jnp.asarray(0.0, dtype=jnp.float64)
+    if objective == "o3":
+        return o3_sfc
+    if objective == "pm25":
+        return pm25_sfc
+    return o3_sfc + pm25_sfc
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Verify CMAQ-JAX 1st/2nd-order AD self-consistency and FD parity on a 12SE1 bundle."
+    )
+    p.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Optional YAML or JSON configuration file (CLI flags override config values).",
+    )
+    p.add_argument("--bundle-dir", type=Path, default=None, help="Preprocessed hourly .npz bundle directory.")
+    p.add_argument("--output-dir", type=Path, default=None, help="Output directory for sensitivity_verification.json.")
+    p.add_argument("--cache-dir", type=Path, default=None, help="Optional persistent XLA compilation cache directory.")
+    p.add_argument(
+        "--mech",
+        type=str,
+        default=None,
+        choices=SUPPORTED_MECHANISMS,
+        help=f"Chemical mechanism (auto-detected from bundle grid.npz if omitted; default fallback: {DEFAULT_MECHANISM}).",
+    )
+    p.add_argument("--resume-from", type=Path, default=None, help="Optional float64 restart checkpoint for --start-hour.")
+    p.add_argument("--start-hour", type=int, default=0, help="Starting hourly bundle index (default: 0).")
+    p.add_argument("--hours", type=int, default=2, help="Number of hours to verify (default: 2).")
+    p.add_argument("--dt-sec", type=float, default=300.0, help="Sync step [s] (default: 300.0).")
+    p.add_argument("--steps-per-hour", type=int, default=12, help="Sync steps per hour (default: 12).")
+    p.add_argument("--chem-chunk-size", type=int, default=2048, help="Cell chunk size for chem_3d_step (default: 2048).")
+    p.add_argument("--aero-chunk-z", type=int, default=1, help="Vertical layer chunk size for aero_3d_step (default: 1).")
+    p.add_argument("--phot-chunk-y", type=int, default=16, help="Row chunk size for phot_3d_step (default: 16).")
+    p.add_argument("--cld-chunk-y", type=int, default=16, help="Row chunk size for cldproc_3d_step (default: 16).")
+    p.add_argument("--cld-res-batch-size", type=int, default=None, help="Optional active-cell batch size for RESCLD.")
+    p.add_argument("--cld-conv-batch-size", type=int, default=None, help="Optional active-column batch size for CONVCLD_ACM.")
+    p.add_argument("--aqchem-max-substeps", type=int, default=256, help="Bounded I20C substep budget in aqchem.")
+    p.add_argument("--rtol", type=float, default=1.0e-3, help="ROS3 relative tolerance.")
+    p.add_argument("--atol", type=float, default=1.0e-7, help="ROS3 absolute tolerance.")
+    p.add_argument("--ros3-max-steps", type=int, default=32, help="ROS3 max substeps.")
+    p.add_argument("--vdiff-n-substeps", type=int, default=None, help="Optional fixed static VDIFF substeps.")
+    p.add_argument("--hadv-n-substeps", type=int, default=None, help="Optional fixed static HADV substeps.")
+    p.add_argument("--hdiff-n-substeps", type=int, default=None, help="Optional fixed static HDIFF substeps.")
+    p.add_argument("--grav-setl-max-substeps", type=int, default=11, help="Bounded GRAV_SETL CFL substep budget (default: 11).")
+    p.add_argument("--grav-setl-n-substeps", type=int, default=None, help="Optional fixed static GRAV_SETL substeps.")
+    p.add_argument("--volinorg-n-substeps", type=int, default=None, help="Optional fixed static VOLINORG substeps.")
+    p.add_argument("--disable-aero", action="store_true", help="Disable AERO7 aerosol physics.")
+    p.add_argument("--disable-grav-setl", action="store_true", help="Disable aerosol gravitational settling (CTM_GRAV_SETL).")
+    p.add_argument("--disable-pvo3", action="store_true", help="Disable upper-tropospheric PV O3 scaling even when bundle contains PV.")
+    p.add_argument("--disable-cldproc", action="store_true", help="Disable inline CLDPROC/AQCHEM.")
+    p.add_argument(
+        "--disable-phot-cloud-optics",
+        action="store_true",
+        help="Disable CMAQ v6.0 PHOT QR/QS/QG aggregate optics, CAL_CFRAC_3D, and USE_ACM_CLOUD coupling.",
+    )
+    p.add_argument(
+        "--disable-phot-acm-cloud",
+        action="store_true",
+        help="Disable 2-pass subgrid USE_ACM_CLOUD convective attenuation inside PHOT while keeping QR/QS/QG & CAL_CFRAC_3D.",
+    )
+    p.add_argument(
+        "--disable-online-aero-depv",
+        action="store_true",
+        help="Disable online STAGE aero_depv_E20 even when bundle contains stage_aero_met.",
+    )
+    p.add_argument(
+        "--disable-abflux",
+        action="store_true",
+        help="Disable STAGE EPIC NH3 bidirectional exchange even when bundle contains abflux_state/stage_bidi_met.",
+    )
+    p.add_argument(
+        "--cmaq-m8-compat",
+        action="store_true",
+        help=(
+            "Enable opt-in CMAQ v6.0 CALCM8 marine-nitrate compatibility mode in ISORROPIA II "
+            "(default: exact simultaneous equilibrium)."
+        ),
+    )
+    p.add_argument(
+        "--enable-sfc-hono",
+        action="store_true",
+        help="Enable CMAQ v6.0 CTM_SFC_HONO coupled surface heterogeneous 2 NO2 -> HONO + HNO3 reaction in VDIFF (default: False).",
+    )
+    p.add_argument("--objective", type=str, choices=("o3_pm25", "o3", "pm25"), default="o3_pm25")
+    p.add_argument("--ctrl-species", type=str, default="NO,NO2,SO2,NH3", help="Comma-separated control species.")
+    p.add_argument("--receptor-y", type=int, default=None)
+    p.add_argument("--receptor-x", type=int, default=None)
+    p.add_argument("--receptor-radius", type=int, default=0)
+    p.add_argument("--fd-eps", type=float, default=1.0e-4, help="Centered FD perturbation step size (default: 1e-4).")
+    p.add_argument("--skip-second-order", action="store_true", help="Skip HDDM/HVP/FD-2nd-order checks.")
+    p.add_argument(
+        "--taylor-deltas",
+        type=str,
+        default="",
+        help="Optional comma-separated finite emission deltas for Taylor check (e.g. '-0.2,-0.5').",
+    )
+    p.add_argument("--no-prefetch", action="store_true")
+    p.add_argument("--no-checkpoint-chunks", action="store_true")
+    p.add_argument("--no-checkpoint-operators", action="store_true")
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> dict[str, object]:
+    args = parse_args_with_config(
+        build_arg_parser(),
+        argv,
+        section="verify",
+        required_fields=("bundle_dir", "output_dir"),
+    )
+    jax.config.update("jax_enable_x64", True)
+    if args.cache_dir is not None:
+        args.cache_dir.mkdir(parents=True, exist_ok=True)
+        jax.config.update("jax_compilation_cache_dir", str(args.cache_dir))
+
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    save_resolved_config(out_dir, section="verify", args=args)
+
+    bundle_mech = load_bundle_mech_name(args.bundle_dir)
+    if args.mech is not None and bundle_mech is not None:
+        if normalize_mechanism_name(args.mech) != normalize_mechanism_name(bundle_mech):
+            raise ValueError(
+                f"Mechanism mismatch: requested --mech={args.mech!r} but bundle "
+                f"{args.bundle_dir} was preprocessed for {bundle_mech!r}."
+            )
+    resolved_mech_name = args.mech or bundle_mech or DEFAULT_MECHANISM
+    mech_spec = get_mechanism_spec(resolved_mech_name)
+
+    model = CB6r5Model.from_mechanism(mech_spec.name)
+    aero_map = build_aero_mech_map(model.mech, mech_name=mech_spec.name)
+    aero_table = aero_map.aero_table
+    aq_table = build_aq_data_table(
+        gc_nml_path=mech_spec.gc_nml_path,
+        ae_nml_path=mech_spec.ae_nml_path,
+        nr_nml_path=mech_spec.nr_nml_path,
+        aero_table=aero_table,
+        gc_species_override=model.mech.species,
+        nr_species_override=aero_map.nr_names,
+    )
+    phot_table = load_csqy_data(model.mech, path=mech_spec.csqy_path)
+    optics_table = load_optics_data()
+
+    spc = model.mech.species_index
+    o3_idx = spc["O3"]
+    no2_idx = spc["NO2"]
+    hono_idx = spc.get("HONO")
+    hno3_idx = spc.get("HNO3")
+
+    loader = HourlyBundleLoader(
+        args.bundle_dir, n_spc=model.mech.n_species, prefetch=(not args.no_prefetch)
+    )
+    grid: Grid3D = loader.grid
+    state0 = (
+        load_init_state_bundle(args.resume_from)[0]
+        if args.resume_from is not None
+        else loader.init_state
+    )
+    if args.disable_aero:
+        state0 = dataclasses.replace(state0, aero=None, nr_conc=None, aero_ddep=None, nr_ddep=None)
+
+    n_avail = len(loader)
+    n_hours = min(args.hours, n_avail - args.start_hour)
+    if n_hours <= 0:
+        raise ValueError("Requested start_hour/hours leaves 0 runnable hours.")
+
+    nz, ny, nx, _ = state0.conc.shape
+    n_cells = nz * ny * nx
+    chem_chunk = min(args.chem_chunk_size, n_cells) if args.chem_chunk_size > 0 else None
+    aero_chunk = min(args.aero_chunk_z, nz) if args.aero_chunk_z > 0 else None
+    phot_chunk = min(args.phot_chunk_y, ny) if args.phot_chunk_y > 0 else None
+    cld_chunk = min(args.cld_chunk_y, ny) if args.cld_chunk_y > 0 else None
+    ckpt_chunks = not args.no_checkpoint_chunks
+    ckpt_ops = not args.no_checkpoint_operators
+    ros3_cfg = ROS3Config(rtol=args.rtol, atol=args.atol, max_steps=args.ros3_max_steps)
+
+    aero_enabled = (not args.disable_aero) and (state0.aero is not None)
+    grav_setl_enabled = aero_enabled and (not args.disable_grav_setl)
+    met_peek = loader.load_hour(args.start_hour)
+    cldproc_enabled = (not args.disable_cldproc) and (met_peek.cloud_met is not None)
+    phot_cloud_optics_enabled = (
+        (not args.disable_phot_cloud_optics)
+        and (met_peek.phot_met is not None)
+        and (met_peek.cloud_met is not None)
+    )
+    phot_use_acm_cloud = phot_cloud_optics_enabled and (not args.disable_phot_acm_cloud)
+    online_aero_depv_enabled = (
+        aero_enabled
+        and (not args.disable_online_aero_depv)
+        and (met_peek.stage_aero_met is not None)
+    )
+    abflux_enabled = (
+        aero_enabled
+        and (not args.disable_abflux)
+        and (not args.disable_online_aero_depv)
+        and (state0.abflux_state is not None)
+        and (met_peek.stage_bidi_met is not None)
+        and (met_peek.stage_aero_met is not None)
+    )
+    pvo3_enabled = (
+        (not args.disable_pvo3)
+        and (met_peek.pv is not None)
+        and (met_peek.pvo3_lat is not None)
+        and (met_peek.pvo3_gc is not None)
+    )
+    sfc_hono_enabled = bool(args.enable_sfc_hono)
+    if sfc_hono_enabled:
+        if hono_idx is None or hno3_idx is None:
+            raise ValueError(
+                f"--enable-sfc-hono requires HONO and HNO3 in mechanism {mech_spec.name!r}."
+            )
+        if grid.purb is None:
+            raise ValueError(
+                "--enable-sfc-hono requires PURB in grid.npz (re-preprocess from GRIDCRO2D with PURB)."
+            )
+        if met_peek.lai is None and met_peek.stage_aero_met is None:
+            raise ValueError(
+                "--enable-sfc-hono requires LAI in hourly met bundles (met.lai or stage_aero_met.lai)."
+            )
+    if (not abflux_enabled) and state0.abflux_state is not None:
+        state0 = dataclasses.replace(state0, abflux_state=None)
+    if cldproc_enabled:
+        state0 = _normalize_state3d(state0, init_wdep=True)
+
+    ctrl_names = [s.strip().upper() for s in args.ctrl_species.split(",") if s.strip()]
+    ctrl_gas_idx = [spc.get(s, -1) for s in ctrl_names]
+    ctrl_nr_idx = [aero_map.nr_index.get(s, -1) for s in ctrl_names]
+    for s, gi, ni in zip(ctrl_names, ctrl_gas_idx, ctrl_nr_idx):
+        if gi < 0 and ni < 0:
+            raise ValueError(f"Control species {s!r} not found in gas or NR species.")
+    n_ctrl = len(ctrl_names)
+
+    receptor_mask = jnp.asarray(
+        _build_receptor_mask(ny, nx, args.receptor_y, args.receptor_x, args.receptor_radius),
+        dtype=jnp.float64,
+    )
+    hour_w = 1.0 / float(n_hours)
+    hour_loss_aux = [jnp.asarray(hour_w, dtype=jnp.float64) for _ in range(n_hours)]
+
+    def _load_met_pair(offset: int) -> tuple[Met3D, Met3D]:
+        h = args.start_hour + int(offset)
+        ms = loader.load_hour(h)
+        me = loader.load_hour(h + 1) if (h + 1) < n_avail else ms
+        if (not cldproc_enabled) and (not phot_cloud_optics_enabled):
+            if ms.cloud_met is not None:
+                ms = dataclasses.replace(ms, cloud_met=None)
+            if me.cloud_met is not None:
+                me = dataclasses.replace(me, cloud_met=None)
+        if not online_aero_depv_enabled:
+            if ms.stage_aero_met is not None:
+                if sfc_hono_enabled and ms.lai is None:
+                    ms = dataclasses.replace(ms, lai=ms.stage_aero_met.lai)
+                ms = dataclasses.replace(ms, stage_aero_met=None)
+            if me.stage_aero_met is not None:
+                if sfc_hono_enabled and me.lai is None:
+                    me = dataclasses.replace(me, lai=me.stage_aero_met.lai)
+                me = dataclasses.replace(me, stage_aero_met=None)
+        if not abflux_enabled:
+            if ms.stage_bidi_met is not None:
+                ms = dataclasses.replace(ms, stage_bidi_met=None)
+            if me.stage_bidi_met is not None:
+                me = dataclasses.replace(me, stage_bidi_met=None)
+        if not pvo3_enabled:
+            if ms.pv is not None or ms.pvo3_lat is not None or ms.pvo3_gc is not None:
+                ms = dataclasses.replace(ms, pv=None, pvo3_lat=None, pvo3_gc=None)
+            if me.pv is not None or me.pvo3_lat is not None or me.pvo3_gc is not None:
+                me = dataclasses.replace(me, pv=None, pvo3_lat=None, pvo3_gc=None)
+        return ms, me
+
+    def _make_hour_fn(smooth_ph: bool):
+        def _hour_step_ctrl(st: State3D, scale: jax.Array, static_pair: tuple[Met3D, Met3D]) -> HourlyStepOutput:
+            ms, me = static_pair
+            ms_s = _scale_met_emissions(ms, scale, ctrl_gas_idx, ctrl_nr_idx)
+            me_s = _scale_met_emissions(me, scale, ctrl_gas_idx, ctrl_nr_idx)
+            return run_3d_hour(
+                model.rtab,
+                model.ktab,
+                st,
+                ms_s,
+                grid,
+                met_end=me_s,
+                n_steps=args.steps_per_hour,
+                dt_sec=args.dt_sec,
+                ros3_config=ros3_cfg,
+                sparse_pattern=model.sparse_lu,
+                chem_chunk_size=chem_chunk,
+                chem_checkpoint_chunks=ckpt_chunks,
+                checkpoint_operators=ckpt_ops,
+                vdiff_n_substeps=args.vdiff_n_substeps,
+                hadv_n_substeps=args.hadv_n_substeps,
+                hdiff_n_substeps=args.hdiff_n_substeps,
+                aero_map=aero_map if aero_enabled else None,
+                enable_aero=aero_enabled,
+                aero_chunk_z=aero_chunk,
+                aero_checkpoint_chunks=ckpt_chunks,
+                volinorg_n_substeps=args.volinorg_n_substeps,
+                cmaq_m8_compat=args.cmaq_m8_compat,
+                enable_grav_setl=grav_setl_enabled,
+                grav_setl_max_substeps=args.grav_setl_max_substeps,
+                grav_setl_n_substeps=args.grav_setl_n_substeps,
+                enable_pvo3=pvo3_enabled,
+                enable_sfc_hono=sfc_hono_enabled,
+                hono_idx=hono_idx,
+                hno3_idx=hno3_idx,
+                phot_table=phot_table,
+                optics_table=optics_table,
+                o3_idx=o3_idx,
+                no2_idx=no2_idx,
+                enable_inline_phot=(ms.phot_met is not None),
+                enable_phot_cloud_optics=phot_cloud_optics_enabled,
+                phot_use_acm_cloud=phot_use_acm_cloud,
+                phot_chunk_y=phot_chunk,
+                phot_checkpoint_chunks=ckpt_chunks,
+                aq_table=aq_table if cldproc_enabled else None,
+                enable_cldproc=cldproc_enabled,
+                cld_chunk_y=cld_chunk,
+                cld_checkpoint_chunks=ckpt_chunks,
+                cld_res_batch_size=args.cld_res_batch_size,
+                cld_conv_batch_size=args.cld_conv_batch_size,
+                aqchem_max_substeps=args.aqchem_max_substeps,
+                aqchem_smooth_ph=smooth_ph,
+            )
+        return _hour_step_ctrl
+
+    step_smooth = _make_hour_fn(smooth_ph=True)
+    step_exact = _make_hour_fn(smooth_ph=False)
+
+    def _hour_loss(hr_out: HourlyStepOutput, weight: jax.Array) -> jax.Array:
+        return weight * _compute_objective(
+            hr_out,
+            objective=args.objective,
+            o3_idx=o3_idx,
+            aero_table=aero_table,
+            receptor_mask=receptor_mask,
+        )
+
+    @jax.jit
+    def _fwd_hour_smooth(st, u, ms, me, w):
+        hr = step_smooth(st, u, (ms, me))
+        return hr.state_end, _hour_loss(hr, w)
+
+    @jax.jit
+    def _fwd_hour_exact(st, u, ms, me, w):
+        hr = step_exact(st, u, (ms, me))
+        return hr.state_end, _hour_loss(hr, w)
+
+    def _eval_forward(scale_val: float, *, exact_ph: bool = False) -> tuple[float, float]:
+        t0 = time.perf_counter()
+        st = state0
+        u = jnp.full((n_ctrl,), scale_val, dtype=jnp.float64)
+        acc = 0.0
+        fn = _fwd_hour_exact if exact_ph else _fwd_hour_smooth
+        for offset in range(n_hours):
+            ms, me = _load_met_pair(offset)
+            st, v = fn(st, u, ms, me, hour_loss_aux[offset])
+            jax.block_until_ready(v)
+            acc += float(v)
+        return acc, time.perf_counter() - t0
+
+    @jax.jit
+    def _ddm_hour(st, st_dot, u, u_dot, ms, me, w):
+        def _f(s_in, u_in):
+            hr = step_smooth(s_in, u_in, (ms, me))
+            return hr.state_end, _hour_loss(hr, w)
+        return jax.jvp(_f, (st, u), (st_dot, u_dot))
+
+    def _eval_ddm(scale_val: float) -> tuple[float, float, float]:
+        t0 = time.perf_counter()
+        st = state0
+        st_dot = _zero_jvp_tangent(state0)
+        u = jnp.full((n_ctrl,), scale_val, dtype=jnp.float64)
+        u_dot = jnp.ones((n_ctrl,), dtype=jnp.float64)
+        loss_acc = 0.0
+        d1_acc = 0.0
+        for offset in range(n_hours):
+            ms, me = _load_met_pair(offset)
+            (st, v), (st_dot, v_dot) = _ddm_hour(st, st_dot, u, u_dot, ms, me, hour_loss_aux[offset])
+            jax.block_until_ready(v_dot)
+            loss_acc += float(v)
+            d1_acc += float(v_dot)
+        return loss_acc, d1_acc, time.perf_counter() - t0
+
+    print(
+        f"=== CMAQ-JAX Sensitivity Verification ({n_hours}h from h={args.start_hour}, "
+        f"grid=({nz},{ny},{nx}), aero={aero_enabled}, grav_setl={grav_setl_enabled}, "
+        f"cldproc={cldproc_enabled}, phot_cld={phot_cloud_optics_enabled}[acm={phot_use_acm_cloud}], "
+        f"online_aero_depv={online_aero_depv_enabled}, abflux={abflux_enabled}, "
+        f"pvo3={pvo3_enabled}, sfc_hono={sfc_hono_enabled}) ===",
+        flush=True,
+    )
+
+    # 1. Forward baseline & smooth-pH audit
+    loss_smooth, t_fwd = _eval_forward(1.0, exact_ph=False)
+    smooth_ph_check: dict[str, float] | None = None
+    if cldproc_enabled:
+        loss_exact, _ = _eval_forward(1.0, exact_ph=True)
+        smooth_ph_check = {
+            "loss_exact_ph": loss_exact,
+            "loss_smooth_ph": loss_smooth,
+            "rel_diff": _rel_diff(loss_exact, loss_smooth),
+        }
+        print(
+            f"[smooth_ph] exact={loss_exact:.6f} | smooth={loss_smooth:.6f} | "
+            f"rel_diff={smooth_ph_check['rel_diff']:.3e}",
+            flush=True,
+        )
+
+    # 2. Centered FD 1st-order derivative along direction v = 1
+    eps = float(args.fd_eps)
+    loss_p, _ = _eval_forward(1.0 + eps, exact_ph=False)
+    loss_m, _ = _eval_forward(1.0 - eps, exact_ph=False)
+    fd_d1 = (loss_p - loss_m) / (2.0 * eps)
+
+    # 3. 1st-order DDM (jax.jvp)
+    loss_ddm, ddm_d1, t_ddm = _eval_ddm(1.0)
+
+    # 4. 1st-order Adjoint (run_hourly_adjoint)
+    t0 = time.perf_counter()
+    hour_controls = [jnp.ones((n_ctrl,), dtype=jnp.float64) for _ in range(n_hours)]
+    adj_res = run_hourly_adjoint(
+        step_smooth,
+        state0,
+        hour_controls,
+        n_hours,
+        hour_static=_load_met_pair,
+        hour_loss_fn=_hour_loss,
+        hour_loss_aux=hour_loss_aux,
+        init_wdep=cldproc_enabled,
+    )
+    jax.block_until_ready(adj_res.loss)
+    t_adj = time.perf_counter() - t0
+    adj_by_spc = np.sum(
+        np.stack([np.asarray(g, dtype=np.float64) for g in adj_res.hour_grads], axis=0), axis=0
+    )
+    adj_d1 = float(np.sum(adj_by_spc))
+
+    first_order = {
+        "loss": loss_smooth,
+        "ddm_d1": ddm_d1,
+        "adj_d1": adj_d1,
+        "fd_d1": fd_d1,
+        "adj_by_species": {s: float(g) for s, g in zip(ctrl_names, adj_by_spc)},
+        "rel_diff_ddm_adj": _rel_diff(ddm_d1, adj_d1),
+        "rel_diff_ddm_fd": _rel_diff(ddm_d1, fd_d1),
+        "rel_diff_adj_fd": _rel_diff(adj_d1, fd_d1),
+    }
+    print(
+        f"[1st-order] DDM={ddm_d1:+.8e} | ADJ={adj_d1:+.8e} | FD={fd_d1:+.8e} | "
+        f"rel(DDM,ADJ)={first_order['rel_diff_ddm_adj']:.3e} | "
+        f"rel(DDM,FD)={first_order['rel_diff_ddm_fd']:.3e}",
+        flush=True,
+    )
+
+    timings: dict[str, float] = {"forward_s": t_fwd, "ddm_s": t_ddm, "adjoint_s": t_adj}
+
+    # 5. 2nd-order HDDM, HVP, and centered FD of DDM
+    second_order: dict[str, object] | None = None
+    hddm_d2: float | None = None
+    if not args.skip_second_order:
+        @jax.jit
+        def _hddm_hour(st, st_d1, st_d2, st_d12, u, u_d1, ms, me, w):
+            def _f(s_in, u_in):
+                hr = step_smooth(s_in, u_in, (ms, me))
+                return hr.state_end, _hour_loss(hr, w)
+
+            def _jvp1(s_in, s_t, u_in, u_t):
+                return jax.jvp(_f, (s_in, u_in), (s_t, u_t))
+
+            return jax.jvp(
+                _jvp1,
+                (st, st_d1, u, u_d1),
+                (st_d2, st_d12, u_d1, jnp.zeros_like(u_d1)),
+            )
+
+        t0 = time.perf_counter()
+        zero_st = _zero_jvp_tangent(state0)
+        st, st_d1, st_d2, st_d12 = state0, zero_st, zero_st, zero_st
+        u_one = jnp.ones((n_ctrl,), dtype=jnp.float64)
+        d2_acc = 0.0
+        for offset in range(n_hours):
+            ms, me = _load_met_pair(offset)
+            ((st, _), (st_d1, _)), ((st_d2, _), (st_d12, v_d2)) = _hddm_hour(
+                st, st_d1, st_d2, st_d12, u_one, u_one, ms, me, hour_loss_aux[offset]
+            )
+            jax.block_until_ready(v_d2)
+            d2_acc += float(v_d2)
+        t_hddm = time.perf_counter() - t0
+        hddm_d2 = d2_acc
+
+        t0 = time.perf_counter()
+        zero_state_typed = jax.tree_util.tree_map(jnp.zeros_like, state0)
+        hour_tangents = [jnp.ones((n_ctrl,), dtype=jnp.float64) for _ in range(n_hours)]
+        hvp_res = run_hourly_hvp(
+            step_smooth,
+            state0,
+            zero_state_typed,
+            hour_controls,
+            hour_tangents,
+            n_hours,
+            hour_static=_load_met_pair,
+            hour_loss_fn=_hour_loss,
+            hour_loss_aux=hour_loss_aux,
+            init_wdep=cldproc_enabled,
+        )
+        jax.block_until_ready(hvp_res.loss_dot)
+        t_hvp = time.perf_counter() - t0
+        hvp_by_spc = np.sum(
+            np.stack([np.asarray(h, dtype=np.float64) for h in hvp_res.hour_hvps], axis=0), axis=0
+        )
+        hvp_d2 = float(np.sum(hvp_by_spc))
+
+        # Centered FD of 1st-order DDM
+        _, d1_p, _ = _eval_ddm(1.0 + eps)
+        _, d1_m, _ = _eval_ddm(1.0 - eps)
+        fd_d2 = (d1_p - d1_m) / (2.0 * eps)
+
+        timings["hddm_s"] = t_hddm
+        timings["hvp_s"] = t_hvp
+        second_order = {
+            "hddm_d2": hddm_d2,
+            "hvp_d2": hvp_d2,
+            "fd_d2": fd_d2,
+            "hvp_by_species": {s: float(h) for s, h in zip(ctrl_names, hvp_by_spc)},
+            "rel_diff_hddm_hvp": _rel_diff(hddm_d2, hvp_d2),
+            "rel_diff_hddm_fd": _rel_diff(hddm_d2, fd_d2),
+            "rel_diff_hvp_fd": _rel_diff(hvp_d2, fd_d2),
+        }
+        print(
+            f"[2nd-order] HDDM={hddm_d2:+.8e} | HVP={hvp_d2:+.8e} | FD(DDM)={fd_d2:+.8e} | "
+            f"rel(HDDM,HVP)={second_order['rel_diff_hddm_hvp']:.3e} | "
+            f"rel(HDDM,FD)={second_order['rel_diff_hddm_fd']:.3e}",
+            flush=True,
+        )
+
+    # 6. Optional Taylor-series nonlinear check vs. brute-force forward perturbations
+    taylor_checks: list[dict[str, float]] = []
+    if args.taylor_deltas.strip():
+        for tok in args.taylor_deltas.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            delta = float(tok)
+            loss_pert, _ = _eval_forward(1.0 + delta, exact_ph=False)
+            actual_dj = loss_pert - loss_smooth
+            lin_dj = ddm_d1 * delta
+            quad_dj = lin_dj + (0.5 * hddm_d2 * delta * delta if hddm_d2 is not None else 0.0)
+            entry = {
+                "delta": delta,
+                "actual_delta_J": actual_dj,
+                "linear_ddm_delta_J": lin_dj,
+                "quad_hddm_delta_J": quad_dj,
+                "linear_abs_err": abs(lin_dj - actual_dj),
+                "quad_abs_err": abs(quad_dj - actual_dj),
+            }
+            taylor_checks.append(entry)
+            print(
+                f"[Taylor delta={delta:+.2f}] actual={actual_dj:+.6f} | "
+                f"DDM={lin_dj:+.6f} (err={entry['linear_abs_err']:.2e}) | "
+                f"HDDM={quad_dj:+.6f} (err={entry['quad_abs_err']:.2e})",
+                flush=True,
+            )
+
+    summary: dict[str, object] = {
+        "device": str(jax.devices()[0]),
+        "grid_shape": [nz, ny, nx],
+        "start_hour": args.start_hour,
+        "n_hours": n_hours,
+        "objective": args.objective,
+        "ctrl_species": ctrl_names,
+        "aero_enabled": aero_enabled,
+        "grav_setl_enabled": grav_setl_enabled,
+        "cldproc_enabled": cldproc_enabled,
+        "phot_cloud_optics_enabled": phot_cloud_optics_enabled,
+        "phot_use_acm_cloud": phot_use_acm_cloud,
+        "online_aero_depv_enabled": online_aero_depv_enabled,
+        "abflux_enabled": abflux_enabled,
+        "pvo3_enabled": pvo3_enabled,
+        "sfc_hono_enabled": sfc_hono_enabled,
+        "cmaq_m8_compat": bool(args.cmaq_m8_compat),
+        "fd_eps": eps,
+        "smooth_ph_check": smooth_ph_check,
+        "first_order": first_order,
+        "second_order": second_order,
+        "taylor_checks": taylor_checks,
+        "timings": timings,
+        "peak_vram_gb": _peak_vram_gb(),
+    }
+    out_json = out_dir / "sensitivity_verification.json"
+    out_json.write_text(json.dumps(summary, indent=2))
+    print(f"\nSaved sensitivity verification summary -> {out_json}", flush=True)
+    return summary
+
+
+if __name__ == "__main__":
+    main()

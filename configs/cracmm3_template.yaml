@@ -1,0 +1,96 @@
+# =============================================================================
+# CMAQ-JAX Unified Case Configuration — CRACMM3 Template (also supports cracmm2)
+# =============================================================================
+# Select the chemical mechanism once under `shared.mech`:
+#   - cb6r5_ae7_aq  (155 gas/het, 361 rxns, 56 AE, 11 NR)
+#   - cracmm2       (189 gas/het, 531 rxns, 53 AE,  5 NR incl. HCL & non-reactive SVOCs)
+#   - cracmm3       (213 gas/het, 614 rxns, 56 AE,  5 NR incl. non-reactive SVOCs)
+#
+# Usage:
+#   1. Preprocess (CPU): python scripts/preprocess_12se1.py --config configs/cracmm3_template.yaml
+#   2. Simulate   (GPU): python scripts/run_12se1_gpu.py    --config configs/cracmm3_template.yaml
+#   3. Verify AD  (GPU): python scripts/verify_12se1_sensitivities.py --config configs/cracmm3_template.yaml
+# =============================================================================
+
+shared:
+  mech: cracmm3                      # cb6r5_ae7_aq | cracmm2 | cracmm3
+  bundle_dir: ./data/bundle_cracmm3
+  cache_dir: ./outputs/xla_cache_cracmm3
+  dates: ["2022-07-01", "2022-07-02"]
+
+preprocess:
+  input_dir: ./data/cracmm3_raw
+  output_dir: ./data/bundle_cracmm3
+  compress: false
+
+  deposition:
+    depv_scheme: stage               # STAGE + Emerson (2020) + *OPERA CRACMM surrogates
+    online_aero_depv: true
+    enable_abflux: true
+    no_bidi_fert_nh3: false
+
+  emissions:
+    disable_beis4: false             # Automatically selects GSPRO profile CRACMM3 (or CRACMM2)
+    disable_soil_no: false
+    disable_pt3d: false
+    pt3d_ipvert: 0
+    disable_ssemis: false
+    disable_ltng: false
+    enable_wbdust: true              # Maps dust POA -> AROCN2OXY2 / AROCN2OXY8
+    disable_brown_veg: false
+    enable_pvo3: true
+    disable_cldproc: false
+
+run:
+  output_dir: ./outputs/fwd_cracmm3
+  mode: forward                      # forward | ddm | adjoint | hddm | hvp
+  start_hour: 0
+  hours: 48
+  dt_sec: 300.0
+  steps_per_hour: 12
+  restart_every: 24
+  resume_from: null
+
+  physics:
+    disable_aero: false
+    disable_grav_setl: false
+    disable_pvo3: false
+    disable_cldproc: false
+    disable_phot_cloud_optics: false
+    disable_phot_acm_cloud: false
+    disable_online_aero_depv: false
+    disable_abflux: false
+    enable_sfc_hono: false
+    cmaq_m8_compat: false
+
+  solver:
+    rtol: 1.0e-3
+    atol: 1.0e-7
+    ros3_max_steps: 32
+    aqchem_max_substeps: 256
+    vdiff_max_substeps: 64
+    hadv_max_substeps: 16
+    hdiff_max_substeps: 32
+    grav_setl_max_substeps: 11
+
+  chunking:
+    chem_chunk_size: 4096
+    aero_chunk_z: 1
+    phot_chunk_y: 16
+    cld_chunk_y: 16
+    no_prefetch: false
+    no_checkpoint_chunks: false
+    no_checkpoint_operators: false
+
+verify:
+  output_dir: ./outputs/verify_ad_cracmm3
+  start_hour: 16
+  hours: 2
+  enable_sfc_hono: false
+  chem_chunk_size: 2048
+  aero_chunk_z: 1
+  objective: o3_pm25
+  ctrl_species: ["NO", "NO2", "SO2", "NH3"]
+  fd_eps: 1.0e-4
+  skip_second_order: false
+  taylor_deltas: [-0.2, -0.5]

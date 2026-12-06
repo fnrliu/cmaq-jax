@@ -1,0 +1,3624 @@
+"""Differentiable, GPU-vectorizable CMAQ ISORROPIA II (metastable Forward & Reverse).
+
+Ports CMAQ v6.0 ISORROPIA II (``isocom.f``, ``isofwd.f``, ``isorev.f``,
+``isrpia.inc``) in metastable mode (``CNTRL(2) = 1``) to float64 JAX:
+
+- **Forward mode** (``isorropia_forward``, ``CNTRL(1) = 0, CNTRL(2) = 1``):
+  Fine-mode total (gas + aerosol) molar inputs ``wi: (..., 8) [mol m^-3]`` ->
+  equilibrium gas ``(NH3, HNO3, HCl)``, aqueous ions ``aerliq: (..., 15)``,
+  insoluble ``CaSO4(s)`` in ``aersld: (..., 19)``, aerosol liquid water
+  ``water [kg H2O m^-3]``, ``H+ [mol m^-3]``, ``pH``, ionic strength
+  ``ionic [mol kg^-1]``, and mean ionic activity coefficients ``gama: (..., 23)``.
+- **Reverse mode** (``isorropia_reverse``, ``CNTRL(1) = 1, CNTRL(2) = 1``):
+  Coarse-mode aerosol-phase molar inputs ``waer: (..., 8) [mol m^-3]`` ->
+  equilibrium gas vapor concentrations ``(NH3, HNO3, HCl) [mol m^-3]``,
+  aqueous ions, ``water [kg H2O m^-3]``, and ``H+ [mol m^-3]``.
+
+Architecture highlights:
+1. **Unified branchless equilibrium in ``y = ln([H+])`` space**: Collapses all
+   20+ legacy Fortran regime subroutines into a single strictly-monotone 1D
+   electroneutrality equation (guaranteed unique global root, exact sigmoid
+   mass conservation, smooth acid/alkaline transition across ``Delta Q = 0``),
+   paired with damped fixed-point warm-start + safeguarded coupled Newton
+   polishing on the full coupled system ``F(x*, theta) = 0``.
+2. **Exact CMAQ thermodynamics**: Exact ``INIT4`` van 't Hoff equilibrium
+   constants, exact ``BLKISO`` 100-point ZSR tables evaluated with C1 monotone
+   PCHIP cubic Hermite interpolation + branchless CMAQ ion pairing, and smooth
+   analytic Kusik-Meissner / Bromley activity coefficients (``KMFUL4`` +
+   ``CALCACT4`` including CMAQ's exact ``F2A``/``F2B`` split and insoluble
+   ``CaSO4(s)`` precipitation).
+3. **Implicit Function Theorem (IFT) AD via ``@jax.custom_jvp``**: Never unrolls
+   solver iterations into ``jax.grad``, ``jax.jvp``, or 2nd-order AD.
+   Differentiates the converged 7D (Forward) or 6D (Reverse) coupled equilibrium
+   residual ``F(x*, theta) = 0`` with row-0 equilibration for O(1) Jacobian
+   conditioning even at the reverse-mode electroneutrality cliff ``Delta Q = 0``.
+4. **GPU vectorization & AD safety**: Fixed-iteration ``jax.lax.fori_loop`` with
+   per-element convergence freezing (zero warp divergence under ``jax.vmap``)
+   and double-``jnp.where`` safeguards on all clamps, roots, logs, and powers.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import partial
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+# ---------------------------------------------------------------------------
+# Fundamental constants & indices (matching CMAQ isrpia.inc / isocom.f)
+# ---------------------------------------------------------------------------
+N_COMP: int = 8  # Na, SO4, NH4, NO3, Cl, Ca, K, Mg
+N_GAS: int = 3  # NH3, HNO3, HCl
+N_IONS: int = 10  # H+, Na+, NH4+, Cl-, SO4--, HSO4-, NO3-, Ca++, K+, Mg++
+N_AERLIQ: int = 15
+N_AERSLD: int = 19
+N_PAIR: int = 23
+
+# Component indices (0-based)
+IDX_NA: int = 0
+IDX_SO4: int = 1
+IDX_NH4: int = 2
+IDX_NO3: int = 3
+IDX_CL: int = 4
+IDX_CA: int = 5
+IDX_K: int = 6
+IDX_MG: int = 7
+
+# Gas constant in CMAQ BLKISO [m^3 atm mol^-1 K^-1]
+R_GAS_ISO: float = 82.0567e-6
+T0_ISO: float = 298.15  # [K]
+LN10: float = float(np.log(10.0))
+
+# Numerical safety bounds
+TINY_ISO: float = 1.0e-20  # [mol m^-3] or [kg m^-3] CMAQ TINY
+W_MIN: float = 1.0e-20  # [kg H2O m^-3] minimum aerosol liquid water
+I_MIN: float = 1.0e-12  # [mol kg^-1] safe ionic strength lower floor for AD
+I_MAX: float = 100.0  # [mol kg^-1] CMAQ CALCACT4 ionic strength upper cap
+LOG10_GAMA_MIN: float = -5.0  # CMAQ CALCACT4 lower cap on log10(gamma)
+LOG10_GAMA_MAX: float = 5.0  # CMAQ CALCACT4 upper cap on log10(gamma)
+RH_ZSR_MIN: float = 0.01  # ZSR table lower RH bound
+RH_ZSR_MAX: float = 1.00  # ZSR table upper RH bound
+RH_EFF_MIN: float = 1.0e-4  # Lower guard for Kw * RH water activity
+
+# Active activity-coefficient indices (0-based in GAMA(1..23)) that appear in
+# metastable equilibrium constants:
+#   4: GAMA(5)  NH4NO3
+#   6: GAMA(7)  2H-SO4
+#   7: GAMA(8)  H-HSO4
+#   9: GAMA(10) HNO3
+#  10: GAMA(11) HCl
+_ACT_GAMA_IDX = np.array([4, 6, 7, 9, 10], dtype=np.int32)
+N_ACT_GAMA: int = 5
+
+# Ion valences for MOLAL(1..10): H+, Na+, NH4+, Cl-, SO4^2-, HSO4-, NO3-, Ca^2+, K+, Mg^2+
+_Z_IONS = jnp.asarray([1.0, 1.0, 1.0, 1.0, 2.0, 1.0, 1.0, 2.0, 1.0, 2.0], dtype=jnp.float64)
+_Z_IONS_SQ = _Z_IONS * _Z_IONS
+
+# Cation & anion valences for CALCACT4 (6 cations x 4 anions)
+# Cations: (H+, Na+, NH4+, Ca2+, K+, Mg2+)
+# Anions:  (Cl-, SO4^2-, HSO4-, NO3-)
+_Z_CAT = jnp.asarray([1.0, 1.0, 1.0, 2.0, 1.0, 2.0], dtype=jnp.float64)
+_Z_ANI = jnp.asarray([1.0, 2.0, 1.0, 1.0], dtype=jnp.float64)
+_Z_CAT_A = _Z_CAT[:3]  # H+, Na+, NH4+
+_Z_CAT_B = _Z_CAT[3:]  # Ca2+, K+, Mg2+
+_Z_SUM_A = _Z_CAT_A[:, None] + _Z_ANI[None, :]  # (3, 4)
+_Z_PROD_A = _Z_CAT_A[:, None] * _Z_ANI[None, :]  # (3, 4)
+_Z_SUM_B = _Z_CAT_B[:, None] + _Z_ANI[None, :]  # (3, 4)
+_Z_PROD_B = _Z_CAT_B[:, None] * _Z_ANI[None, :]  # (3, 4)
+# Mask for CALCACT4 DO 330 loop: skips (Ca2+, HSO4-) and (Mg2+, HSO4-) -> [0, 2] and [2, 2]
+_MASK_B = jnp.asarray(
+    [
+        [1.0, 1.0, 0.0, 1.0],  # Ca2+
+        [1.0, 1.0, 1.0, 1.0],  # K+
+        [1.0, 1.0, 0.0, 1.0],  # Mg2+
+    ],
+    dtype=jnp.float64,
+)
+
+# Kusik-Meissner binary q and z_+*z_- parameters for the 18 primary salts in KMFUL4
+# Order: G01, G02, G03, G04, G05, G06, G07, G08, G10, G11, G15, G16, G17, G19, G20, G21, G22, G23
+_KM_Q = jnp.asarray(
+    [
+        2.230, -0.190, -0.390, -0.250, -1.150, 0.820,
+        -0.100, 8.000, 2.600, 6.000,
+        0.930, 2.400, -0.250, -2.330, 0.920, 0.150, 2.320, 2.900,
+    ],
+    dtype=jnp.float64,
+)
+_KM_ZIP = jnp.asarray(
+    [
+        1.0, 2.0, 1.0, 2.0, 1.0, 1.0,
+        2.0, 1.0, 1.0, 1.0,
+        2.0, 2.0, 2.0, 1.0, 1.0, 4.0, 2.0, 2.0,
+    ],
+    dtype=jnp.float64,
+)
+_KM_B = 0.75 - 0.065 * _KM_Q
+
+# Pair valences ZZ(1..23) from BLKISO
+_ZZ_PAIR = jnp.asarray(
+    [
+        1.0, 2.0, 1.0, 2.0, 1.0, 1.0, 2.0, 1.0, 1.0, 1.0,
+        1.0, 1.0, 2.0, 4.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0,
+        4.0, 2.0, 2.0,
+    ],
+    dtype=jnp.float64,
+)
+
+# ---------------------------------------------------------------------------
+# Exact CMAQ BLKISO ZSR single-solute molality tables [mol kg^-1] on RH=0.01..1.00
+# ---------------------------------------------------------------------------
+_ZSR_RAW: dict[str, tuple[float, ...]] = {
+    "AWAB": (
+        312.84, 312.84, 312.84, 312.84, 312.84, 312.84, 312.84, 312.84, 312.84, 312.84,
+        271.43, 237.19, 208.52, 184.28, 163.64, 145.97, 130.79, 117.72, 106.42, 96.64,
+        88.16, 80.77, 74.33, 68.67, 63.7, 59.3, 55.39, 51.89, 48.76, 45.93,
+        43.38, 41.05, 38.92, 36.97, 35.18, 33.52, 31.98, 30.55, 29.22, 27.98,
+        26.81, 25.71, 24.67, 23.7, 22.77, 21.9, 21.06, 20.27, 19.52, 18.8,
+        18.11, 17.45, 16.82, 16.21, 15.63, 15.07, 14.53, 14.01, 13.51, 13.02,
+        12.56, 12.1, 11.66, 11.24, 10.82, 10.42, 10.04, 9.66, 9.29, 8.93,
+        8.58, 8.24, 7.91, 7.58, 7.26, 6.95, 6.65, 6.35, 6.05, 5.76,
+        5.48, 5.2, 4.92, 4.64, 4.37, 4.09, 3.82, 3.54, 3.27, 2.99,
+        2.7, 2.42, 2.12, 1.83, 1.52, 1.22, 0.9, 0.59, 0.28, 0.1,
+    ),
+    "AWAC": (
+        1209.0, 1209.0, 1209.0, 1209.0, 1209.0, 1209.0, 1209.0, 1209.0, 1209.0, 1209.0,
+        1067.6, 949.27, 848.62, 761.82, 686.04, 619.16, 559.55, 505.92, 457.25, 412.69,
+        371.55, 333.21, 297.13, 262.81, 229.78, 197.59, 165.98, 135.49, 108.57, 88.29,
+        74.4, 64.75, 57.69, 52.25, 47.9, 44.3, 41.27, 38.65, 36.36, 34.34,
+        32.52, 30.88, 29.39, 28.02, 26.76, 25.6, 24.51, 23.5, 22.55, 21.65,
+        20.8, 20.0, 19.24, 18.52, 17.83, 17.17, 16.54, 15.93, 15.35, 14.79,
+        14.25, 13.73, 13.22, 12.73, 12.26, 11.8, 11.35, 10.92, 10.49, 10.08,
+        9.67, 9.28, 8.89, 8.51, 8.14, 7.77, 7.42, 7.06, 6.72, 6.37,
+        6.03, 5.7, 5.37, 5.05, 4.72, 4.4, 4.08, 3.77, 3.45, 3.14,
+        2.82, 2.51, 2.2, 1.89, 1.57, 1.26, 0.94, 0.62, 0.31, 0.1,
+    ),
+    "AWAN": (
+        960.19, 960.19, 960.19, 960.19, 960.19, 960.19, 960.19, 960.19, 960.19, 960.19,
+        853.15, 763.85, 688.2, 623.27, 566.92, 517.54, 473.91, 435.06, 400.26, 368.89,
+        340.48, 314.63, 291.01, 269.36, 249.46, 231.11, 214.17, 198.5, 184.0, 170.58,
+        158.15, 146.66, 136.04, 126.25, 117.24, 108.97, 101.39, 94.45, 88.11, 82.33,
+        77.06, 72.25, 67.85, 63.84, 60.16, 56.78, 53.68, 50.81, 48.17, 45.71,
+        43.43, 41.31, 39.32, 37.46, 35.71, 34.06, 32.5, 31.03, 29.63, 28.3,
+        27.03, 25.82, 24.67, 23.56, 22.49, 21.47, 20.48, 19.53, 18.61, 17.72,
+        16.86, 16.02, 15.2, 14.41, 13.64, 12.89, 12.15, 11.43, 10.73, 10.05,
+        9.38, 8.73, 8.09, 7.47, 6.86, 6.27, 5.7, 5.15, 4.61, 4.09,
+        3.6, 3.12, 2.66, 2.23, 1.81, 1.41, 1.03, 0.67, 0.32, 0.1,
+    ),
+    "AWAS": (
+        187.72, 187.72, 187.72, 187.72, 187.72, 187.72, 187.72, 187.72, 187.72, 187.72,
+        158.13, 134.41, 115.37, 100.1, 87.86, 78.0, 70.0, 63.45, 58.02, 53.46,
+        49.59, 46.26, 43.37, 40.84, 38.59, 36.59, 34.79, 33.16, 31.67, 30.31,
+        29.07, 27.91, 26.84, 25.84, 24.91, 24.03, 23.21, 22.44, 21.7, 21.01,
+        20.34, 19.71, 19.11, 18.54, 17.99, 17.46, 16.95, 16.46, 15.99, 15.54,
+        15.1, 14.67, 14.26, 13.86, 13.47, 13.09, 12.72, 12.36, 12.01, 11.67,
+        11.33, 11.0, 10.68, 10.37, 10.06, 9.75, 9.45, 9.15, 8.86, 8.57,
+        8.29, 8.01, 7.73, 7.45, 7.18, 6.91, 6.64, 6.37, 6.1, 5.83,
+        5.56, 5.29, 5.02, 4.74, 4.47, 4.19, 3.91, 3.63, 3.34, 3.05,
+        2.75, 2.45, 2.14, 1.83, 1.51, 1.19, 0.87, 0.56, 0.26, 0.1,
+    ),
+    "AWCC": (
+        19.9, 19.0, 18.15, 17.35, 16.6, 15.89, 15.22, 14.58, 13.99, 13.43,
+        12.9, 12.41, 11.94, 11.5, 11.09, 10.7, 10.34, 9.99, 9.67, 9.37,
+        9.09, 8.83, 8.57, 8.34, 8.12, 7.91, 7.71, 7.53, 7.35, 7.19,
+        7.03, 6.88, 6.74, 6.6, 6.47, 6.35, 6.23, 6.12, 6.01, 5.9,
+        5.8, 5.7, 5.61, 5.51, 5.42, 5.33, 5.24, 5.16, 5.07, 4.99,
+        4.91, 4.82, 4.74, 4.66, 4.58, 4.5, 4.42, 4.34, 4.26, 4.19,
+        4.11, 4.03, 3.95, 3.87, 3.79, 3.72, 3.64, 3.56, 3.48, 3.41,
+        3.33, 3.25, 3.17, 3.09, 3.01, 2.93, 2.85, 2.76, 2.68, 2.59,
+        2.5, 2.41, 2.32, 2.23, 2.13, 2.03, 1.93, 1.82, 1.71, 1.59,
+        1.47, 1.35, 1.22, 1.07, 0.93, 0.77, 0.61, 0.44, 0.25, 0.1,
+    ),
+    "AWCN": (
+        32.89, 31.46, 30.12, 28.84, 27.64, 26.51, 25.44, 24.44, 23.49, 22.59,
+        21.75, 20.96, 20.22, 19.51, 18.85, 18.23, 17.64, 17.09, 16.56, 16.07,
+        15.61, 15.17, 14.75, 14.36, 13.99, 13.63, 13.3, 12.98, 12.68, 12.39,
+        12.11, 11.84, 11.59, 11.35, 11.11, 10.88, 10.66, 10.45, 10.24, 10.04,
+        9.84, 9.65, 9.46, 9.28, 9.1, 8.92, 8.74, 8.57, 8.4, 8.23,
+        8.06, 7.9, 7.73, 7.57, 7.41, 7.25, 7.1, 6.94, 6.79, 6.63,
+        6.48, 6.33, 6.18, 6.03, 5.89, 5.74, 5.6, 5.46, 5.32, 5.17,
+        5.04, 4.9, 4.76, 4.62, 4.49, 4.35, 4.22, 4.08, 3.94, 3.8,
+        3.66, 3.52, 3.38, 3.23, 3.08, 2.93, 2.77, 2.6, 2.43, 2.25,
+        2.07, 1.87, 1.67, 1.45, 1.22, 0.97, 0.72, 0.44, 0.14, 0.1,
+    ),
+    "AWLC": (
+        125.37, 125.37, 125.37, 125.37, 125.37, 125.37, 125.37, 125.37, 125.37, 125.37,
+        110.1, 97.5, 86.98, 78.08, 70.49, 63.97, 58.33, 53.43, 49.14, 45.36,
+        42.03, 39.07, 36.44, 34.08, 31.97, 30.06, 28.33, 26.76, 25.32, 24.01,
+        22.81, 21.7, 20.67, 19.71, 18.83, 18.0, 17.23, 16.5, 15.82, 15.18,
+        14.58, 14.01, 13.46, 12.95, 12.46, 11.99, 11.55, 11.13, 10.72, 10.33,
+        9.96, 9.6, 9.26, 8.93, 8.61, 8.3, 8.0, 7.72, 7.44, 7.17,
+        6.91, 6.66, 6.42, 6.19, 5.96, 5.74, 5.52, 5.31, 5.11, 4.91,
+        4.71, 4.53, 4.34, 4.16, 3.99, 3.81, 3.64, 3.48, 3.31, 3.15,
+        2.99, 2.84, 2.68, 2.53, 2.37, 2.22, 2.06, 1.91, 1.75, 1.6,
+        1.44, 1.28, 1.12, 0.95, 0.79, 0.62, 0.45, 0.29, 0.14, 0.1,
+    ),
+    "AWMC": (
+        11.24, 10.99, 10.74, 10.5, 10.26, 10.03, 9.81, 9.59, 9.38, 9.18,
+        8.98, 8.79, 8.6, 8.42, 8.25, 8.07, 7.91, 7.75, 7.59, 7.44,
+        7.29, 7.15, 7.01, 6.88, 6.75, 6.62, 6.5, 6.38, 6.27, 6.16,
+        6.05, 5.94, 5.85, 5.75, 5.65, 5.56, 5.47, 5.38, 5.3, 5.22,
+        5.14, 5.06, 4.98, 4.91, 4.84, 4.77, 4.7, 4.63, 4.57, 4.5,
+        4.44, 4.37, 4.31, 4.25, 4.19, 4.13, 4.07, 4.01, 3.95, 3.89,
+        3.83, 3.77, 3.71, 3.65, 3.58, 3.52, 3.46, 3.39, 3.33, 3.26,
+        3.19, 3.12, 3.05, 2.98, 2.9, 2.82, 2.75, 2.67, 2.58, 2.49,
+        2.41, 2.32, 2.22, 2.13, 2.03, 1.92, 1.82, 1.71, 1.6, 1.48,
+        1.36, 1.24, 1.11, 0.98, 0.84, 0.7, 0.56, 0.41, 0.25, 0.1,
+    ),
+    "AWMN": (
+        12.0, 11.84, 11.68, 11.52, 11.36, 11.2, 11.04, 10.88, 10.72, 10.56,
+        10.4, 10.25, 10.09, 9.93, 9.78, 9.63, 9.47, 9.32, 9.17, 9.02,
+        8.87, 8.72, 8.58, 8.43, 8.29, 8.15, 8.01, 7.87, 7.73, 7.59,
+        7.46, 7.33, 7.2, 7.07, 6.94, 6.82, 6.69, 6.57, 6.45, 6.33,
+        6.21, 6.01, 5.98, 5.87, 5.76, 5.65, 5.55, 5.44, 5.34, 5.24,
+        5.14, 5.04, 4.94, 4.84, 4.75, 4.66, 4.56, 4.47, 4.38, 4.29,
+        4.21, 4.12, 4.03, 3.95, 3.86, 3.78, 3.69, 3.61, 3.53, 3.45,
+        3.36, 3.28, 3.19, 3.11, 3.03, 2.94, 2.85, 2.76, 2.67, 2.58,
+        2.49, 2.39, 2.3, 2.2, 2.1, 1.99, 1.88, 1.77, 1.66, 1.54,
+        1.42, 1.29, 1.16, 1.02, 0.88, 0.73, 0.58, 0.42, 0.25, 0.1,
+    ),
+    "AWMS": (
+        0.93, 2.5, 3.94, 5.25, 6.45, 7.54, 8.52, 9.4, 10.19, 10.89,
+        11.5, 12.04, 12.51, 12.9, 13.23, 13.5, 13.72, 13.88, 13.99, 14.07,
+        14.1, 14.09, 14.05, 13.98, 13.88, 13.75, 13.6, 13.43, 13.25, 13.05,
+        12.83, 12.61, 12.37, 12.13, 11.88, 11.63, 11.37, 11.12, 10.86, 10.6,
+        10.35, 10.09, 9.85, 9.6, 9.36, 9.13, 8.9, 8.68, 8.47, 8.26,
+        8.07, 7.87, 7.69, 7.52, 7.35, 7.19, 7.03, 6.89, 6.75, 6.62,
+        6.49, 6.37, 6.26, 6.15, 6.04, 5.94, 5.84, 5.75, 5.65, 5.56,
+        5.47, 5.38, 5.29, 5.2, 5.11, 5.01, 4.92, 4.82, 4.71, 4.6,
+        4.49, 4.36, 4.24, 4.1, 3.96, 3.81, 3.65, 3.48, 3.3, 3.11,
+        2.92, 2.71, 2.49, 2.26, 2.02, 1.76, 1.5, 1.22, 0.94, 0.64,
+    ),
+    "AWPB": (
+        55.99, 55.99, 55.99, 55.99, 55.99, 55.99, 55.99, 55.99, 55.99, 55.99,
+        53.79, 51.81, 49.99, 48.31, 46.75, 45.28, 43.91, 42.62, 41.39, 40.22,
+        39.1, 38.02, 36.99, 36.0, 35.04, 34.11, 33.21, 32.34, 31.49, 30.65,
+        29.84, 29.04, 28.27, 27.5, 26.75, 26.01, 25.29, 24.57, 23.87, 23.17,
+        22.49, 21.81, 21.15, 20.49, 19.84, 19.21, 18.58, 17.97, 17.37, 16.77,
+        16.19, 15.63, 15.08, 14.54, 14.01, 13.51, 13.01, 12.53, 12.07, 11.62,
+        11.19, 10.77, 10.36, 9.97, 9.59, 9.23, 8.87, 8.53, 8.2, 7.88,
+        7.57, 7.27, 6.97, 6.69, 6.41, 6.14, 5.88, 5.62, 5.36, 5.11,
+        4.87, 4.63, 4.39, 4.15, 3.92, 3.68, 3.45, 3.21, 2.98, 2.74,
+        2.49, 2.24, 1.98, 1.72, 1.44, 1.16, 0.87, 0.57, 0.28, 0.1,
+    ),
+    "AWPC": (
+        172.62, 165.75, 159.1, 152.67, 146.46, 140.45, 134.64, 129.03, 123.61, 118.38,
+        113.34, 108.48, 103.79, 99.27, 94.93, 90.74, 86.71, 82.84, 79.11, 75.53,
+        72.09, 68.79, 65.63, 62.59, 59.68, 56.9, 54.23, 51.68, 49.24, 46.91,
+        44.68, 42.56, 40.53, 38.6, 36.76, 35.0, 33.33, 31.75, 30.24, 28.81,
+        27.45, 26.16, 24.94, 23.78, 22.68, 21.64, 20.66, 19.74, 18.86, 18.03,
+        17.25, 16.51, 15.82, 15.16, 14.54, 13.96, 13.41, 12.89, 12.4, 11.94,
+        11.5, 11.08, 10.69, 10.32, 9.96, 9.62, 9.3, 8.99, 8.69, 8.4,
+        8.12, 7.85, 7.59, 7.33, 7.08, 6.83, 6.58, 6.33, 6.08, 5.84,
+        5.59, 5.34, 5.09, 4.83, 4.57, 4.31, 4.04, 3.76, 3.48, 3.19,
+        2.9, 2.6, 2.29, 1.98, 1.66, 1.33, 0.99, 0.65, 0.3, 0.1,
+    ),
+    "AWPN": (
+        1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0,
+        1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0,
+        1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0,
+        1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0,
+        1000.0, 1000.0, 1000.0, 1000.0, 953.05, 881.09, 813.39, 749.78, 690.09, 634.14,
+        581.77, 532.83, 487.16, 444.61, 405.02, 368.26, 334.18, 302.64, 273.51, 246.67,
+        221.97, 199.31, 178.56, 159.6, 142.33, 126.63, 112.4, 99.54, 87.96, 77.55,
+        68.24, 59.92, 52.53, 45.98, 40.2, 35.11, 30.65, 26.75, 23.35, 20.4,
+        17.85, 15.63, 13.72, 12.06, 10.61, 9.35, 8.24, 7.25, 6.37, 5.56,
+        4.82, 4.12, 3.47, 2.86, 2.28, 1.74, 1.24, 0.79, 0.4, 0.1,
+    ),
+    "AWPS": (
+        1014.82, 969.72, 926.16, 884.11, 843.54, 804.41, 766.68, 730.32, 695.3, 661.58,
+        629.14, 597.93, 567.92, 539.09, 511.41, 484.83, 459.34, 434.89, 411.47, 389.04,
+        367.58, 347.05, 327.43, 308.69, 290.8, 273.73, 257.47, 241.98, 227.24, 213.22,
+        199.9, 187.26, 175.27, 163.91, 153.15, 142.97, 133.36, 124.28, 115.73, 107.66,
+        100.08, 92.95, 86.26, 79.99, 74.12, 68.63, 63.5, 58.73, 54.27, 50.14,
+        46.3, 42.74, 39.44, 36.4, 33.59, 31.0, 28.63, 26.45, 24.45, 22.62,
+        20.95, 19.43, 18.05, 16.79, 15.64, 14.61, 13.66, 12.81, 12.03, 11.33,
+        10.68, 10.09, 9.55, 9.06, 8.6, 8.17, 7.76, 7.38, 7.02, 6.66,
+        6.32, 5.98, 5.65, 5.31, 4.98, 4.64, 4.31, 3.96, 3.62, 3.27,
+        2.92, 2.57, 2.22, 1.87, 1.53, 1.2, 0.87, 0.57, 0.28, 0.1,
+    ),
+    "AWSA": (
+        34.0, 33.56, 29.22, 26.55, 24.61, 23.11, 21.89, 20.87, 19.99, 18.45,
+        17.83, 17.26, 16.73, 16.25, 15.8, 15.38, 14.98, 14.61, 14.26, 13.93,
+        13.61, 13.3, 13.01, 12.73, 12.47, 12.21, 11.96, 11.72, 11.49, 11.26,
+        11.04, 10.83, 10.62, 10.42, 10.23, 10.03, 9.85, 9.67, 9.49, 9.31,
+        9.14, 8.97, 8.81, 8.65, 8.49, 8.33, 8.18, 8.02, 7.87, 7.73,
+        7.58, 7.44, 7.29, 7.15, 7.01, 6.88, 6.74, 6.61, 6.47, 6.34,
+        6.21, 6.07, 5.94, 5.81, 5.68, 5.55, 5.43, 5.3, 5.17, 5.04,
+        4.91, 4.78, 4.65, 4.52, 4.39, 4.26, 4.13, 4.0, 3.86, 3.73,
+        3.59, 3.45, 3.31, 3.17, 3.02, 2.87, 2.71, 2.56, 2.39, 2.22,
+        2.05, 1.87, 1.68, 1.48, 1.27, 1.04, 0.8, 0.55, 0.28, 0.1,
+    ),
+    "AWSB": (
+        55.99, 55.99, 55.99, 55.99, 55.99, 55.99, 55.99, 55.99, 55.99, 55.99,
+        53.79, 51.81, 49.99, 48.31, 46.75, 45.28, 43.91, 42.62, 41.39, 40.22,
+        39.1, 38.02, 36.99, 36.0, 35.04, 34.11, 33.21, 32.34, 31.49, 30.65,
+        29.84, 29.04, 28.27, 27.5, 26.75, 26.01, 25.29, 24.57, 23.87, 23.17,
+        22.49, 21.81, 21.15, 20.49, 19.84, 19.21, 18.58, 17.97, 17.37, 16.77,
+        16.19, 15.63, 15.08, 14.54, 14.01, 13.51, 13.01, 12.53, 12.07, 11.62,
+        11.19, 10.77, 10.36, 9.97, 9.59, 9.23, 8.87, 8.53, 8.2, 7.88,
+        7.57, 7.27, 6.97, 6.69, 6.41, 6.14, 5.88, 5.62, 5.36, 5.11,
+        4.87, 4.63, 4.39, 4.15, 3.92, 3.68, 3.45, 3.21, 2.98, 2.74,
+        2.49, 2.24, 1.98, 1.72, 1.44, 1.16, 0.87, 0.57, 0.28, 0.1,
+    ),
+    "AWSC": (
+        28.16, 28.16, 28.16, 28.16, 28.16, 28.16, 28.16, 28.16, 28.16, 28.16,
+        27.17, 26.27, 25.45, 24.69, 23.98, 23.33, 22.72, 22.14, 21.59, 21.08,
+        20.58, 20.12, 19.67, 19.24, 18.82, 18.43, 18.04, 17.67, 17.32, 16.97,
+        16.63, 16.31, 15.99, 15.68, 15.38, 15.08, 14.79, 14.51, 14.24, 13.97,
+        13.7, 13.44, 13.18, 12.93, 12.68, 12.44, 12.2, 11.96, 11.73, 11.5,
+        11.27, 11.05, 10.82, 10.6, 10.38, 10.16, 9.95, 9.74, 9.52, 9.31,
+        9.1, 8.89, 8.69, 8.48, 8.27, 8.07, 7.86, 7.65, 7.45, 7.24,
+        7.04, 6.83, 6.62, 6.42, 6.21, 6.0, 5.79, 5.58, 5.36, 5.15,
+        4.93, 4.71, 4.48, 4.26, 4.03, 3.8, 3.56, 3.32, 3.07, 2.82,
+        2.57, 2.3, 2.04, 1.76, 1.48, 1.2, 0.91, 0.61, 0.3, 0.1,
+    ),
+    "AWSN": (
+        394.54, 394.54, 394.54, 394.54, 394.54, 394.54, 394.54, 394.54, 394.54, 394.54,
+        338.91, 293.01, 254.73, 222.61, 195.56, 172.76, 153.53, 137.32, 123.65, 112.08,
+        102.26, 93.88, 86.68, 80.45, 75.02, 70.24, 66.02, 62.26, 58.89, 55.85,
+        53.09, 50.57, 48.26, 46.14, 44.17, 42.35, 40.65, 39.06, 37.57, 36.17,
+        34.85, 33.6, 32.42, 31.29, 30.22, 29.2, 28.22, 27.28, 26.39, 25.52,
+        24.69, 23.89, 23.12, 22.37, 21.65, 20.94, 20.26, 19.6, 18.96, 18.33,
+        17.72, 17.12, 16.53, 15.96, 15.4, 14.85, 14.31, 13.78, 13.26, 12.75,
+        12.25, 11.75, 11.26, 10.77, 10.29, 9.82, 9.35, 8.88, 8.42, 7.97,
+        7.52, 7.07, 6.62, 6.18, 5.75, 5.32, 4.89, 4.47, 4.05, 3.64,
+        3.24, 2.84, 2.45, 2.07, 1.7, 1.34, 0.99, 0.65, 0.31, 0.1,
+    ),
+    "AWSS": (
+        24.1, 24.1, 24.1, 24.1, 24.1, 24.1, 24.1, 24.1, 24.1, 24.1,
+        23.17, 22.34, 21.58, 20.9, 20.27, 19.69, 19.15, 18.64, 18.17, 17.72,
+        17.3, 16.9, 16.52, 16.16, 15.81, 15.48, 15.16, 14.85, 14.55, 14.27,
+        13.99, 13.73, 13.47, 13.21, 12.97, 12.73, 12.5, 12.27, 12.05, 11.84,
+        11.62, 11.42, 11.21, 11.01, 10.82, 10.63, 10.44, 10.25, 10.07, 9.89,
+        9.71, 9.53, 9.36, 9.19, 9.02, 8.85, 8.68, 8.51, 8.35, 8.19,
+        8.02, 7.86, 7.7, 7.54, 7.38, 7.22, 7.06, 6.9, 6.74, 6.58,
+        6.42, 6.26, 6.1, 5.94, 5.78, 5.61, 5.45, 5.28, 5.11, 4.93,
+        4.76, 4.58, 4.39, 4.2, 4.01, 3.81, 3.6, 3.39, 3.16, 2.93,
+        2.68, 2.41, 2.13, 1.83, 1.52, 1.19, 0.86, 0.54, 0.25, 0.1,
+    ),
+}
+
+# Mapping of 0-based CMAQ M0(1..23) pairs to ZSR table keys (None -> 1e5, negligible water)
+_ZSR_PAIR_KEYS: tuple[str | None, ...] = (
+    "AWSC",  # 0:  NaCl
+    "AWSS",  # 1:  Na2SO4
+    "AWSN",  # 2:  NaNO3
+    "AWAS",  # 3:  (NH4)2SO4
+    "AWAN",  # 4:  NH4NO3
+    "AWAC",  # 5:  NH4Cl
+    "AWSA",  # 6:  2H-SO4 (H2SO4)
+    "AWSA",  # 7:  H-HSO4
+    "AWAB",  # 8:  NH4HSO4
+    None,    # 9:  HNO3 (1e5)
+    None,    # 10: HCl (1e5)
+    "AWSB",  # 11: NaHSO4
+    "AWLC",  # 12: (NH4)3H(SO4)2
+    None,    # 13: CaSO4 (1e5, insoluble)
+    "AWCN",  # 14: Ca(NO3)2
+    "AWCC",  # 15: CaCl2
+    "AWPS",  # 16: K2SO4
+    "AWPB",  # 17: KHSO4
+    "AWPN",  # 18: KNO3
+    "AWPC",  # 19: KCl
+    "AWMS",  # 20: MgSO4
+    "AWMN",  # 21: Mg(NO3)2
+    "AWMC",  # 22: MgCl2
+)
+
+
+def _compute_pchip_slopes_uniform(y: np.ndarray, h: float = 0.01) -> np.ndarray:
+    """Fritsch-Carlson monotone PCHIP slopes on a uniform grid of spacing ``h``.
+
+    Args:
+        y: Tabulated values, shape ``(n_curves, n_knots)``.
+        h: Uniform knot spacing (``0.01`` for CMAQ ZSR tables).
+
+    Returns:
+        Slopes ``dy/dx`` at each knot, shape ``(n_curves, n_knots)``.
+    """
+    n_curves, n = y.shape
+    delta = (y[:, 1:] - y[:, :-1]) / h  # (n_curves, n - 1)
+    d = np.zeros_like(y)
+
+    # Interior knots: harmonic mean when adjacent secants share sign, else 0
+    d_left = delta[:, :-1]
+    d_right = delta[:, 1:]
+    same_sign = (d_left * d_right) > 0.0
+    denom = np.where(same_sign, d_left + d_right, 1.0)
+    d[:, 1:-1] = np.where(same_sign, 2.0 * d_left * d_right / denom, 0.0)
+
+    # One-sided shape-preserving endpoint slopes
+    def _endpoint_slope(d0: np.ndarray, d1: np.ndarray) -> np.ndarray:
+        s = 1.5 * d0 - 0.5 * d1
+        s = np.where(np.sign(s) != np.sign(d0), 0.0, s)
+        s = np.where(
+            (np.sign(d0) != np.sign(d1)) & (np.abs(s) > 3.0 * np.abs(d0)),
+            3.0 * d0,
+            s,
+        )
+        return s
+
+    d[:, 0] = _endpoint_slope(delta[:, 0], delta[:, 1])
+    d[:, -1] = _endpoint_slope(delta[:, -1], delta[:, -2])
+    return d
+
+
+def _build_zsr_pchip_tables() -> tuple[jax.Array, jax.Array]:
+    """Assemble ``(23, 100)`` ZSR knot values and scaled PCHIP slopes ``h * d``."""
+    vals = np.full((N_PAIR, 100), 1.0e5, dtype=np.float64)
+    for i, key in enumerate(_ZSR_PAIR_KEYS):
+        if key is not None:
+            vals[i] = np.asarray(_ZSR_RAW[key], dtype=np.float64)
+    slopes_h = 0.01 * _compute_pchip_slopes_uniform(vals, h=0.01)
+    return jnp.asarray(vals, dtype=jnp.float64), jnp.asarray(slopes_h, dtype=jnp.float64)
+
+
+_ZSR_VALS, _ZSR_SLOPES_H = _build_zsr_pchip_tables()
+
+
+# ---------------------------------------------------------------------------
+# AD-safe double-where primitives
+# ---------------------------------------------------------------------------
+def _safe_clip(x: jax.Array, lo: float, hi: float) -> jax.Array:
+    """Clamp ``x`` to ``[lo, hi]`` with exact zero gradient outside ``[lo, hi]``.
+
+    Uses inclusive bounds ``>= lo`` and ``<= hi`` so one-sided interior
+    derivatives are preserved at exact endpoints (e.g., ``RH = 0.01`` or ``1.0``).
+    """
+    x_lo = jnp.where(x >= lo, x, lo)
+    return jnp.where(x_lo <= hi, x_lo, hi)
+
+
+def _clip_nonneg(x: jax.Array) -> jax.Array:
+    """Clamp ``x`` to ``[0, +inf)`` preserving exact right-sided derivative ``1.0`` at ``0.0``."""
+    return jnp.where(x >= 0.0, x, 0.0)
+
+
+def _safe_min_nonneg(a: jax.Array, b: jax.Array) -> jax.Array:
+    """AD-safe ``min(a, b)`` for non-negative inputs with exact ``0.0`` gradient at ``(0, 0)``.
+
+    Avoids JAX's ``0.5`` tie-breaking subgradient when both pairing partners are
+    zero (e.g., ``Ca = 0, Cl = 0`` in ``L9`` or ``frnh4 = 0, Cl = 0`` in ``O7``),
+    while preserving exact right-sided derivatives for ``(0, >0)`` and ``(>0, 0)``.
+    """
+    return jnp.where((a <= 0.0) & (b <= 0.0), 0.0, jnp.minimum(a, b))
+
+
+def _safe_log(x: jax.Array, floor: float = W_MIN) -> jax.Array:
+    """AD-safe ``log(max(x, floor))`` (never evaluates ``log`` on ``<= floor``)."""
+    mask = x > floor
+    safe_x = jnp.where(mask, x, 1.0)
+    return jnp.where(mask, jnp.log(safe_x), float(np.log(floor)))
+
+
+def _safe_exp(z: jax.Array, lo: float = -300.0, hi: float = 300.0) -> jax.Array:
+    """AD-safe ``exp(clip(z, lo, hi))`` preventing float64 overflow/underflow NaNs."""
+    return jnp.exp(_safe_clip(z, lo, hi))
+
+
+def _sigmoid_and_deriv(z: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Overflow-safe ``(sigma(z), sigma(-z), sigma'(z))``."""
+    s_pos = jax.nn.sigmoid(z)
+    s_neg = jax.nn.sigmoid(-z)
+    return s_pos, s_neg, s_pos * s_neg
+
+
+# ---------------------------------------------------------------------------
+# Output PyTree container
+# ---------------------------------------------------------------------------
+@partial(
+    jax.tree_util.register_dataclass,
+    data_fields=[
+        "gas",
+        "aerliq",
+        "aersld",
+        "water",
+        "h_plus",
+        "ph",
+        "ionic",
+        "gama",
+        "residual_norm",
+    ],
+    meta_fields=[],
+)
+@dataclass(frozen=True)
+class IsorropiaResult:
+    """Metastable ISORROPIA II thermodynamic equilibrium result.
+
+    Attributes:
+        gas: Equilibrium gas concentrations ``(NH3, HNO3, HCl)``,
+            shape ``(..., 3)`` ``[mol m^-3]``.
+        aerliq: Liquid aerosol species matching CMAQ ``AERLIQ(1..15)`` ordering
+            ``(H+, Na+, NH4+, Cl-, SO4^2-, HSO4-, NO3-, H2O, NH3(aq), HCl(aq),
+            HNO3(aq), OH-, Ca^2+, K+, Mg^2+)``, shape ``(..., 15)`` ``[mol m^-3]``,
+            where ``aerliq[..., 7] = water * 1e3 / 18.0``.
+        aersld: Solid aerosol species matching CMAQ ``AERSLD(1..19)`` ordering,
+            shape ``(..., 19)`` ``[mol m^-3]`` (only ``aersld[..., 9] = CaSO4(s)``
+            is non-zero in metastable mode).
+        water: Aerosol liquid water content ``W``, shape ``(...,)`` ``[kg H2O m^-3]``.
+        h_plus: Equilibrium aqueous ``H+`` concentration (``aerliq[..., 0]``),
+            shape ``(...,)`` ``[mol m^-3]``.
+        ph: Aerosol aqueous pH ``-log10([H+] / W)``, shape ``(...,)`` ``[1]``.
+        ionic: Clamped aqueous ionic strength ``I`` in ``[1e-12, 100.0]``,
+            shape ``(...,)`` ``[mol kg^-1]``.
+        gama: Mean ionic activity coefficients matching CMAQ ``GAMA(1..23)``,
+            shape ``(..., 23)`` ``[1]``.
+        residual_norm: Converged equilibrium residual ``||F(x*, theta)||_inf``,
+            shape ``(...,)`` ``[1]``.
+    """
+
+    gas: jax.Array
+    aerliq: jax.Array
+    aersld: jax.Array
+    water: jax.Array
+    h_plus: jax.Array
+    ph: jax.Array
+    ionic: jax.Array
+    gama: jax.Array
+    residual_norm: jax.Array
+
+
+# ---------------------------------------------------------------------------
+# Equilibrium constants (CMAQ isocom.f INIT4, continuous across 298 K)
+# ---------------------------------------------------------------------------
+def calc_equilibrium_log_constants(
+    temp: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Compute natural logs of CMAQ ``INIT4`` aqueous/gas equilibrium constants.
+
+    Args:
+        temp: Ambient temperature, shape ``(...,)`` ``[K]``.
+
+    Returns:
+        Tuple ``(ln_k1, ln_k21, ln_k22, ln_k3, ln_k32, ln_k4, ln_k42, ln_kw)``
+        each of shape ``(...,)`` ``[1]``, corresponding to:
+        - ``K1``  (``HSO4- <-> H+ + SO4^2-``) ``[mol kg^-1]``
+        - ``K21`` (``NH3(g) <-> NH3(aq)``) ``[mol kg^-1 atm^-1]``
+        - ``K22`` (``NH3(aq) <-> NH4+ + OH-``) ``[mol kg^-1]``
+        - ``K3``  (``HCl(g) <-> H+ + Cl-``) ``[mol^2 kg^-2 atm^-1]``
+        - ``K32`` (``HCl(aq) <-> H+ + Cl-``) ``[mol kg^-1]``
+        - ``K4``  (``HNO3(g) <-> H+ + NO3-``) ``[mol^2 kg^-2 atm^-1]``
+        - ``K42`` (``HNO3(aq) <-> H+ + NO3-``) ``[mol kg^-1]``
+        - ``Kw``  (``H2O <-> H+ + OH-``) ``[mol^2 kg^-2]``
+    """
+    t_safe = _safe_clip(temp, 150.0, 400.0)
+    t0t = T0_ISO / t_safe
+    dtm1 = t0t - 1.0
+    coef = 1.0 + jnp.log(t0t) - t0t
+
+    ln_k1 = float(np.log(1.015e-2)) + 8.85 * dtm1 + 25.140 * coef
+    ln_k21 = float(np.log(57.639)) + 13.79 * dtm1 - 5.393 * coef
+    ln_k22 = float(np.log(1.805e-5)) - 1.50 * dtm1 + 26.920 * coef
+    ln_k3 = float(np.log(1.971e6)) + 30.20 * dtm1 + 19.910 * coef
+    ln_k31 = float(np.log(2.500e3)) + 30.20 * dtm1 + 19.910 * coef
+    ln_k4 = float(np.log(2.511e6)) + 29.17 * dtm1 + 16.830 * coef
+    ln_k41 = float(np.log(2.100e5)) + 29.17 * dtm1 + 16.830 * coef
+    ln_kw = float(np.log(1.010e-14)) - 22.52 * dtm1 + 26.920 * coef
+
+    ln_k32 = ln_k3 - ln_k31  # constant ln(788.4)
+    ln_k42 = ln_k4 - ln_k41  # constant ln(2.511e6 / 2.100e5)
+    return ln_k1, ln_k21, ln_k22, ln_k3, ln_k32, ln_k4, ln_k42, ln_kw
+
+
+# ---------------------------------------------------------------------------
+# ZSR single-solute molalities & branchless CMAQ ion pairing
+# ---------------------------------------------------------------------------
+def calc_zsr_m0(rh: jax.Array) -> jax.Array:
+    """Evaluate CMAQ ``BLKISO`` ZSR single-solute molalities ``M0(1..23)``.
+
+    Uses C1 monotone PCHIP cubic Hermite interpolation over the exact 100-point
+    CMAQ ``BLKISO`` tables on ``RH = 0.01, 0.02, ..., 1.00`` (bit-exact at all
+    1% RH knots, continuously differentiable between knots, and safely clamped
+    outside ``[0.01, 1.00]``).
+
+    Args:
+        rh: Fractional relative humidity, shape ``(...,)`` ``[1]``.
+
+    Returns:
+        Single-solute molalities ``M0``, shape ``(..., 23)`` ``[mol kg^-1]``.
+    """
+    rh_c = _safe_clip(rh, RH_ZSR_MIN, RH_ZSR_MAX)
+    u = (rh_c - 0.01) * 100.0  # in [0, 99]
+    idx = jnp.clip(jnp.floor(u).astype(jnp.int32), 0, 98)
+    t = u - idx.astype(jnp.float64)
+    t2 = t * t
+    t3 = t2 * t
+
+    h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+    h10 = t3 - 2.0 * t2 + t
+    h01 = -2.0 * t3 + 3.0 * t2
+    h11 = t3 - t2
+
+    # Gather (..., 23) along knot axis 1 of (23, 100)
+    y0 = _ZSR_VALS[:, idx]  # (23, ...)
+    y1 = _ZSR_VALS[:, idx + 1]
+    m0 = _ZSR_SLOPES_H[:, idx]
+    m1 = _ZSR_SLOPES_H[:, idx + 1]
+
+    res = (
+        h00[None, ...] * y0
+        + h10[None, ...] * m0
+        + h01[None, ...] * y1
+        + h11[None, ...] * m1
+    )
+    # Move pair axis 0 -> last axis (..., 23)
+    res = jnp.moveaxis(res, 0, -1)
+    return jnp.maximum(res, 0.1)
+
+
+def _pair_salts_branchless(
+    m_na: jax.Array,
+    so4_tot: jax.Array,
+    m_nh4: jax.Array,
+    m_no3: jax.Array,
+    m_cl: jax.Array,
+    ca_tot: jax.Array,
+    m_k: jax.Array,
+    m_mg: jax.Array,
+    w_regime: jax.Array | None = None,
+    mode_reverse: bool = False,
+) -> jax.Array:
+    """Compute CMAQ metastable ZSR salt pairs ``MOLALR(1..23)`` branchlessly.
+
+    Covers all 14 CMAQ metastable regimes via the 5 unified 8-component regimes
+    (``O7/V7``, ``M8/U8``, ``P13/W13``, ``L9``, ``K4``), selected with
+    division-free multiplicative inequalities (safe at ``so4_tot = 0``).
+
+    Note on reverse-mode ``SULRATW`` boundary:
+        CMAQ ``ISRP4R`` uses a dynamic ``SULRATW <= 2.0`` via ``GETASR(FRSO4, RH)``
+        which drops below 2.0 at very low sulfate (``SO4 <= 1e-7 mol m^-3``).
+        Here we intentionally use the fixed thermodynamic boundary ``2.0`` so
+        Forward and Reverse share identical, smooth ZSR boundaries (differing by
+        ~1.5% in ZSR water only inside the narrow ``SULRATW <= SO4RAT < 2`` band).
+
+    Note on residual ``Ca^2+`` outside ``P13/W13``:
+        When ``Ca > SO4`` while ``CRRAT = (Ca + K + Mg) / SO4 <= 2`` (possible in
+        ``O7/V7``, ``M8/U8``, ``L9``), any residual ``ca_free0 = max(ca_tot - caso4, 0)``
+        is paired with remaining free ``NO3-`` / ``Cl-`` into ``Ca(NO3)2`` and
+        ``CaCl2`` so ZSR water does not collapse to ``W_MIN = 1e-20``. Whenever
+        ``Ca <= SO4``, ``ca_free0 == 0`` and pairing is bit-identical to CMAQ.
+
+    Args:
+        m_na: Aqueous ``Na+``, shape ``()`` ``[mol m^-3]``.
+        so4_tot: Total sulfate (``SO4^2- + HSO4- + CaSO4``), shape ``()`` ``[mol m^-3]``.
+        m_nh4: Aqueous ``NH4+``, shape ``()`` ``[mol m^-3]``.
+        m_no3: Aqueous ``NO3-``, shape ``()`` ``[mol m^-3]``.
+        m_cl: Aqueous ``Cl-``, shape ``()`` ``[mol m^-3]``.
+        ca_tot: Total calcium (``Ca^2+ + CaSO4``), shape ``()`` ``[mol m^-3]``.
+        m_k: Aqueous ``K+``, shape ``()`` ``[mol m^-3]``.
+        m_mg: Aqueous ``Mg^2+``, shape ``()`` ``[mol m^-3]``.
+        w_regime: Optional ``(8,)`` ``[mol m^-3]`` reference vector used to
+            evaluate CMAQ's ``SO4RAT / CRNARAT / CRRAT`` regime boundaries
+            (forward mode passes total ``wi``; reverse mode uses ``None``).
+        mode_reverse: If True, match CMAQ ``CALCW1A`` Cl-before-NO3 pairing order
+            in the crustal-rich ``W13`` regime; otherwise match forward ``CALCP13``.
+
+    Returns:
+        Salt pair concentrations ``molalr``, shape ``(23,)`` ``[mol m^-3]``.
+    """
+    zero = jnp.zeros_like(so4_tot)
+    if w_regime is None:
+        r_na, r_so4, r_nh4, r_ca, r_k, r_mg = m_na, so4_tot, m_nh4, ca_tot, m_k, m_mg
+    else:
+        r_na = w_regime[IDX_NA]
+        r_so4 = w_regime[IDX_SO4]
+        r_nh4 = w_regime[IDX_NH4]
+        r_ca = w_regime[IDX_CA]
+        r_k = w_regime[IDX_K]
+        r_mg = w_regime[IDX_MG]
+
+    # Division-free CMAQ regime flags (exact match to ISRP4F / ISRP4R at SULRATW = 2)
+    sum_cr = r_ca + r_k + r_mg
+    sum_crna = r_na + sum_cr
+    sum_cat = r_nh4 + sum_crna
+
+    is_so4_poor = sum_cat >= 2.0 * r_so4
+    is_crna_rich = sum_crna >= 2.0 * r_so4
+    is_cr_rich = sum_cr > 2.0 * r_so4
+    is_free_acid = sum_cat < r_so4
+
+    # Shared insoluble CaSO4 precipitation
+    caso4 = _safe_min_nonneg(ca_tot, so4_tot)
+    so4_after_ca = _clip_nonneg(so4_tot - caso4)
+    ca_free0 = _clip_nonneg(ca_tot - caso4)
+
+    def _pair_ca_residual(
+        ca_rem: jax.Array, no3_rem: jax.Array, cl_rem: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        """Pair residual free Ca^2+ with remaining NO3-/Cl- into Ca(NO3)2 and CaCl2."""
+        if mode_reverse:
+            cacl2_r = _safe_min_nonneg(ca_rem, 0.5 * cl_rem)
+            ca_rem2 = _clip_nonneg(ca_rem - cacl2_r)
+            cano32_r = _safe_min_nonneg(ca_rem2, 0.5 * no3_rem)
+        else:
+            cano32_r = _safe_min_nonneg(ca_rem, 0.5 * no3_rem)
+            ca_rem2 = _clip_nonneg(ca_rem - cano32_r)
+            cacl2_r = _safe_min_nonneg(ca_rem2, 0.5 * cl_rem)
+        return cano32_r, cacl2_r
+
+    # ---- Branch 1: O7 / V7 (sulfate-poor, Cr+Na-poor) ----
+    k2so4_o = _safe_min_nonneg(0.5 * m_k, so4_after_ca)
+    s_o = _clip_nonneg(so4_after_ca - k2so4_o)
+    na2so4_o = _safe_min_nonneg(0.5 * m_na, s_o)
+    s_o = _clip_nonneg(s_o - na2so4_o)
+    mgso4_o = _safe_min_nonneg(m_mg, s_o)
+    s_o = _clip_nonneg(s_o - mgso4_o)
+    nh42so4_o = _safe_min_nonneg(s_o, 0.5 * m_nh4) if mode_reverse else s_o
+    frnh4_o = _clip_nonneg(m_nh4 - 2.0 * nh42so4_o)
+    nh4no3_o = _safe_min_nonneg(m_no3, frnh4_o)
+    frnh4_o = _clip_nonneg(frnh4_o - nh4no3_o)
+    nh4cl_o = _safe_min_nonneg(m_cl, frnh4_o)
+    cano32_o, cacl2_o = _pair_ca_residual(
+        ca_free0,
+        _clip_nonneg(m_no3 - nh4no3_o),
+        _clip_nonneg(m_cl - nh4cl_o),
+    )
+
+    # ---- Branch 2: M8 / U8 (sulfate-poor, Cr+Na-rich, Cr-poor) ----
+    k2so4_m = _safe_min_nonneg(0.5 * m_k, so4_after_ca)
+    s_m = _clip_nonneg(so4_after_ca - k2so4_m)
+    mgso4_m = _safe_min_nonneg(m_mg, s_m)
+    s_m = _clip_nonneg(s_m - mgso4_m)
+    na2so4_m = _safe_min_nonneg(0.5 * m_na, s_m)
+    frna_m = _clip_nonneg(m_na - 2.0 * na2so4_m)
+    nano3_m = _safe_min_nonneg(frna_m, m_no3)
+    frno3_m = _clip_nonneg(m_no3 - nano3_m)
+    frna_m = _clip_nonneg(frna_m - nano3_m)
+    nacl_m = _safe_min_nonneg(frna_m, m_cl)
+    frcl_m = _clip_nonneg(m_cl - nacl_m)
+    nh4no3_m = _safe_min_nonneg(m_nh4, frno3_m)
+    frnh4_m = _clip_nonneg(m_nh4 - nh4no3_m)
+    nh4cl_m = _safe_min_nonneg(frcl_m, frnh4_m)
+    cano32_m, cacl2_m = _pair_ca_residual(
+        ca_free0,
+        _clip_nonneg(frno3_m - nh4no3_m),
+        _clip_nonneg(frcl_m - nh4cl_m),
+    )
+
+    # ---- Branch 3: P13 / W13 (sulfate-poor, Cr+Na-rich, Cr-rich) ----
+    k2so4_p = _safe_min_nonneg(0.5 * m_k, so4_after_ca)
+    frk_p = _clip_nonneg(m_k - 2.0 * k2so4_p)
+    s_p = _clip_nonneg(so4_after_ca - k2so4_p)
+    mgso4_p = _safe_min_nonneg(m_mg, s_p)
+    frmg_p = _clip_nonneg(m_mg - mgso4_p)
+    nacl_p = _safe_min_nonneg(m_na, m_cl)
+    frna_p = _clip_nonneg(m_na - nacl_p)
+    frcl_p = _clip_nonneg(m_cl - nacl_p)
+    frca_p = ca_free0
+    frno3_p = m_no3
+
+    if mode_reverse:
+        # Match CMAQ CALCW1A ordering: CaCl2 -> Ca(NO3)2 -> MgCl2 -> Mg(NO3)2
+        cacl2_p = _safe_min_nonneg(frca_p, 0.5 * frcl_p)
+        frca_p = _clip_nonneg(frca_p - cacl2_p)
+        frcl_p = _clip_nonneg(frcl_p - 2.0 * cacl2_p)
+        cano32_p = _safe_min_nonneg(frca_p, 0.5 * frno3_p)
+        frca_p = _clip_nonneg(frca_p - cano32_p)
+        frno3_p = _clip_nonneg(frno3_p - 2.0 * cano32_p)
+        mgcl2_p = _safe_min_nonneg(frmg_p, 0.5 * frcl_p)
+        frmg_p = _clip_nonneg(frmg_p - mgcl2_p)
+        frcl_p = _clip_nonneg(frcl_p - 2.0 * mgcl2_p)
+        mgno32_p = _safe_min_nonneg(frmg_p, 0.5 * frno3_p)
+        frmg_p = _clip_nonneg(frmg_p - mgno32_p)
+        frno3_p = _clip_nonneg(frno3_p - 2.0 * mgno32_p)
+    else:
+        # Match CMAQ CALCP13 ordering: Ca(NO3)2 -> CaCl2 -> Mg(NO3)2 -> MgCl2
+        cano32_p = _safe_min_nonneg(frca_p, 0.5 * frno3_p)
+        frca_p = _clip_nonneg(frca_p - cano32_p)
+        frno3_p = _clip_nonneg(frno3_p - 2.0 * cano32_p)
+        cacl2_p = _safe_min_nonneg(frca_p, 0.5 * frcl_p)
+        frca_p = _clip_nonneg(frca_p - cacl2_p)
+        frcl_p = _clip_nonneg(frcl_p - 2.0 * cacl2_p)
+        mgno32_p = _safe_min_nonneg(frmg_p, 0.5 * frno3_p)
+        frmg_p = _clip_nonneg(frmg_p - mgno32_p)
+        frno3_p = _clip_nonneg(frno3_p - 2.0 * mgno32_p)
+        mgcl2_p = _safe_min_nonneg(frmg_p, 0.5 * frcl_p)
+        frmg_p = _clip_nonneg(frmg_p - mgcl2_p)
+        frcl_p = _clip_nonneg(frcl_p - 2.0 * mgcl2_p)
+
+    nano3_p = _safe_min_nonneg(frna_p, frno3_p)
+    frno3_p = _clip_nonneg(frno3_p - nano3_p)
+    kcl_p = _safe_min_nonneg(frk_p, frcl_p)
+    frk_p = _clip_nonneg(frk_p - kcl_p)
+    frcl_p = _clip_nonneg(frcl_p - kcl_p)
+    kno3_p = _safe_min_nonneg(frk_p, frno3_p)
+    frno3_p = _clip_nonneg(frno3_p - kno3_p)
+    nh4no3_p = _safe_min_nonneg(m_nh4, frno3_p)
+    frnh4_p = _clip_nonneg(m_nh4 - nh4no3_p)
+    nh4cl_p = _safe_min_nonneg(frcl_p, frnh4_p)
+
+    # ---- Branch 4: L9 (sulfate-rich, no free acid: 1 <= R_SO4 < 2) ----
+    k2so4_l = _safe_min_nonneg(0.5 * m_k, so4_after_ca)
+    s_l = _clip_nonneg(so4_after_ca - k2so4_l)
+    na2so4_l = _safe_min_nonneg(0.5 * m_na, s_l)
+    s_l = _clip_nonneg(s_l - na2so4_l)
+    mgso4_l = _safe_min_nonneg(m_mg, s_l)
+    s_l = _clip_nonneg(s_l - mgso4_l)
+
+    lc_0 = _safe_min_nonneg(m_nh4 / 3.0, s_l / 2.0)
+    frs_l = _clip_nonneg(s_l - 2.0 * lc_0)
+    frnh4_l = _clip_nonneg(m_nh4 - 3.0 * lc_0)
+
+    # Excess NH4 converts LC -> (NH4)2SO4
+    lc_a = _clip_nonneg(lc_0 - frnh4_l)
+    nh42so4_a = 2.0 * _safe_min_nonneg(lc_0, frnh4_l)
+    # Excess SO4 converts LC -> NH4HSO4, then Na2SO4 -> NaHSO4, then K2SO4 -> KHSO4
+    nh4hso4_b = 3.0 * _safe_min_nonneg(frs_l, lc_0)
+    lc_b = _clip_nonneg(lc_0 - frs_l)
+    frs_rem1 = _clip_nonneg(frs_l - nh4hso4_b / 3.0)
+    d_na = _safe_min_nonneg(frs_rem1, na2so4_l)
+    nahso4_b = 2.0 * d_na
+    na2so4_b = _clip_nonneg(na2so4_l - d_na)
+    frs_rem2 = _clip_nonneg(frs_rem1 - d_na)
+    d_k = _safe_min_nonneg(frs_rem2, k2so4_l)
+    khso4_b = 2.0 * d_k
+    k2so4_b = _clip_nonneg(k2so4_l - d_k)
+
+    excess_nh4 = frnh4_l >= frs_l
+    lc_l = jnp.where(excess_nh4, lc_a, lc_b)
+    nh42so4_l = jnp.where(excess_nh4, nh42so4_a, 0.0)
+    nh4hso4_l = jnp.where(excess_nh4, 0.0, nh4hso4_b)
+    nahso4_l = jnp.where(excess_nh4, 0.0, nahso4_b)
+    na2so4_lf = jnp.where(excess_nh4, na2so4_l, na2so4_b)
+    khso4_l = jnp.where(excess_nh4, 0.0, khso4_b)
+    k2so4_lf = jnp.where(excess_nh4, k2so4_l, k2so4_b)
+    cano32_l, cacl2_l = _pair_ca_residual(ca_free0, m_no3, m_cl)
+
+    # ---- Branch 5: K4 (sulfate-rich, free acid: R_SO4 < 1) ----
+    nh4hso4_k = m_nh4
+    nahso4_k = m_na
+    khso4_k = m_k
+    mgso4_k = m_mg
+    h2so4_k = _clip_nonneg(so4_tot - m_nh4 - m_na - ca_tot - m_k - m_mg)
+
+    # Pack each branch into (23,) and select cleanly with jnp.where
+    def _pack(
+        nacl=zero, na2so4=zero, nano3=zero, nh42so4=zero, nh4no3=zero, nh4cl=zero,
+        h2so4=zero, nh4hso4=zero, nahso4=zero, lc=zero, cano32=zero, cacl2=zero,
+        k2so4=zero, khso4=zero, kno3=zero, kcl=zero, mgso4=zero, mgno32=zero, mgcl2=zero,
+    ) -> jax.Array:
+        return jnp.stack(
+            [
+                nacl, na2so4, nano3, nh42so4, nh4no3, nh4cl,
+                h2so4, zero, nh4hso4, zero, zero, nahso4, lc, zero,
+                cano32, cacl2, k2so4, khso4, kno3, kcl, mgso4, mgno32, mgcl2,
+            ]
+        )
+
+    pairs_o = _pack(
+        na2so4=na2so4_o, nh42so4=nh42so4_o, nh4no3=nh4no3_o, nh4cl=nh4cl_o,
+        cano32=cano32_o, cacl2=cacl2_o, k2so4=k2so4_o, mgso4=mgso4_o,
+    )
+    pairs_m = _pack(
+        nacl=nacl_m, na2so4=na2so4_m, nano3=nano3_m, nh4no3=nh4no3_m, nh4cl=nh4cl_m,
+        cano32=cano32_m, cacl2=cacl2_m, k2so4=k2so4_m, mgso4=mgso4_m,
+    )
+    pairs_p = _pack(
+        nacl=nacl_p, nano3=nano3_p, nh4no3=nh4no3_p, nh4cl=nh4cl_p,
+        cano32=cano32_p, cacl2=cacl2_p, k2so4=k2so4_p, kno3=kno3_p, kcl=kcl_p,
+        mgso4=mgso4_p, mgno32=mgno32_p, mgcl2=mgcl2_p,
+    )
+    pairs_l = _pack(
+        na2so4=na2so4_lf, nh42so4=nh42so4_l, nh4hso4=nh4hso4_l, nahso4=nahso4_l,
+        lc=lc_l, cano32=cano32_l, cacl2=cacl2_l, k2so4=k2so4_lf, khso4=khso4_l, mgso4=mgso4_l,
+    )
+    pairs_k = _pack(
+        h2so4=h2so4_k, nh4hso4=nh4hso4_k, nahso4=nahso4_k, khso4=khso4_k, mgso4=mgso4_k,
+    )
+
+    pairs_crna_rich = jnp.where(is_cr_rich, pairs_p, pairs_m)
+    pairs_so4_poor = jnp.where(is_crna_rich, pairs_crna_rich, pairs_o)
+    pairs_so4_rich = jnp.where(is_free_acid, pairs_k, pairs_l)
+    return jnp.where(is_so4_poor, pairs_so4_poor, pairs_so4_rich)
+
+
+def calc_zsr_water(
+    m_comp: jax.Array,
+    rh: jax.Array,
+    w_regime: jax.Array | None = None,
+    mode_reverse: bool = False,
+) -> jax.Array:
+    """Compute aerosol liquid water ``W`` via CMAQ ZSR mixing rule.
+
+    Supports both single-cell ``(8,)`` and arbitrary leading batch dimensions
+    ``(..., 8)``.
+
+    Args:
+        m_comp: Component aqueous+CaSO4 molar concentrations
+            ``(Na, SO4_tot, NH4, NO3, Cl, Ca_tot, K, Mg)``,
+            shape ``(..., 8)`` ``[mol m^-3]``.
+        rh: Fractional relative humidity in ``(0, 1)``, shape ``(...,)`` ``[1]``.
+        w_regime: Optional reference concentrations ``(..., 8)`` ``[mol m^-3]``
+            for regime classification (defaults to ``m_comp``).
+        mode_reverse: Whether to use CMAQ reverse-mode ``CALCW1A`` pairing order.
+
+    Returns:
+        Aerosol liquid water ``W``, shape ``(...,)`` ``[kg H2O m^-3]``,
+        floored safely at ``W_MIN = 1e-20 kg m^-3``.
+    """
+    m_comp = _clip_nonneg(jnp.asarray(m_comp, dtype=jnp.float64))
+    rh = jnp.asarray(rh, dtype=jnp.float64)
+
+    def _single(mc: jax.Array, r: jax.Array, wr: jax.Array | None) -> jax.Array:
+        m0 = calc_zsr_m0(r)  # (23,)
+        pairs = _pair_salts_branchless(
+            mc[IDX_NA], mc[IDX_SO4], mc[IDX_NH4], mc[IDX_NO3],
+            mc[IDX_CL], mc[IDX_CA], mc[IDX_K], mc[IDX_MG],
+            w_regime=wr,
+            mode_reverse=mode_reverse,
+        )
+        w_raw = jnp.sum(pairs / m0)
+        return jnp.where(w_raw > W_MIN, w_raw, W_MIN)
+
+    if m_comp.ndim == 1 and rh.ndim == 0:
+        return _single(m_comp, rh, w_regime)
+
+    batch_shape = jnp.broadcast_shapes(m_comp.shape[:-1], rh.shape)
+    mc_b = jnp.broadcast_to(m_comp, batch_shape + (N_COMP,)).reshape(-1, N_COMP)
+    rh_b = jnp.broadcast_to(rh, batch_shape).reshape(-1)
+    if w_regime is None:
+        w_flat = jax.vmap(lambda mc, r: _single(mc, r, None))(mc_b, rh_b)
+    else:
+        wr_b = jnp.broadcast_to(
+            jnp.asarray(w_regime, dtype=jnp.float64), batch_shape + (N_COMP,)
+        ).reshape(-1, N_COMP)
+        w_flat = jax.vmap(_single)(mc_b, rh_b, wr_b)
+    return w_flat.reshape(batch_shape)
+
+
+# ---------------------------------------------------------------------------
+# Kusik-Meissner / Bromley multicomponent activity coefficients (KMFUL4 + CALCACT4)
+# ---------------------------------------------------------------------------
+def _calc_log_gama_and_ionic_single(
+    molal: jax.Array,
+    water: jax.Array,
+    temp: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Compute natural-log activity coefficients ``ln(GAMA(1..23))`` and ionic strength.
+
+    Matches CMAQ ``KMFUL4`` + ``CALCACT4`` (including exact ``F2A``/``F2B`` split)
+    with smooth continuous temperature & ionic-strength transitions and
+    double-``jnp.where`` safeguards on all clamps, roots, and powers.
+
+    Args:
+        molal: Aqueous ion concentrations ``(H+, Na+, NH4+, Cl-, SO4^2-, HSO4-,
+            NO3-, Ca^2+, K+, Mg^2+)``, shape ``(10,)`` ``[mol m^-3]``.
+        water: Aerosol liquid water ``W``, shape ``()`` ``[kg H2O m^-3]``.
+        temp: Ambient temperature, shape ``()`` ``[K]``.
+
+    Returns:
+        Tuple ``(ln_gama, ionic)`` where ``ln_gama`` has shape ``(23,)`` ``[1]``
+        (natural log of ``GAMA(1..23)``) and ``ionic`` has shape ``()`` ``[mol kg^-1]``.
+    """
+    w_safe = jnp.where(water > W_MIN, water, W_MIN)
+    m_kg = molal / w_safe  # [mol kg^-1]
+    ionic_raw = 0.5 * jnp.sum(m_kg * _Z_IONS_SQ)
+
+    # Double-where safe clamp of ionic strength to [I_MIN, I_MAX]
+    gt_min = ionic_raw > I_MIN
+    lt_max = ionic_raw < I_MAX
+    i_inner = jnp.where(gt_min & lt_max, ionic_raw, 1.0)
+    ionic = jnp.where(gt_min, jnp.where(lt_max, i_inner, I_MAX), I_MIN)
+    sion = jnp.sqrt(ionic)
+
+    # Smooth Kusik-Meissner MKBI for 18 primary binary pairs
+    # Smooth continuation of exp(-0.023 * I^3) across I = 6 (C^inf, <0.05% diff at I=6)
+    exp_arg = jnp.minimum(0.023 * ionic * ionic * ionic, 700.0)
+    c_km = 1.0 + 0.055 * _KM_Q * jnp.exp(-exp_arg)
+    xx_km = -0.5107 * sion / (1.0 + c_km * sion)
+    bi_arg = 1.0 + _KM_B * ((1.0 + 0.1 * ionic) ** _KM_Q - 1.0)
+    bi_safe = jnp.where(bi_arg > 1.0e-12, bi_arg, 1.0e-12)
+    g_bin = _KM_ZIP * (jnp.log(bi_safe) / LN10 + xx_km)
+
+    # Smooth temperature correction across T = 298 K (exact at T = 298 K)
+    t_safe = _safe_clip(temp, 150.0, 400.0)
+    ti = t_safe - 273.0
+    cf1 = 1.125 - 0.005 * ti
+    cf2 = (0.125 - 0.005 * ti) * (0.039 * (ionic ** 0.92) - 0.41 * sion / (1.0 + sion))
+    g_bin = cf1 * g_bin - cf2 * _KM_ZIP
+
+    # Unpack 18 primary + 3 derived bisulfate binary log10(gamma_0)
+    (
+        g01, g02, g03, g04, g05, g06,
+        g07, g08, g10, g11,
+        g15, g16, g17, g19, g20, g21, g22, g23,
+    ) = g_bin
+    g09 = g06 + g08 - g11  # NH4HSO4
+    g12 = g01 + g08 - g11  # NaHSO4
+    g18 = g08 + g20 - g11  # KHSO4
+    z0 = jnp.zeros_like(ionic)
+
+    # Assemble G0_A (3 x 4) for (H+, Na+, NH4+) and G0_B (3 x 4) for (Ca2+, K+, Mg2+)
+    # Anion columns: (Cl-, SO4^2-, HSO4-, NO3-)
+    g0_a = jnp.array(
+        [
+            [g11, g07, g08, g10],  # H+
+            [g01, g02, g12, g03],  # Na+
+            [g06, g04, g09, g05],  # NH4+
+        ]
+    )
+    g0_b = jnp.array(
+        [
+            [g16, z0, z0, g15],    # Ca2+ (G0(4,2)=0, (4,3) masked)
+            [g20, g17, g18, g19],  # K+
+            [g23, g21, z0, g22],   # Mg2+ ((6,3) masked)
+        ]
+    )
+
+    # Multicomponent Bromley mixing (exact CALCACT4 F1, F2A, F2B split)
+    agama = 0.511 * ((298.0 / t_safe) ** 1.5)
+    h_dh = agama * sion / (1.0 + sion)
+
+    m_cat_a = m_kg[0:3]  # H+, Na+, NH4+
+    m_ani = m_kg[3:7]  # Cl-, SO4^2-, HSO4-, NO3-
+    m_cat_b = m_kg[7:10]  # Ca2+, K+, Mg2+
+
+    inv_i = 0.25 / ionic
+    ch_a = (_Z_SUM_A * _Z_SUM_A) * inv_i  # (3, 4)
+    term_a = g0_a + _Z_PROD_A * h_dh  # (3, 4)
+    f1_a = jnp.sum(ch_a * m_ani[None, :] * term_a, axis=1)  # (3,)
+    f2_a = jnp.sum(ch_a * m_cat_a[:, None] * term_a, axis=0)  # (4,)
+
+    ch_b = (_Z_SUM_B * _Z_SUM_B) * inv_i * _MASK_B  # (3, 4)
+    term_b = g0_b + _Z_PROD_B * h_dh  # (3, 4)
+    f1_b = jnp.sum(ch_b * m_ani[None, :] * term_b, axis=1)  # (3,)
+    f2_b = jnp.sum(ch_b * m_cat_b[:, None] * term_b, axis=0)  # (4,)
+
+    # GA(i, j) for i in 0..2, j in 0..3; GB(i, j) for i in 0..2 (Ca,K,Mg), j in 0..3
+    ga = (f1_a[:, None] / _Z_CAT_A[:, None] + f2_a[None, :] / _Z_ANI[None, :]) / _Z_SUM_A - h_dh
+    gb = (f1_b[:, None] / _Z_CAT_B[:, None] + f2_b[None, :] / _Z_ANI[None, :]) / _Z_SUM_B - h_dh
+
+    # Assemble log10(GAMA(1..23)) exactly matching CALCACT4 L4884-4908
+    lg01 = ga[1, 0] * _ZZ_PAIR[0]   # NaCl
+    lg02 = ga[1, 1] * _ZZ_PAIR[1]   # Na2SO4
+    lg03 = ga[1, 3] * _ZZ_PAIR[2]   # NaNO3
+    lg04 = ga[2, 1] * _ZZ_PAIR[3]   # (NH4)2SO4
+    lg05 = ga[2, 3] * _ZZ_PAIR[4]   # NH4NO3
+    lg06 = ga[2, 0] * _ZZ_PAIR[5]   # NH4Cl
+    lg07 = ga[0, 1] * _ZZ_PAIR[6]   # 2H-SO4
+    lg08 = ga[0, 2] * _ZZ_PAIR[7]   # H-HSO4
+    lg09 = ga[2, 2] * _ZZ_PAIR[8]   # NH4HSO4
+    lg10 = ga[0, 3] * _ZZ_PAIR[9]   # HNO3
+    lg11 = ga[0, 0] * _ZZ_PAIR[10]  # HCl
+    lg12 = ga[1, 2] * _ZZ_PAIR[11]  # NaHSO4
+    lg13 = 0.20 * (3.0 * lg04 + 2.0 * lg09)  # LC
+    lg14 = z0                        # CaSO4
+    lg15 = gb[0, 3] * _ZZ_PAIR[14]  # Ca(NO3)2
+    lg16 = gb[0, 0] * _ZZ_PAIR[15]  # CaCl2
+    lg17 = gb[1, 1] * _ZZ_PAIR[16]  # K2SO4
+    lg18 = gb[1, 2] * _ZZ_PAIR[17]  # KHSO4
+    lg19 = gb[1, 3] * _ZZ_PAIR[18]  # KNO3
+    lg20 = gb[1, 0] * _ZZ_PAIR[19]  # KCl
+    lg21 = gb[2, 1] * _ZZ_PAIR[20]  # MgSO4
+    lg22 = gb[2, 3] * _ZZ_PAIR[21]  # Mg(NO3)2
+    lg23 = gb[2, 0] * _ZZ_PAIR[22]  # MgCl2
+
+    log10_gama = jnp.stack(
+        [
+            lg01, lg02, lg03, lg04, lg05, lg06, lg07, lg08, lg09, lg10,
+            lg11, lg12, lg13, lg14, lg15, lg16, lg17, lg18, lg19, lg20,
+            lg21, lg22, lg23,
+        ]
+    )
+    log10_gama = _safe_clip(log10_gama, LOG10_GAMA_MIN, LOG10_GAMA_MAX)
+    return log10_gama * LN10, ionic
+
+
+def calc_activity_coeffs(
+    molal: jax.Array,
+    water: jax.Array,
+    temp: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Compute CMAQ Kusik-Meissner / Bromley mean ionic activity coefficients.
+
+    Supports both single-cell ``(10,)`` and arbitrary leading batch dimensions
+    ``(..., 10)``.
+
+    Args:
+        molal: Aqueous ion concentrations ``(H+, Na+, NH4+, Cl-, SO4^2-, HSO4-,
+            NO3-, Ca^2+, K+, Mg^2+)``, shape ``(..., 10)`` ``[mol m^-3]``.
+        water: Aerosol liquid water ``W``, shape ``(...,)`` ``[kg H2O m^-3]``.
+        temp: Ambient temperature, shape ``(...,)`` ``[K]``.
+
+    Returns:
+        Tuple ``(gama, ionic)`` where ``gama`` has shape ``(..., 23)`` ``[1]``
+        and ``ionic`` has shape ``(...,)`` ``[mol kg^-1]``.
+    """
+    molal = jnp.asarray(molal, dtype=jnp.float64)
+    water = jnp.asarray(water, dtype=jnp.float64)
+    temp = jnp.asarray(temp, dtype=jnp.float64)
+
+    if molal.ndim == 1 and water.ndim == 0 and temp.ndim == 0:
+        ln_g, ionic = _calc_log_gama_and_ionic_single(molal, water, temp)
+        return jnp.exp(ln_g), ionic
+
+    batch_shape = jnp.broadcast_shapes(molal.shape[:-1], water.shape, temp.shape)
+    m_b = jnp.broadcast_to(molal, batch_shape + (N_IONS,)).reshape(-1, N_IONS)
+    w_b = jnp.broadcast_to(water, batch_shape).reshape(-1)
+    t_b = jnp.broadcast_to(temp, batch_shape).reshape(-1)
+    ln_g_b, i_b = jax.vmap(_calc_log_gama_and_ionic_single)(m_b, w_b, t_b)
+    return jnp.exp(ln_g_b).reshape(batch_shape + (N_PAIR,)), i_b.reshape(batch_shape)
+
+
+# ---------------------------------------------------------------------------
+# Unified Forward-mode equilibrium physics & residual F_fwd(x, theta) = 0
+# ---------------------------------------------------------------------------
+def _fwd_effective_log_k(
+    omega: jax.Array,
+    ln_g_act: jax.Array,
+    rh: jax.Array,
+    temp: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Compute effective log equilibrium constants for Forward mode.
+
+    Args:
+        omega: Natural log of aerosol liquid water ``ln(W)``, shape ``()`` ``[1]``
+            where ``W`` is in ``[kg H2O m^-3]``.
+        ln_g_act: Natural logs of active activity coefficients
+            ``(ln g5, ln g7, ln g8, ln g10, ln g11)``, shape ``(5,)`` ``[1]``.
+        rh: Ambient fractional relative humidity, shape ``()`` ``[1]``.
+        temp: Ambient temperature, shape ``()`` ``[K]``.
+
+    Returns:
+        Tuple ``(ln_a1, ln_aw, ln_anh3, ln_ahno3, ln_ahcl)``, each shape ``()`` ``[1]``
+        (in natural-log concentration units consistent with ``[mol m^-3]``):
+        - ``ln_a1``: ``ln(K1 * W * g8^2 / g7^3)``
+        - ``ln_aw``: ``ln(Kw * RH * W^2)``
+        - ``ln_anh3``: ``ln((K21 * K22 / Kw) * R * T * (g10 / g5)^2)``
+        - ``ln_ahno3``: ``ln(K4 * R * T * (W / g10)^2)``
+        - ``ln_ahcl``: ``ln(K3 * R * T * (W / g11)^2)``
+    """
+    ln_k1, ln_k21, ln_k22, ln_k3, _, ln_k4, _, ln_kw = calc_equilibrium_log_constants(temp)
+    t_safe = _safe_clip(temp, 150.0, 400.0)
+    ln_rt = jnp.log(R_GAS_ISO * t_safe)
+    rh_eff = _safe_clip(rh, RH_EFF_MIN, 1.0)
+    ln_rh = jnp.log(rh_eff)
+
+    # ln_g_act = (ln_g5, ln_g7, ln_g8, ln_g10, ln_g11)
+    lg5, lg7, lg8, lg10, lg11 = ln_g_act[0], ln_g_act[1], ln_g_act[2], ln_g_act[3], ln_g_act[4]
+
+    ln_a1 = ln_k1 + omega + 2.0 * lg8 - 3.0 * lg7
+    ln_aw = ln_kw + ln_rh + 2.0 * omega
+    ln_anh3 = (ln_k21 + ln_k22 - ln_kw) + ln_rt + 2.0 * (lg10 - lg5)
+    ln_ahno3 = ln_k4 + ln_rt + 2.0 * (omega - lg10)
+    ln_ahcl = ln_k3 + ln_rt + 2.0 * (omega - lg11)
+    return ln_a1, ln_aw, ln_anh3, ln_ahno3, ln_ahcl
+
+
+def _cmaq_m8_prealloc(
+    wi: jax.Array,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+    """Compute CMAQ v6.0 ``CALCM8`` (``isofwd.f:647-653, 9279-9296``) pre-allocations.
+
+    Active strictly in the metastable marine/Na-rich regime ``M8``:
+    ``SO4RAT >= 2.0``, ``CRNARAT >= 2.0``, ``CRRAT <= 2.0``, and ``w_so4 > 0``.
+
+    Args:
+        wi: Non-negative total component concentrations ``(Na, SO4, NH4, NO3, Cl,
+            Ca, K, Mg)``, shape ``(8,)`` ``[mol m^-3]``.
+
+    Returns:
+        Tuple ``(is_m8, na_m8, k_m8, mg_m8, so4_m8, chi8, chi5, chi7, chi6)``,
+        each scalar ``()`` (``is_m8`` bool, others ``[mol m^-3]``).
+    """
+    w_na, w_so4, w_nh4, w_no3, w_cl, w_ca, w_k, w_mg = (
+        wi[IDX_NA], wi[IDX_SO4], wi[IDX_NH4], wi[IDX_NO3],
+        wi[IDX_CL], wi[IDX_CA], wi[IDX_K], wi[IDX_MG],
+    )
+    sum_cr = w_ca + w_k + w_mg
+    sum_crna = w_na + sum_cr
+    sum_cat = w_nh4 + sum_crna
+    is_m8 = (
+        (w_so4 > 0.0)
+        & (sum_cat >= 2.0 * w_so4)
+        & (sum_crna >= 2.0 * w_so4)
+        & (sum_cr <= 2.0 * w_so4)
+    )
+    chi11 = _safe_min_nonneg(w_ca, w_so4)
+    so4fr = _clip_nonneg(w_so4 - chi11)
+    chi9 = _safe_min_nonneg(0.5 * w_k, so4fr)
+    so4fr = _clip_nonneg(so4fr - chi9)
+    chi10 = _safe_min_nonneg(w_mg, so4fr)
+    so4fr = _clip_nonneg(so4fr - chi10)
+    chi1 = so4fr
+    frna = _clip_nonneg(w_na - 2.0 * chi1)
+    chi8 = _safe_min_nonneg(frna, w_no3)
+    chi5 = _clip_nonneg(w_no3 - chi8)
+    chi7 = _safe_min_nonneg(_clip_nonneg(frna - chi8), w_cl)
+    chi6 = _clip_nonneg(w_cl - chi7)
+    na_m8 = chi8 + chi7 + 2.0 * chi1
+    k_m8 = 2.0 * chi9
+    mg_m8 = chi10
+    so4_m8 = chi1 + chi9 + chi10
+    return is_m8, na_m8, k_m8, mg_m8, so4_m8, chi8, chi5, chi7, chi6
+
+
+def _fwd_charge_and_deriv(
+    y: jax.Array,
+    wi: jax.Array,
+    ln_a1: jax.Array,
+    ln_aw: jax.Array,
+    ln_anh3: jax.Array,
+    ln_ahno3: jax.Array,
+    ln_ahcl: jax.Array,
+    *,
+    cmaq_m8_compat: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Cancellation-free forward-mode electroneutrality ``(f(y), df/dy)``.
+
+    Strictly increasing in ``y = ln([H+])`` with ``df/dy > 0`` everywhere.
+    Uses per-species major/minor splitting across ``s_i = 0.5`` so all neutral-salt
+    counterions (``NaCl``, ``(NH4)2SO4``, ``NH4NO3``, ``NH4Cl``, ``NH4HSO4``)
+    cancel analytically in ``q_base`` before adding minor-species corrections.
+
+    Args:
+        y: ``ln([H+])`` with ``[H+]`` in ``[mol m^-3]``, shape ``()`` ``[1]``.
+        wi: Non-negative total component concentrations ``(Na, SO4, NH4, NO3, Cl,
+            Ca, K, Mg)``, shape ``(8,)`` ``[mol m^-3]``.
+        ln_a1: Effective log bisulfate constant, shape ``()`` ``[1]``.
+        ln_aw: Effective log water autoprotolysis constant, shape ``()`` ``[1]``.
+        ln_anh3: Effective log ``NH3`` partitioning constant, shape ``()`` ``[1]``.
+        ln_ahno3: Effective log ``HNO3`` partitioning constant, shape ``()`` ``[1]``.
+        ln_ahcl: Effective log ``HCl`` partitioning constant, shape ``()`` ``[1]``.
+
+    Returns:
+        Tuple ``(f_val, df_dy)``, each shape ``()`` ``[mol m^-3]``.
+    """
+    w_na, w_so4, w_nh4, w_no3, w_cl, w_ca, w_k, w_mg = (
+        wi[IDX_NA], wi[IDX_SO4], wi[IDX_NH4], wi[IDX_NO3],
+        wi[IDX_CL], wi[IDX_CA], wi[IDX_K], wi[IDX_MG],
+    )
+
+    caso4 = _safe_min_nonneg(w_ca, w_so4)
+    s_tot = w_so4 - caso4
+    ca_aq = w_ca - caso4
+    q_nv = w_na + w_k + 2.0 * w_mg + 2.0 * ca_aq
+
+    h = _safe_exp(y)
+    oh = _safe_exp(ln_aw - y)
+
+    s_hso4, s_so4, ds_hso4 = _sigmoid_and_deriv(y - ln_a1)
+    s_nh4, s_nh3g, ds_nh4 = _sigmoid_and_deriv(y + ln_anh3)
+    s_no3m, s_hno3g, ds_no3 = _sigmoid_and_deriv(ln_ahno3 - y)
+    s_clm, s_hclg, ds_cl = _sigmoid_and_deriv(ln_ahcl - y)
+
+    # Algebraically identical per-species major/minor splitting: every dominant ion
+    # (s_i > 0.5) cancels analytically in q_base while minor terms stay <= 0.5 * w_i.
+    base_nh4 = jnp.where(s_nh4 > 0.5, w_nh4, 0.0)
+    minor_nh4 = jnp.where(s_nh4 > 0.5, -w_nh4 * s_nh3g, w_nh4 * s_nh4)
+
+    base_so4 = jnp.where(s_so4 > 0.5, -2.0 * s_tot, -s_tot)
+    minor_so4 = jnp.where(s_so4 > 0.5, s_tot * s_hso4, -s_tot * s_so4)
+
+    base_no3 = jnp.where(s_no3m > 0.5, -w_no3, 0.0)
+    minor_no3 = jnp.where(s_no3m > 0.5, w_no3 * s_hno3g, -w_no3 * s_no3m)
+
+    base_cl = jnp.where(s_clm > 0.5, -w_cl, 0.0)
+    minor_cl = jnp.where(s_clm > 0.5, w_cl * s_hclg, -w_cl * s_clm)
+
+    q_base = q_nv + base_nh4 + base_so4 + base_no3 + base_cl
+    f_val = q_base + h - oh + minor_nh4 + minor_so4 + minor_no3 + minor_cl
+
+    df_dy = (
+        h
+        + oh
+        + w_nh4 * ds_nh4
+        + s_tot * ds_hso4
+        + w_no3 * ds_no3
+        + w_cl * ds_cl
+    )
+    if not cmaq_m8_compat:
+        return f_val, df_dy
+
+    # Opt-in CMAQ v6.0 CALCM8 compatibility (isofwd.f L9279-9493):
+    # enforces NO3- >= chi8 (NaNO3 floor) and Cl- >= chi7 (NaCl floor) with
+    # zero net fixed charge and post-convergence HSO4- splitting (CALCHS4).
+    is_m8, _, _, _, _, chi8, chi5, chi7, chi6 = _cmaq_m8_prealloc(wi)
+    psi5_raw = jnp.where(s_no3m > 0.5, chi5 - w_no3 * s_hno3g, w_no3 * s_no3m - chi8)
+    psi6_raw = jnp.where(s_clm > 0.5, chi6 - w_cl * s_hclg, w_cl * s_clm - chi7)
+    psi5_pos = psi5_raw > 0.0
+    psi6_pos = psi6_raw > 0.0
+    psi5 = jnp.where(psi5_pos, psi5_raw, 0.0)
+    psi6 = jnp.where(psi6_pos, psi6_raw, 0.0)
+    f_m8 = h - oh + w_nh4 * s_nh4 - psi5 - psi6
+    df_m8 = (
+        h
+        + oh
+        + w_nh4 * ds_nh4
+        + jnp.where(psi5_pos, w_no3 * ds_no3, 0.0)
+        + jnp.where(psi6_pos, w_cl * ds_cl, 0.0)
+    )
+    return jnp.where(is_m8, f_m8, f_val), jnp.where(is_m8, df_m8, df_dy)
+
+
+def _solve_1d_y_bracketed(
+    f_and_df,
+    y_lo: jax.Array,
+    y_hi: jax.Array,
+    y_init: jax.Array,
+    n_iter: int = 36,
+) -> jax.Array:
+    """Branchless safeguarded Newton-bisection (standard RTSAFE) in ``y = ln([H+])``.
+
+    Uses both the standard RTSAFE step-size test ``|2 * f| > |dx_old * df|`` and
+    a residual-reduction check after Newton steps (``|f| > 0.25 * |f_prev|``) to
+    eliminate exponential-wall linear creep (where ``|f_new / f_old| = 1/e ≈ 0.37``),
+    bisects whenever ``df <= 1e-300`` or non-finite, and applies the final valid
+    Newton update on the converging step.
+
+    Args:
+        f_and_df: Callable ``y -> (f(y), df/dy)`` with ``df/dy >= 0``.
+        y_lo: Lower bracket with ``f(y_lo) <= 0``, shape ``()`` ``[1]``.
+        y_hi: Upper bracket with ``f(y_hi) >= 0``, shape ``()`` ``[1]``.
+        y_init: Initial guess for ``y = ln([H+])``, shape ``()`` ``[1]``.
+        n_iter: Fixed iteration count for ``jax.lax.fori_loop``.
+
+    Returns:
+        Converged root ``y_star``, shape ``()`` ``[1]``.
+    """
+    span0 = jnp.maximum(y_hi - y_lo, 1.0e-12)
+    y0 = jnp.clip(y_init, y_lo + 1.0e-12 * span0, y_hi - 1.0e-12 * span0)
+
+    def _body(_, carry):
+        y, lo, hi, dx_old, f_prev, prev_newt, done = carry
+        f, df = f_and_df(y)
+        lo_new = jnp.where(f < 0.0, y, lo)
+        hi_new = jnp.where(f > 0.0, y, hi)
+        span = hi_new - lo_new
+
+        valid_df = (df > 1.0e-300) & jnp.isfinite(df) & jnp.isfinite(f)
+        df_safe = jnp.where(valid_df, df, 1.0)
+        dy = jnp.where(valid_df, f / df_safe, 0.0)
+        y_newt = y - dy
+
+        in_bracket = (y_newt > lo_new) & (y_newt < hi_new) & jnp.isfinite(y_newt)
+        # Standard RTSAFE step check + exponential-wall check (|f_new/f_old| > 0.25)
+        slow_newt = (jnp.abs(2.0 * f) > jnp.abs(dx_old * df)) | (
+            prev_newt & (jnp.abs(f) > 0.25 * jnp.abs(f_prev))
+        )
+        use_newt = valid_df & in_bracket & (~slow_newt)
+
+        y_mid = 0.5 * (lo_new + hi_new)
+        y_next = jnp.where(use_newt, y_newt, y_mid)
+        # Standard Press et al. RTSAFE sets dx_old = full bracket width on bisection
+        # so the next step accepts quadratic Newton whenever |dy| <= 0.5 * span.
+        dx_next = jnp.where(use_newt, jnp.abs(dy), span)
+
+        converged = (
+            (span <= 1.0e-14 * (1.0 + jnp.abs(y)))
+            | (valid_df & (jnp.abs(f) <= 1.0e-15 * df_safe))
+            | (valid_df & (jnp.abs(dy) <= 1.0e-14 * (1.0 + jnp.abs(y))))
+        )
+        # Apply final valid interior Newton step on the converging iteration instead of
+        # discarding it (if y_newt == lo/hi within 1 ULP, retain y cleanly).
+        y_step = jnp.where(converged & use_newt, y_newt, jnp.where(converged, y, y_next))
+        y_out = jnp.where(done, y, y_step)
+        return (
+            y_out,
+            jnp.where(done, lo, lo_new),
+            jnp.where(done, hi, hi_new),
+            jnp.where(done, dx_old, dx_next),
+            jnp.where(done, f_prev, f),
+            jnp.where(done, prev_newt, use_newt),
+            done | converged,
+        )
+
+    y_star, _, _, _, _, _, _ = jax.lax.fori_loop(
+        0,
+        n_iter,
+        _body,
+        (y0, y_lo, y_hi, span0, jnp.asarray(1.0e300), jnp.asarray(False), jnp.asarray(False)),
+    )
+    return y_star
+
+
+def _fwd_y_bracket(wi: jax.Array, ln_aw: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Guaranteed analytic bracket ``[y_lo, y_hi]`` with ``f_fwd(y_lo) < 0 < f_fwd(y_hi)``.
+
+    Args:
+        wi: Non-negative total component concentrations, shape ``(8,)`` ``[mol m^-3]``.
+        ln_aw: Effective log water autoprotolysis constant, shape ``()`` ``[1]``.
+
+    Returns:
+        Tuple ``(y_lo, y_hi)``, each shape ``()`` ``[1]``.
+    """
+    w_na, w_so4, w_nh4, w_no3, w_cl, w_ca, w_k, w_mg = (
+        wi[IDX_NA], wi[IDX_SO4], wi[IDX_NH4], wi[IDX_NO3],
+        wi[IDX_CL], wi[IDX_CA], wi[IDX_K], wi[IDX_MG],
+    )
+
+    caso4 = _safe_min_nonneg(w_ca, w_so4)
+    s_tot = w_so4 - caso4
+    ca_aq = w_ca - caso4
+
+    q_plus = w_na + w_k + 2.0 * w_mg + 2.0 * ca_aq + w_nh4
+    q_minus = 2.0 * s_tot + w_no3 + w_cl
+
+    sqrt_aw = _safe_exp(0.5 * ln_aw)
+    h_hi = jnp.maximum(q_minus + jnp.hypot(q_minus, 2.0 * sqrt_aw), 2.0 * sqrt_aw) * 2.0
+    oh_lo = jnp.maximum(q_plus + jnp.hypot(q_plus, 2.0 * sqrt_aw), 2.0 * sqrt_aw) * 2.0
+
+    y_hi = _safe_clip(_safe_log(h_hi, 1.0e-120) + 1.5, -200.0, 50.0)
+    y_lo = _safe_clip(ln_aw - _safe_log(oh_lo, 1.0e-120) - 1.5, -250.0, 40.0)
+    # Guarantee strict ordering
+    y_lo = jnp.minimum(y_lo, y_hi - 2.0)
+    return y_lo, y_hi
+
+
+def _fwd_speciate_from_x(
+    x: jax.Array,
+    theta: jax.Array,
+    *,
+    cmaq_m8_compat: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Unpack forward state ``x = (y, omega, ln_g5, ln_g7, ln_g8, ln_g10, ln_g11)``.
+
+    Args:
+        x: Forward equilibrium state vector, shape ``(7,)`` ``[1]``.
+        theta: Non-negative parameter vector ``(wi[0..7], rh, temp)``, shape ``(10,)``.
+
+    Returns:
+        Tuple ``(molal, gas, oh, caso4, m_comp_zsr, water)`` with shapes
+        ``(10,), (3,), (), (), (8,), ()`` in ``[mol m^-3]`` and ``[kg H2O m^-3]``.
+    """
+    y = x[0]
+    omega = x[1]
+    ln_g_act = x[2:7]
+
+    wi = theta[0:8]
+    rh = theta[8]
+    temp = theta[9]
+    water = _safe_exp(omega)
+
+    ln_a1, ln_aw, ln_anh3, ln_ahno3, ln_ahcl = _fwd_effective_log_k(omega, ln_g_act, rh, temp)
+
+    w_na, w_so4, w_nh4, w_no3, w_cl, w_ca, w_k, w_mg = (
+        wi[0], wi[1], wi[2], wi[3], wi[4], wi[5], wi[6], wi[7]
+    )
+    caso4 = _safe_min_nonneg(w_ca, w_so4)
+    s_tot = w_so4 - caso4
+    ca_aq = w_ca - caso4
+
+    h = _safe_exp(y)
+    oh = _safe_exp(ln_aw - y)
+
+    s_hso4, s_so4, _ = _sigmoid_and_deriv(y - ln_a1)
+    s_nh4, s_nh3g, _ = _sigmoid_and_deriv(y + ln_anh3)
+    s_no3m, s_hno3g, _ = _sigmoid_and_deriv(ln_ahno3 - y)
+    s_clm, s_hclg, _ = _sigmoid_and_deriv(ln_ahcl - y)
+
+    so4_m = s_tot * s_so4
+    hso4_m = s_tot * s_hso4
+    nh4_m = w_nh4 * s_nh4
+    no3_m = w_no3 * s_no3m
+    cl_m = w_cl * s_clm
+
+    g_nh3 = w_nh4 * s_nh3g
+    g_hno3 = w_no3 * s_hno3g
+    g_hcl = w_cl * s_hclg
+
+    molal = jnp.stack([h, w_na, nh4_m, cl_m, so4_m, hso4_m, no3_m, ca_aq, w_k, w_mg])
+    gas = jnp.stack([g_nh3, g_hno3, g_hcl])
+    m_comp_zsr = jnp.stack([w_na, w_so4, nh4_m, no3_m, cl_m, w_ca, w_k, w_mg])
+    if not cmaq_m8_compat:
+        return molal, gas, oh, caso4, m_comp_zsr, water
+
+    is_m8, na_m8, k_m8, mg_m8, so4_m8, chi8, chi5, chi7, chi6 = _cmaq_m8_prealloc(wi)
+    psi5_raw = jnp.where(s_no3m > 0.5, chi5 - w_no3 * s_hno3g, w_no3 * s_no3m - chi8)
+    psi6_raw = jnp.where(s_clm > 0.5, chi6 - w_cl * s_hclg, w_cl * s_clm - chi7)
+    psi5 = _clip_nonneg(psi5_raw)
+    psi6 = _clip_nonneg(psi6_raw)
+    no3_m8 = chi8 + psi5
+    cl_m8 = chi7 + psi6
+    g_hno3_m8 = _clip_nonneg(chi5 - psi5)
+    g_hcl_m8 = _clip_nonneg(chi6 - psi6)
+    zero = jnp.zeros_like(h)
+    molal_m8 = jnp.stack([h, na_m8, nh4_m, cl_m8, so4_m8, zero, no3_m8, zero, k_m8, mg_m8])
+    gas_m8 = jnp.stack([g_nh3, g_hno3_m8, g_hcl_m8])
+    m_zsr_m8 = jnp.stack([na_m8, w_so4, nh4_m, no3_m8, cl_m8, w_ca, k_m8, mg_m8])
+    return (
+        jnp.where(is_m8, molal_m8, molal),
+        jnp.where(is_m8, gas_m8, gas),
+        oh,
+        caso4,
+        jnp.where(is_m8, m_zsr_m8, m_comp_zsr),
+        water,
+    )
+
+
+def _fwd_residual(
+    x: jax.Array,
+    theta: jax.Array,
+    row0_scale: jax.Array | None = None,
+    *,
+    cmaq_m8_compat: bool = False,
+) -> jax.Array:
+    """7D coupled metastable equilibrium residual ``F_fwd(x, theta) = 0``.
+
+    State ``x = (y, omega, ln_g5, ln_g7, ln_g8, ln_g10, ln_g11)`` (shape ``(7,)``):
+    - ``F[0]``: Row-equilibrated charge balance ``f_fwd(y) / s_0``
+    - ``F[1]``: Log-water fixed-point ``omega - ln(W_zsr(m(x), RH))``
+    - ``F[2:7]``: Log-activity fixed-point ``ln_g_act - ln_g_km(m(x), exp(omega), T)``
+
+    Args:
+        x: Forward state vector, shape ``(7,)`` ``[1]``.
+        theta: Non-negative parameter vector ``(wi[0..7], rh, temp)``, shape ``(10,)``.
+        row0_scale: Optional fixed row-0 scaling factor ``s_0``, shape ``()`` ``[mol m^-3]``.
+
+    Returns:
+        Dimensionless residual vector ``F_fwd``, shape ``(7,)`` ``[1]``.
+    """
+    y = x[0]
+    omega = x[1]
+    ln_g_act = x[2:7]
+
+    wi = theta[0:8]
+    rh = theta[8]
+    temp = theta[9]
+
+    ln_a1, ln_aw, ln_anh3, ln_ahno3, ln_ahcl = _fwd_effective_log_k(omega, ln_g_act, rh, temp)
+    f0, df0_dy = _fwd_charge_and_deriv(
+        y, wi, ln_a1, ln_aw, ln_anh3, ln_ahno3, ln_ahcl, cmaq_m8_compat=cmaq_m8_compat
+    )
+
+    if row0_scale is None:
+        s0 = jax.lax.stop_gradient(jnp.maximum(df0_dy, 1.0e-300))
+    else:
+        s0 = row0_scale
+
+    molal, _, _, _, m_comp_zsr, water = _fwd_speciate_from_x(
+        x, theta, cmaq_m8_compat=cmaq_m8_compat
+    )
+    w_zsr = calc_zsr_water(m_comp_zsr, rh, w_regime=wi, mode_reverse=False)
+    ln_w_zsr = _safe_log(w_zsr, W_MIN)
+
+    ln_g_all, _ = _calc_log_gama_and_ionic_single(molal, water, temp)
+    ln_g_km = ln_g_all[_ACT_GAMA_IDX]
+
+    return jnp.concatenate(
+        [
+            jnp.array([f0 / s0, omega - ln_w_zsr]),
+            ln_g_act - ln_g_km,
+        ]
+    )
+
+
+@partial(jax.jit, static_argnums=(6, 7))
+def _fwd_solve_inner_y(
+    omega: jax.Array,
+    ln_g_act: jax.Array,
+    wi: jax.Array,
+    rh: jax.Array,
+    temp: jax.Array,
+    y_init: jax.Array,
+    n_inner: int = 32,
+    cmaq_m8_compat: bool = False,
+) -> jax.Array:
+    """Solve inner 1D charge neutrality ``f_fwd(y) = 0`` for fixed ``(omega, ln_g_act)``."""
+    ln_a1, ln_aw, ln_anh3, ln_ahno3, ln_ahcl = _fwd_effective_log_k(omega, ln_g_act, rh, temp)
+    y_lo, y_hi = _fwd_y_bracket(wi, ln_aw)
+    return _solve_1d_y_bracketed(
+        lambda y: _fwd_charge_and_deriv(
+            y, wi, ln_a1, ln_aw, ln_anh3, ln_ahno3, ln_ahcl, cmaq_m8_compat=cmaq_m8_compat
+        ),
+        y_lo,
+        y_hi,
+        y_init,
+        n_iter=n_inner,
+    )
+
+
+@partial(jax.jit, static_argnums=(3, 4))
+def _eval_fwd_G(
+    z: jax.Array,
+    y_hint: jax.Array,
+    theta: jax.Array,
+    n_inner: int = 24,
+    cmaq_m8_compat: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Evaluate Forward fixed-point map ``G_fwd(z) = (ln W_zsr, ln gamma_KM)`` on ``f0(y*, z) = 0``.
+
+    Args:
+        z: Reduced state ``(omega, ln_g5, ln_g7, ln_g8, ln_g10, ln_g11)``, shape ``(6,)`` ``[1]``.
+        y_hint: Initial guess for ``y = ln[H+]``, shape ``()`` ``[1]``.
+        theta: Non-negative parameter vector ``(wi[0..7], rh, temp)``, shape ``(10,)``.
+        n_inner: Inner 1D safeguarded Newton-bisection iterations.
+        cmaq_m8_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
+
+    Returns:
+        Tuple ``(y_star, g_z)`` with ``y_star`` shape ``()`` ``[1]`` and ``g_z`` shape ``(6,)`` ``[1]``.
+    """
+    wi = theta[0:8]
+    rh = theta[8]
+    temp = theta[9]
+    omega = z[0]
+    ln_g = z[1:6]
+
+    y_star = _fwd_solve_inner_y(
+        omega, ln_g, wi, rh, temp, y_hint, n_inner=n_inner, cmaq_m8_compat=cmaq_m8_compat
+    )
+    x = jnp.concatenate([jnp.array([y_star]), z])
+    molal, _, _, _, m_comp_zsr, water = _fwd_speciate_from_x(
+        x, theta, cmaq_m8_compat=cmaq_m8_compat
+    )
+    w_zsr = calc_zsr_water(m_comp_zsr, rh, w_regime=wi, mode_reverse=False)
+    ln_w_zsr = _safe_log(w_zsr, W_MIN)
+    ln_g_all, _ = _calc_log_gama_and_ionic_single(molal, water, temp)
+    g_z = jnp.concatenate([jnp.array([ln_w_zsr]), ln_g_all[_ACT_GAMA_IDX]])
+    return y_star, g_z
+
+
+def _schur_lm_loop(
+    z0: jax.Array,
+    y0: jax.Array,
+    res_fn: Callable[[jax.Array], jax.Array],
+    eval_G: Callable[[jax.Array, jax.Array], tuple[jax.Array, jax.Array]],
+    z_lo: jax.Array,
+    z_hi: jax.Array,
+    n_iter: int | jax.Array,
+    max_step: float = 6.0,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Adaptive Schur-complement Marquardt-LM solver on the exact charge manifold ``f0(y*(z), z) = 0``.
+
+    Computes the exact reduced Jacobian ``J_red = J_zz - J_zy J_yy^{-1} J_yz`` from
+    a single forward-mode Jacobian of ``res_fn`` (never differentiating through
+    inner 1D RTSAFE), then takes an exact Newton step (when ``lam <= 1e-8``) or a
+    Marquardt-damped LM step with 3-point first-accept Armijo backtracking.
+
+    Args:
+        z0: Initial reduced state ``z``, shape ``(d,)`` ``[1]``.
+        y0: Initial ``y = ln[H+]`` on the charge manifold, shape ``()`` ``[1]``.
+        res_fn: Full ``(d+1)``-D residual ``F(x)`` where ``x = (y, z)``.
+        eval_G: Fixed-point map ``(z, y_hint) -> (y_star, G(z))`` on ``f0 = 0``.
+        z_lo: Lower physical bounds for ``z``, shape ``(d,)`` ``[1]``.
+        z_hi: Upper physical bounds for ``z``, shape ``(d,)`` ``[1]``.
+        n_iter: Number of Schur-LM iterations (static or traced scalar integer).
+        max_step: Maximum infinity-norm step size in ``z`` ``[1]``.
+
+    Returns:
+        Tuple ``(z_star, y_star, res_inf)`` with ``z_star`` shape ``(d,)``,
+        ``y_star`` shape ``()``, and final reduced residual infinity norm ``res_inf`` shape ``()``.
+    """
+    d = z0.shape[0]
+    eye_d = jnp.eye(d, dtype=jnp.float64)
+    ls_fracs = jnp.array([1.0, 0.25, 0.015625], dtype=jnp.float64)
+
+    y_init, g_init = eval_G(z0, y0)
+    r_init = z0 - g_init
+    res0_inf = jnp.max(jnp.abs(r_init))
+    m_init = 0.5 * jnp.sum(r_init * r_init)
+    m_init = jnp.where(jnp.isfinite(m_init), m_init, 1.0e300)
+    done0 = res0_inf < 1.0e-13
+
+    def _step_fn(carry):
+        z, y, r, m0, lam, _ = carry
+        x_cur = jnp.concatenate([jnp.array([y]), z])
+        jx = jax.jacfwd(res_fn)(x_cur)
+
+        j_yy = jx[0, 0]
+        j_yy_safe = jnp.where(jnp.abs(j_yy) > 1.0e-30, j_yy, 1.0)
+        j_yz = jx[0, 1:]
+        j_zy = jx[1:, 0]
+        j_zz = jx[1:, 1:]
+        j_red = j_zz - jnp.outer(j_zy, j_yz) / j_yy_safe
+
+        # Pure Newton when lam <= 1e-8; Marquardt-scaled LM otherwise
+        dz_newt = -jnp.linalg.solve(j_red + 1.0e-14 * eye_d, r)
+        jtj = j_red.T @ j_red
+        g_vec = j_red.T @ r
+        diag_scale = jnp.diag(jnp.diag(jtj) + 1.0)
+        dz_lm = -jnp.linalg.solve(jtj + lam * diag_scale, g_vec)
+
+        use_newt = (lam <= 1.0e-8) & jnp.all(jnp.isfinite(dz_newt))
+        dz_raw = jnp.where(use_newt, dz_newt, dz_lm)
+        dz_raw = jnp.where(jnp.all(jnp.isfinite(dz_raw)), dz_raw, jnp.zeros_like(z))
+
+        step_norm = jnp.max(jnp.abs(dz_raw))
+        scale = jnp.where(
+            step_norm > max_step, max_step / jnp.maximum(step_norm, 1.0e-30), 1.0
+        )
+        dz = dz_raw * scale
+
+        # Compact 3-point first-accept Armijo backtracking (single HLO copy of eval_G)
+        def _ls_eval(ls_carry, k):
+            z_b, y_b, r_b, m_b, _, _ = ls_carry
+            frac = ls_fracs[k]
+            zc = _safe_clip(z + frac * dz, z_lo, z_hi)
+            dy_pred = _safe_clip(-jnp.dot(j_yz, zc - z) / j_yy_safe, -20.0, 20.0)
+            yc, gc = eval_G(zc, y + dy_pred)
+            rc = zc - gc
+            mc = 0.5 * jnp.sum(rc * rc)
+            mc = jnp.where(jnp.isfinite(mc), mc, 1.0e300)
+            ok = mc < m0
+            return (
+                jnp.where(ok, zc, z_b),
+                jnp.where(ok, yc, y_b),
+                jnp.where(ok, rc, r_b),
+                jnp.where(ok, mc, m_b),
+                ok,
+                jnp.where(ok, k, jnp.asarray(-1, dtype=jnp.int32)),
+            )
+
+        def _ls_body(k, ls_carry):
+            accepted = ls_carry[4]
+            return jax.lax.cond(
+                accepted, lambda c: c, lambda c: _ls_eval(c, k), ls_carry
+            )
+
+        ls_init = (z, y, r, m0, jnp.asarray(False), jnp.asarray(-1, dtype=jnp.int32))
+        z_next, y_next, r_next, m_next, accepted, acc_idx = jax.lax.fori_loop(
+            0, 3, _ls_body, ls_init
+        )
+
+        lam_next = jnp.where(
+            acc_idx == 0,
+            jnp.maximum(lam * 0.1, 1.0e-12),
+            jnp.where(
+                accepted,
+                jnp.maximum(lam * 0.5, 1.0e-12),
+                jnp.minimum(jnp.maximum(lam * 10.0, 1.0e-2), 1.0e10),
+            ),
+        )
+        done_next = jnp.max(jnp.abs(r_next)) < 1.0e-13
+        return (z_next, y_next, r_next, m_next, lam_next, done_next)
+
+    def _body(_, carry):
+        done = carry[5]
+        return jax.lax.cond(done, lambda c: c, _step_fn, carry)
+
+    init_carry = (z0, y_init, r_init, m_init, jnp.asarray(1.0e-10, dtype=jnp.float64), done0)
+    z_out, y_out, r_out, _, _, _ = jax.lax.fori_loop(0, n_iter, _body, init_carry)
+    return z_out, y_out, jnp.max(jnp.abs(r_out))
+
+
+def _schur_newton_fast_loop(
+    z0: jax.Array,
+    y0: jax.Array,
+    res_fn,
+    eval_G,
+    z_lo: jax.Array,
+    z_hi: jax.Array,
+    n_iter: int,
+    max_step: float = 6.0,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Fast branchless 1-point Schur-Newton loop for Pass-1 GPU throughput.
+
+    Avoids ``vmap(lax.cond)`` 3-point Armijo line-search duplication inside Pass 1:
+    takes a single monotonic-descent Schur-Newton step per iteration and leaves the
+    ``<1%`` difficult cells to the untouched ``_packed_rescue_batch`` solver.
+
+    Args:
+        z0: Initial reduced state ``z``, shape ``(d,)`` ``[1]``.
+        y0: Initial ``y = ln[H+]``, shape ``()`` ``[1]``.
+        res_fn: Full ``(d+1)``-D residual ``F(x)`` where ``x = (y, z)``.
+        eval_G: Fixed-point map ``(z, y_hint) -> (y_star, G(z))`` on ``f0 = 0``.
+        z_lo: Lower physical bounds for ``z``, shape ``(d,)`` ``[1]``.
+        z_hi: Upper physical bounds for ``z``, shape ``(d,)`` ``[1]``.
+        n_iter: Static Newton iteration budget.
+        max_step: Maximum infinity-norm step size in ``z`` ``[1]``.
+
+    Returns:
+        Tuple ``(z_star, y_star, res_inf)`` with ``z_star`` shape ``(d,)``,
+        ``y_star`` shape ``()``, and final reduced residual infinity norm ``res_inf``.
+    """
+    d = z0.shape[0]
+    eye_d = jnp.eye(d, dtype=jnp.float64)
+
+    y_init, g_init = eval_G(z0, y0)
+    r_init = z0 - g_init
+    m_raw0 = 0.5 * jnp.sum(r_init * r_init)
+    m_init = jnp.where(jnp.isfinite(m_raw0), m_raw0, 1.0e300)
+
+    def _body(_, carry):
+        z, y, r, m0, alpha = carry
+        done = jnp.max(jnp.abs(r)) < 1.0e-15
+        x_cur = jnp.concatenate([jnp.array([y]), z])
+        jx = jax.jacfwd(res_fn)(x_cur)
+
+        j_yy = jx[0, 0]
+        j_yy_safe = jnp.where(jnp.abs(j_yy) > 1.0e-30, j_yy, 1.0)
+        j_yz = jx[0, 1:]
+        j_zy = jx[1:, 0]
+        j_zz = jx[1:, 1:]
+        j_red = j_zz - jnp.outer(j_zy, j_yz) / j_yy_safe
+
+        dz_raw = -jnp.linalg.solve(j_red + 1.0e-14 * eye_d, r)
+        dz_raw = jnp.where(jnp.all(jnp.isfinite(dz_raw)), dz_raw, jnp.zeros_like(z))
+        step_norm = jnp.max(jnp.abs(dz_raw))
+        scale = jnp.where(
+            step_norm > max_step, max_step / jnp.maximum(step_norm, 1.0e-30), 1.0
+        )
+        dz = dz_raw * scale
+
+        zc = _safe_clip(z + alpha * dz, z_lo, z_hi)
+        dy_pred = _safe_clip(-jnp.dot(j_yz, zc - z) / j_yy_safe, -20.0, 20.0)
+        yc, gc = eval_G(zc, y + dy_pred)
+        rc = zc - gc
+        mc_raw = 0.5 * jnp.sum(rc * rc)
+        mc = jnp.where(jnp.isfinite(mc_raw), mc_raw, 1.0e300)
+        accept = (~done) & (mc < m0)
+        alpha_next = jnp.where(
+            done,
+            alpha,
+            jnp.where(
+                accept,
+                jnp.minimum(alpha * 2.0, 1.0),
+                jnp.maximum(alpha * 0.25, 1.0 / 64.0),
+            ),
+        )
+        return (
+            jnp.where(accept, zc, z),
+            jnp.where(accept, yc, y),
+            jnp.where(accept, rc, r),
+            jnp.where(accept, mc, m0),
+            alpha_next,
+        )
+
+    z_out, y_out, r_out, _, _ = jax.lax.fori_loop(
+        0, n_iter, _body, (z0, y_init, r_init, m_init, jnp.asarray(1.0, dtype=jnp.float64))
+    )
+    return z_out, y_out, jnp.max(jnp.abs(r_out))
+
+
+def _adaptive_picard_loop(
+    z0: jax.Array,
+    y0: jax.Array,
+    eval_G: Callable[[jax.Array, jax.Array], tuple[jax.Array, jax.Array]],
+    z_lo: jax.Array,
+    z_hi: jax.Array,
+    n_iter: int = 200,
+    alpha_init: float = 0.20,
+    alpha_min: float = 0.005,
+    alpha_max: float = 0.35,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Zero-Jacobian adaptive-damping fixed-point solver on ``z = G(z)``.
+
+    Automatically adapts the relaxation factor ``alpha`` using the directional
+    residual inner product ``dot(r_next, r)``:
+    - When ``dot(r_next, r) < 0`` (sign-flip oscillation on steep high-``I``
+      cliffs with ``eig(J_red) ~ 10-150``), halves ``alpha`` down to ``alpha_min``
+      until ``|1 - alpha * lambda_max| < 1``.
+    - When ``dot(r_next, r) >= 0`` (monotone march across bisulfate saddles or
+      evaporation ramps), grows ``alpha`` up to ``alpha_max`` to traverse
+      long ramps rapidly without stalling in non-zero merit dips.
+
+    Args:
+        z0: Initial reduced state ``z``, shape ``(d,)`` ``[1]``.
+        y0: Initial ``y = ln[H+]``, shape ``()`` ``[1]``.
+        eval_G: Fixed-point map ``(z, y_hint) -> (y_star, G(z))`` on ``f0 = 0``.
+        z_lo: Lower physical bounds for ``z``, shape ``(d,)`` ``[1]``.
+        z_hi: Upper physical bounds for ``z``, shape ``(d,)`` ``[1]``.
+        n_iter: Maximum damped fixed-point iterations (default ``200``).
+        alpha_init: Initial relaxation factor (default ``0.20``).
+        alpha_min: Minimum relaxation factor for steep cliffs (default ``0.005``).
+        alpha_max: Maximum relaxation factor for smooth ramps (default ``0.35``).
+
+    Returns:
+        Tuple ``(z_pol, y_pol, best_z, best_y, best_res_inf)`` where
+        ``(z_pol, y_pol)`` is ``(best_z, best_y)`` if ``best_res_inf < 1e-3``
+        else the final iterate ``(z_end, y_end)`` so Schur-LM polishes from
+        the far side of traversed saddles.
+    """
+    y_init, g_init = eval_G(z0, y0)
+    r_init = z0 - g_init
+    res_init = jnp.max(jnp.abs(r_init))
+    res_init = jnp.where(jnp.isfinite(res_init), res_init, 1.0e300)
+
+    def _step_fn(carry):
+        z, y, r, alpha, best_z, best_y, best_res, _ = carry
+
+        z_next = _safe_clip(z - alpha * r, z_lo, z_hi)
+        y_next, g_next = eval_G(z_next, y)
+        r_next = z_next - g_next
+        res_next = jnp.max(jnp.abs(r_next))
+        res_next = jnp.where(jnp.isfinite(res_next), res_next, 1.0e300)
+        res_cur = jnp.max(jnp.abs(r))
+
+        # Halve alpha on sign-flip oscillation or sharp residual jump; otherwise ramp up
+        oscillating = (jnp.dot(r_next, r) < 0.0) | (res_next > 1.8 * jnp.maximum(res_cur, 1.0e-15))
+        alpha_next = jnp.where(
+            oscillating,
+            jnp.maximum(alpha * 0.5, alpha_min),
+            jnp.minimum(alpha * 1.08, alpha_max),
+        )
+
+        is_better = res_next < best_res
+        best_z_next = jnp.where(is_better, z_next, best_z)
+        best_y_next = jnp.where(is_better, y_next, best_y)
+        best_res_next = jnp.where(is_better, res_next, best_res)
+        done_next = res_next < 1.0e-12
+
+        return (
+            z_next,
+            y_next,
+            r_next,
+            alpha_next,
+            best_z_next,
+            best_y_next,
+            best_res_next,
+            done_next,
+        )
+
+    def _body(_, carry):
+        done = carry[7]
+        return jax.lax.cond(done, lambda c: c, _step_fn, carry)
+
+    init_carry = (
+        z0,
+        y_init,
+        r_init,
+        jnp.asarray(alpha_init, dtype=jnp.float64),
+        z0,
+        y_init,
+        res_init,
+        res_init < 1.0e-12,
+    )
+    z_end, y_end, _, _, best_z, best_y, best_res, _ = jax.lax.fori_loop(
+        0, n_iter, _body, init_carry
+    )
+    use_best = best_res < 1.0e-3
+    z_pol = jnp.where(use_best, best_z, z_end)
+    y_pol = jnp.where(use_best, best_y, y_end)
+    return z_pol, y_pol, best_z, best_y, best_res
+
+
+def _picard_warmstart(
+    z0: jax.Array,
+    y0: jax.Array,
+    eval_G: Callable[[jax.Array, jax.Array], tuple[jax.Array, jax.Array]],
+    z_lo: jax.Array,
+    z_hi: jax.Array,
+    n_iter: int = 6,
+    alpha: float = 0.75,
+) -> tuple[jax.Array, jax.Array]:
+    """Run ``n_iter`` damped fixed-point warm-start steps on ``z = G(z)``.
+
+    Args:
+        z0: Initial reduced state ``z``, shape ``(d,)`` ``[1]``.
+        y0: Initial ``y = ln[H+]``, shape ``()`` ``[1]``.
+        eval_G: Fixed-point map ``(z, y_hint) -> (y_star, G(z))`` on ``f0 = 0``.
+        z_lo: Lower physical bounds for ``z``, shape ``(d,)`` ``[1]``.
+        z_hi: Upper physical bounds for ``z``, shape ``(d,)`` ``[1]``.
+        n_iter: Number of damped fixed-point iterations (default ``6``).
+        alpha: Relaxation factor in ``(0, 1]`` (default ``0.75``).
+
+    Returns:
+        Tuple ``(z_out, y_out)`` with shapes ``(d,)`` ``[1]`` and ``()`` ``[1]``.
+    """
+
+    def _step_fn(carry):
+        z, y, _ = carry
+        y_new, g_z = eval_G(z, y)
+        res_inf = jnp.max(jnp.abs(z - g_z))
+        is_conv = res_inf < 1.0e-12
+        z_next = _safe_clip((1.0 - alpha) * z + alpha * g_z, z_lo, z_hi)
+        return (jnp.where(is_conv, z, z_next), y_new, is_conv)
+
+    def _body(_, carry):
+        done = carry[2]
+        return jax.lax.cond(done, lambda c: c, _step_fn, carry)
+
+    z_out, y_out, _ = jax.lax.fori_loop(
+        0, n_iter, _body, (z0, y0, jnp.asarray(False))
+    )
+    return z_out, y_out
+
+
+def _packed_rescue_batch(
+    theta_flat: jax.Array,
+    x1_all: jax.Array,
+    res1_all: jax.Array,
+    rescue_fn: Callable[[jax.Array, jax.Array, jax.Array], jax.Array],
+    chunk_max: int = 256,
+) -> jax.Array:
+    """Rescue only unconverged cells in a batch via static-chunk gather/scatter.
+
+    Avoids evaluating expensive rescue stages across the >99.5% of cells that
+    already converged in Pass 1 under ``jax.vmap``, while remaining 100% static-
+    shape XLA/GPU-compilable and bit-for-bit identical to single-cell rescue.
+
+    Args:
+        theta_flat: Flattened parameter batch, shape ``(N, p)``.
+        x1_all: Pass-1 state batch, shape ``(N, d)`` ``[1]``.
+        res1_all: Pass-1 reduced residual infinity norms, shape ``(N,)`` ``[1]``.
+        rescue_fn: Per-cell rescue callable ``(theta_i, x1_i, res1_i) -> x_star_i``.
+        chunk_max: Static gather/scatter mini-batch width (default ``256``).
+
+    Returns:
+        Converged state batch ``x_out``, shape ``(N, d)`` ``[1]``.
+    """
+    n_cells = int(theta_flat.shape[0])
+    if n_cells == 0:
+        return x1_all
+    chunk = min(n_cells, chunk_max)
+    max_chunks = (n_cells + chunk - 1) // chunk
+    bad0 = (res1_all >= 1.0e-10) | (~jnp.isfinite(res1_all))
+
+    def _cond(carry):
+        _, bad, step = carry
+        return jnp.any(bad) & (step < max_chunks)
+
+    def _body(carry):
+        x_all, bad, step = carry
+        # Pad inactive slots with out-of-bounds index n_cells so mode='drop'
+        # scatters strictly to unique valid unconverged cells with zero overlap
+        idx = jnp.nonzero(bad, size=chunk, fill_value=n_cells)[0]
+        idx_safe = jnp.minimum(idx, n_cells - 1)
+        res_sub = jnp.where(idx < n_cells, res1_all[idx_safe], 0.0)
+        x_sub = jax.vmap(rescue_fn)(
+            theta_flat[idx_safe], x_all[idx_safe], res_sub
+        )
+        x_all_next = x_all.at[idx].set(x_sub, mode="drop")
+        bad_next = bad.at[idx].set(False, mode="drop")
+        return (x_all_next, bad_next, step + 1)
+
+    x_out, _, _ = jax.lax.while_loop(
+        _cond, _body, (x1_all, bad0, jnp.asarray(0, dtype=jnp.int32))
+    )
+    return x_out
+
+
+@partial(jax.jit, static_argnums=(5,))
+def _fwd_schur_lm_stage(
+    z0: jax.Array,
+    y0: jax.Array,
+    theta: jax.Array,
+    tau: jax.Array,
+    n_iter: jax.Array,
+    cmaq_m8_compat: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Single compiled Schur-LM stage for Forward mode (shared across all 4 passes).
+
+    Parameterizes activity-coefficient coupling by ``tau in (0, 1]`` (``tau = 1.0``
+    for the physical equilibrium, ``tau < 1.0`` for homotopy continuation), so XLA
+    compiles the ``jacfwd`` Schur-LM loop once instead of duplicating it across passes.
+
+    Args:
+        z0: Initial reduced state ``(omega, ln_g[0..4])``, shape ``(6,)`` ``[1]``.
+        y0: Initial ``y = ln[H+]``, shape ``()`` ``[1]``.
+        theta: Non-negative parameter vector ``(wi[0..7], rh, temp)``, shape ``(10,)``.
+        tau: Homotopy scaling factor for activity coefficients, shape ``()`` ``[1]``.
+        n_iter: Number of Schur-LM iterations, scalar int32.
+        cmaq_m8_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
+
+    Returns:
+        Tuple ``(z_star, y_star, res_inf)`` with shapes ``(6,)``, ``()``, ``()``.
+    """
+    om_min = float(np.log(W_MIN))
+    g_lo = LOG10_GAMA_MIN * LN10
+    g_hi = LOG10_GAMA_MAX * LN10
+    z_lo = jnp.array([om_min, g_lo, g_lo, g_lo, g_lo, g_lo], dtype=jnp.float64)
+    z_hi = jnp.array([20.0, g_hi, g_hi, g_hi, g_hi, g_hi], dtype=jnp.float64)
+
+    def _eval_G_tau(zz: jax.Array, yh: jax.Array) -> tuple[jax.Array, jax.Array]:
+        yn, gz = _eval_fwd_G(zz, yh, theta, n_inner=24, cmaq_m8_compat=cmaq_m8_compat)
+        return yn, jnp.concatenate([gz[0:1], tau * gz[1:6]])
+
+    def _res_fn_tau(xx: jax.Array) -> jax.Array:
+        r = _fwd_residual(xx, theta, cmaq_m8_compat=cmaq_m8_compat)
+        return jnp.concatenate([r[0:2], (1.0 - tau) * xx[2:7] + tau * r[2:7]])
+
+    return _schur_lm_loop(z0, y0, _res_fn_tau, _eval_G_tau, z_lo, z_hi, n_iter=n_iter)
+
+
+def _fwd_final_y_sync(
+    x_star: jax.Array,
+    theta: jax.Array,
+    *,
+    cmaq_m8_compat: bool = False,
+) -> jax.Array:
+    """Conditional final 1D charge-balance sync for Forward state ``x_star``.
+
+    Args:
+        x_star: Converged forward state ``(y, omega, ln_g[0..4])``, shape ``(7,)`` ``[1]``.
+        theta: Non-negative parameter vector ``(wi[0..7], rh, temp)``, shape ``(10,)``.
+        cmaq_m8_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
+
+    Returns:
+        Synchronized forward state ``x_star``, shape ``(7,)`` ``[1]``.
+    """
+    wi = theta[0:8]
+    rh = theta[8]
+    temp = theta[9]
+    ln_a1, ln_aw, ln_anh3, ln_ahno3, ln_ahcl = _fwd_effective_log_k(
+        x_star[1], x_star[2:7], rh, temp
+    )
+    f0, df0_dy = _fwd_charge_and_deriv(
+        x_star[0], wi, ln_a1, ln_aw, ln_anh3, ln_ahno3, ln_ahcl, cmaq_m8_compat=cmaq_m8_compat
+    )
+    need_sync = jnp.abs(f0) > 1.0e-13 * jnp.maximum(df0_dy, 1.0e-300)
+    y_synced = jax.lax.cond(
+        need_sync,
+        lambda _: _fwd_solve_inner_y(
+            x_star[1],
+            x_star[2:7],
+            wi,
+            rh,
+            temp,
+            x_star[0],
+            n_inner=32,
+            cmaq_m8_compat=cmaq_m8_compat,
+        ),
+        lambda _: x_star[0],
+        None,
+    )
+    return x_star.at[0].set(y_synced)
+
+
+def _fwd_pass1_single(
+    theta: jax.Array,
+    *,
+    cmaq_m8_compat: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Fast Pass-1 Forward solver (2 Picard + 5 single-point Schur-Newton from neutral seed).
+
+    Converges >99% of atmospheric states directly with ~10x fewer inner RTSAFE
+    evaluations than full LM, handing the remaining <1% to ``_packed_rescue_batch``.
+
+    Args:
+        theta: Non-negative parameter vector ``(wi[0..7], rh, temp)``, shape ``(10,)``.
+        cmaq_m8_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
+
+    Returns:
+        Tuple ``(x1, res1)`` where ``x1`` has shape ``(7,)`` ``[1]`` and ``res1``
+        is the reduced residual infinity norm, shape ``()`` ``[1]``.
+    """
+    wi = theta[0:8]
+    rh = theta[8]
+    temp = theta[9]
+
+    om_min = float(np.log(W_MIN))
+    g_lo = LOG10_GAMA_MIN * LN10
+    g_hi = LOG10_GAMA_MAX * LN10
+    z_lo = jnp.array([om_min, g_lo, g_lo, g_lo, g_lo, g_lo], dtype=jnp.float64)
+    z_hi = jnp.array([20.0, g_hi, g_hi, g_hi, g_hi, g_hi], dtype=jnp.float64)
+    eval_G = lambda zz, yh: _eval_fwd_G(
+        zz, yh, theta, n_inner=14, cmaq_m8_compat=cmaq_m8_compat
+    )
+    res_fn = lambda xx: _fwd_residual(xx, theta, cmaq_m8_compat=cmaq_m8_compat)
+
+    w0 = calc_zsr_water(wi, rh, w_regime=wi, mode_reverse=False)
+    omega0 = _safe_log(w0, W_MIN)
+    ln_g0 = jnp.zeros((N_ACT_GAMA,), dtype=jnp.float64)
+    z0 = jnp.concatenate([jnp.array([omega0]), ln_g0])
+    _, ln_aw0, _, _, _ = _fwd_effective_log_k(omega0, ln_g0, rh, temp)
+    y0 = _fwd_solve_inner_y(
+        omega0, ln_g0, wi, rh, temp, 0.5 * ln_aw0, n_inner=24, cmaq_m8_compat=cmaq_m8_compat
+    )
+
+    z_w1, y_w1 = _picard_warmstart(z0, y0, eval_G, z_lo, z_hi, n_iter=3, alpha=0.75)
+    z1, y1, res1 = _schur_newton_fast_loop(z_w1, y_w1, res_fn, eval_G, z_lo, z_hi, n_iter=7)
+    return jnp.concatenate([jnp.array([y1]), z1]), res1
+
+
+def _fwd_rescue_single(
+    theta: jax.Array,
+    x1: jax.Array,
+    res1: jax.Array,
+    *,
+    cmaq_m8_compat: bool = False,
+) -> jax.Array:
+    """Multi-stage Forward rescue solver for the <0.5% of cells that miss Pass 1.
+
+    Executes Passes 2–5 through a single ``jax.lax.fori_loop`` calling
+    ``_fwd_schur_lm_stage`` once per HLO graph:
+    - ``k = 0`` (Pass 2): targeted basin seed (dry-floor evaporation or bisulfate saddle)
+    - ``k = 1`` (Pass 3): high-``I`` clamped-``gamma`` basin seed (solves fold/Hopf dips)
+    - ``k = 2`` (Pass 4): adaptive-damping Picard (``alpha_min = 0.005``, ``n_iter = 200``)
+      + Schur-LM polish (solves steep negative-feedback cliffs with ``eig ~ 20-150``)
+    - ``k = 3..6`` (Pass 5): activity-coefficient homotopy ``tau = 0.20 -> 0.50 -> 0.80 -> 1.0``
+
+    Args:
+        theta: Non-negative parameter vector ``(wi[0..7], rh, temp)``, shape ``(10,)``.
+        x1: Pass-1 state ``(y1, z1)``, shape ``(7,)`` ``[1]``.
+        res1: Pass-1 reduced residual infinity norm, shape ``()`` ``[1]``.
+
+    Returns:
+        Converged forward state ``x_star``, shape ``(7,)`` ``[1]``.
+    """
+    wi = theta[0:8]
+    rh = theta[8]
+    temp = theta[9]
+
+    om_min = float(np.log(W_MIN))
+    g_lo = LOG10_GAMA_MIN * LN10
+    g_hi = LOG10_GAMA_MAX * LN10
+    z_lo = jnp.array([om_min, g_lo, g_lo, g_lo, g_lo, g_lo], dtype=jnp.float64)
+    z_hi = jnp.array([20.0, g_hi, g_hi, g_hi, g_hi, g_hi], dtype=jnp.float64)
+    taus = jnp.array([1.0, 1.0, 1.0, 0.20, 0.50, 0.80, 1.0], dtype=jnp.float64)
+    n_iters = jnp.array([18, 28, 16, 12, 12, 12, 12], dtype=jnp.int32)
+    eval_G = lambda zz, yh: _eval_fwd_G(
+        zz, yh, theta, n_inner=24, cmaq_m8_compat=cmaq_m8_compat
+    )
+
+    w0 = calc_zsr_water(wi, rh, w_regime=wi, mode_reverse=False)
+    omega0 = _safe_log(w0, W_MIN)
+    ln_g0 = jnp.zeros((N_ACT_GAMA,), dtype=jnp.float64)
+    z0 = jnp.concatenate([jnp.array([omega0]), ln_g0])
+    _, ln_aw0, _, _, _ = _fwd_effective_log_k(omega0, ln_g0, rh, temp)
+    y0 = _fwd_solve_inner_y(
+        omega0, ln_g0, wi, rh, temp, 0.5 * ln_aw0, n_inner=32, cmaq_m8_compat=cmaq_m8_compat
+    )
+
+    # Dry non-volatile water floor (shared by Pass 2 and Pass 3)
+    z_dry = jnp.array([om_min, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=jnp.float64)
+    _, ln_aw_dry, _, _, _ = _fwd_effective_log_k(
+        jnp.asarray(om_min, dtype=jnp.float64), ln_g0, rh, temp
+    )
+    _, g_dry = _eval_fwd_G(
+        z_dry, 0.5 * ln_aw_dry, theta, n_inner=28, cmaq_m8_compat=cmaq_m8_compat
+    )
+    om_flr = g_dry[0]
+
+    p1_y = x1[0]
+    p1_z = x1[1:7]
+
+    def _prep_pass2(_):
+        is_alk_cliff = (p1_z[3] > 5.0) & (p1_y < -40.0)
+        is_evap = (~is_alk_cliff) & (om_flr < omega0 - 1.5) & (p1_z[0] > om_flr + 0.5)
+        z_alk = jnp.array([om_flr, -11.0, 0.0, 11.0, 0.0, 11.0], dtype=jnp.float64)
+        z_flr = jnp.concatenate([jnp.array([om_flr]), ln_g0])
+        z_sad = jnp.array([omega0, 0.0, -3.0, 2.0, 0.0, 0.0], dtype=jnp.float64)
+        z_p2 = jnp.where(is_alk_cliff, z_alk, jnp.where(is_evap, z_flr, z_sad))
+        _, ln_aw_p2, _, _, _ = _fwd_effective_log_k(z_p2[0], z_p2[1:6], rh, temp)
+        y_p2 = _fwd_solve_inner_y(
+            z_p2[0],
+            z_p2[1:6],
+            wi,
+            rh,
+            temp,
+            0.5 * ln_aw_p2,
+            n_inner=32,
+            cmaq_m8_compat=cmaq_m8_compat,
+        )
+        return z_p2, y_p2
+
+    def _prep_pass3_hi_clamp(_):
+        om_hi = _safe_clip(om_flr - 1.5, om_min, 20.0)
+        z_hc = jnp.array([om_hi, -8.0, 11.0, 11.5, 10.0, 11.5], dtype=jnp.float64)
+        _, ln_aw_hc, _, _, _ = _fwd_effective_log_k(z_hc[0], z_hc[1:6], rh, temp)
+        y_hc = _fwd_solve_inner_y(
+            z_hc[0],
+            z_hc[1:6],
+            wi,
+            rh,
+            temp,
+            0.5 * ln_aw_hc,
+            n_inner=32,
+            cmaq_m8_compat=cmaq_m8_compat,
+        )
+        return z_hc, y_hc
+
+    def _prep_pass4_picard(_):
+        return _adaptive_picard_loop(
+            z0, y0, eval_G, z_lo, z_hi, n_iter=200, alpha_init=0.20, alpha_min=0.005, alpha_max=0.35
+        )
+
+    def _run_stage(k, carry):
+        best_z, best_y, best_res, hom_z, hom_y, _ = carry
+
+        z_p2, y_p2 = jax.lax.cond(k == 0, _prep_pass2, lambda _: (z0, y0), None)
+        z_p3, y_p3 = jax.lax.cond(k == 1, _prep_pass3_hi_clamp, lambda _: (z0, y0), None)
+        z_pol4, y_pol4, z_ap4, y_ap4, r_ap4 = jax.lax.cond(
+            k == 2,
+            _prep_pass4_picard,
+            lambda _: (z0, y0, z0, y0, jnp.asarray(1.0e300, dtype=jnp.float64)),
+            None,
+        )
+
+        z_hom_in = jnp.where(k == 3, z0, hom_z)
+        y_hom_in = jnp.where(k == 3, y0, hom_y)
+        z_seed = jnp.where(
+            k == 0, z_p2, jnp.where(k == 1, z_p3, jnp.where(k == 2, z_pol4, z_hom_in))
+        )
+        y_seed = jnp.where(
+            k == 0, y_p2, jnp.where(k == 1, y_p3, jnp.where(k == 2, y_pol4, y_hom_in))
+        )
+
+        z_out, y_out, r_out = _fwd_schur_lm_stage(
+            z_seed, y_seed, theta, taus[k], n_iters[k], cmaq_m8_compat
+        )
+
+        # For Pass 4 (k=2), retain best pre-polish Picard iterate if it had lower residual
+        pre_better = (k == 2) & (r_ap4 < r_out)
+        z_cand = jnp.where(pre_better, z_ap4, z_out)
+        y_cand = jnp.where(pre_better, y_ap4, y_out)
+        r_cand = jnp.where(pre_better, r_ap4, r_out)
+
+        is_phys = (k <= 2) | (k == 6)
+        use_cand = is_phys & (r_cand < best_res)
+        best_z_n = jnp.where(use_cand, z_cand, best_z)
+        best_y_n = jnp.where(use_cand, y_cand, best_y)
+        best_res_n = jnp.where(use_cand, r_cand, best_res)
+
+        hom_z_n = jnp.where(k >= 3, z_out, hom_z)
+        hom_y_n = jnp.where(k >= 3, y_out, hom_y)
+        done_n = best_res_n < 1.0e-10
+        return (best_z_n, best_y_n, best_res_n, hom_z_n, hom_y_n, done_n)
+
+    def _stage_body(k, carry):
+        done = carry[5]
+        return jax.lax.cond(done, lambda c: c, lambda c: _run_stage(k, c), carry)
+
+    init_carry = (p1_z, p1_y, res1, z0, y0, res1 < 1.0e-10)
+    z_star, y_star, _, _, _, _ = jax.lax.fori_loop(0, 7, _stage_body, init_carry)
+    return jnp.concatenate([jnp.array([y_star]), z_star])
+
+
+@partial(jax.jit, static_argnames=("cmaq_m8_compat",))
+def _solve_forward_raw_core(
+    theta: jax.Array,
+    *,
+    cmaq_m8_compat: bool = False,
+) -> jax.Array:
+    """JIT-compiled single-cell Forward solver core for bit-identical eager/JIT dispatch."""
+    x1, res1 = _fwd_pass1_single(theta, cmaq_m8_compat=cmaq_m8_compat)
+    x_star = jax.lax.cond(
+        res1 < 1.0e-10,
+        lambda _: x1,
+        lambda _: _fwd_rescue_single(theta, x1, res1, cmaq_m8_compat=cmaq_m8_compat),
+        None,
+    )
+    return _fwd_final_y_sync(x_star, theta, cmaq_m8_compat=cmaq_m8_compat)
+
+
+def _solve_forward_raw(
+    theta: jax.Array,
+    *,
+    cmaq_m8_compat: bool = False,
+) -> jax.Array:
+    """Single-cell metastable Forward equilibrium solver (Pass 1 + conditional rescue).
+
+    Args:
+        theta: Non-negative parameter vector ``(wi[0..7], rh, temp)``, shape ``(10,)``.
+        cmaq_m8_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
+
+    Returns:
+        Converged forward state ``x_star = (y, omega, ln_g[0..4])``, shape ``(7,)`` ``[1]``.
+    """
+    if not cmaq_m8_compat:
+        return _solve_forward_raw_core(theta, cmaq_m8_compat=False)
+    is_m8 = _cmaq_m8_prealloc(theta[0:8])[0]
+    return jax.lax.cond(
+        is_m8,
+        lambda _: _solve_forward_raw_core(theta, cmaq_m8_compat=True),
+        lambda _: _solve_forward_raw_core(theta, cmaq_m8_compat=False),
+        None,
+    )
+
+
+def _solve_forward_batch_raw(
+    theta_flat: jax.Array,
+    *,
+    cmaq_m8_compat: bool = False,
+) -> jax.Array:
+    """Batched metastable Forward solver with packed active-subset rescue.
+
+    Runs Pass 1 across all ``N`` cells, then gathers only unconverged cells
+    (typically <0.5%) into static mini-batches for multi-stage rescue.
+
+    Args:
+        theta_flat: Non-negative parameter batch, shape ``(N, 10)``.
+        cmaq_m8_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
+
+    Returns:
+        Converged forward state batch ``x_star``, shape ``(N, 7)`` ``[1]``.
+    """
+    x1_all, res1_all = jax.vmap(
+        lambda th: _fwd_pass1_single(th, cmaq_m8_compat=cmaq_m8_compat)
+    )(theta_flat)
+    x_all = _packed_rescue_batch(
+        theta_flat,
+        x1_all,
+        res1_all,
+        lambda th, x1, r1: _fwd_rescue_single(th, x1, r1, cmaq_m8_compat=cmaq_m8_compat),
+    )
+    return jax.vmap(
+        lambda xs, th: _fwd_final_y_sync(xs, th, cmaq_m8_compat=cmaq_m8_compat)
+    )(x_all, theta_flat)
+
+
+def _fwd_ift_jvp_single(
+    x_star: jax.Array,
+    theta: jax.Array,
+    theta_dot: jax.Array,
+    *,
+    cmaq_m8_compat: bool = False,
+) -> jax.Array:
+    """Per-cell Forward Implicit Function Theorem JVP ``-(dF/dx)^{-1} (dF/dtheta) theta_dot``.
+
+    Guarding ``(dF/dx)^{-1}`` solely on primal values keeps the tangent map
+    strictly linear in ``theta_dot`` so JAX can transpose it for ``jax.grad``
+    and differentiate it cleanly for 2nd-order ``jvp(jvp)``, ``jvp(grad)``,
+    and ``grad(jvp)``.
+
+    Args:
+        x_star: Converged forward state, shape ``(7,)`` ``[1]``.
+        theta: Non-negative parameter vector ``(wi[0..7], rh, temp)``, shape ``(10,)``.
+        theta_dot: Parameter tangent ``dtheta``, shape ``(10,)``.
+        cmaq_m8_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
+
+    Returns:
+        State tangent ``dx_star``, shape ``(7,)`` ``[1]``.
+    """
+    wi = theta[0:8]
+    rh = theta[8]
+    temp = theta[9]
+
+    ln_a1, ln_aw, ln_anh3, ln_ahno3, ln_ahcl = _fwd_effective_log_k(
+        x_star[1], x_star[2:7], rh, temp
+    )
+    _, df0_dy = _fwd_charge_and_deriv(
+        x_star[0],
+        wi,
+        ln_a1,
+        ln_aw,
+        ln_anh3,
+        ln_ahno3,
+        ln_ahcl,
+        cmaq_m8_compat=cmaq_m8_compat,
+    )
+    s0 = jax.lax.stop_gradient(jnp.maximum(df0_dy, 1.0e-300))
+
+    jx = jax.jacfwd(
+        lambda xx: _fwd_residual(xx, theta, row0_scale=s0, cmaq_m8_compat=cmaq_m8_compat)
+    )(x_star)
+    eye7 = jnp.eye(7, dtype=jnp.float64)
+    inv_jx = jnp.linalg.solve(jx + 1.0e-14 * eye7, eye7)
+    inv_jx = jnp.where(jnp.all(jnp.isfinite(inv_jx)), inv_jx, jnp.zeros_like(eye7))
+
+    _, f_th_dot = jax.jvp(
+        lambda th: _fwd_residual(x_star, th, row0_scale=s0, cmaq_m8_compat=cmaq_m8_compat),
+        (theta,),
+        (theta_dot,),
+    )
+    return -(inv_jx @ f_th_dot)
+
+
+@jax.custom_jvp
+def _solve_forward_eq(theta: jax.Array) -> jax.Array:
+    """Implicitly-differentiable 7D metastable Forward equilibrium solver."""
+    return _solve_forward_raw(theta)
+
+
+@_solve_forward_eq.defjvp
+def _solve_forward_eq_jvp(
+    primals: tuple[jax.Array],
+    tangents: tuple[jax.Array],
+) -> tuple[jax.Array, jax.Array]:
+    """Recursive Implicit Function Theorem JVP for single-cell Forward solver."""
+    (theta,) = primals
+    (theta_dot,) = tangents
+    x_star = _solve_forward_eq(theta)
+    return x_star, _fwd_ift_jvp_single(x_star, theta, theta_dot)
+
+
+@jax.custom_jvp
+def _solve_forward_batch_eq(theta_flat: jax.Array) -> jax.Array:
+    """Implicitly-differentiable batched Forward solver with packed active-subset rescue."""
+    return _solve_forward_batch_raw(theta_flat)
+
+
+@_solve_forward_batch_eq.defjvp
+def _solve_forward_batch_eq_jvp(
+    primals: tuple[jax.Array],
+    tangents: tuple[jax.Array],
+) -> tuple[jax.Array, jax.Array]:
+    """Recursive batched IFT JVP mapped cell-by-cell over converged states."""
+    (theta_flat,) = primals
+    (theta_dot,) = tangents
+    x_star = _solve_forward_batch_eq(theta_flat)
+    return x_star, jax.vmap(_fwd_ift_jvp_single)(x_star, theta_flat, theta_dot)
+
+
+@jax.custom_jvp
+def _solve_forward_eq_m8compat(theta: jax.Array) -> jax.Array:
+    """Implicitly-differentiable 7D Forward solver with CMAQ ``CALCM8`` compatibility."""
+    return _solve_forward_raw(theta, cmaq_m8_compat=True)
+
+
+@_solve_forward_eq_m8compat.defjvp
+def _solve_forward_eq_m8compat_jvp(
+    primals: tuple[jax.Array],
+    tangents: tuple[jax.Array],
+) -> tuple[jax.Array, jax.Array]:
+    """Recursive IFT JVP for single-cell ``cmaq_m8_compat=True`` Forward solver."""
+    (theta,) = primals
+    (theta_dot,) = tangents
+    x_star = _solve_forward_eq_m8compat(theta)
+    return x_star, _fwd_ift_jvp_single(x_star, theta, theta_dot, cmaq_m8_compat=True)
+
+
+@jax.custom_jvp
+def _solve_forward_batch_eq_m8compat(theta_flat: jax.Array) -> jax.Array:
+    """Implicitly-differentiable batched Forward solver with CMAQ ``CALCM8`` compatibility."""
+    return _solve_forward_batch_raw(theta_flat, cmaq_m8_compat=True)
+
+
+@_solve_forward_batch_eq_m8compat.defjvp
+def _solve_forward_batch_eq_m8compat_jvp(
+    primals: tuple[jax.Array],
+    tangents: tuple[jax.Array],
+) -> tuple[jax.Array, jax.Array]:
+    """Recursive batched IFT JVP for ``cmaq_m8_compat=True`` Forward solver."""
+    (theta_flat,) = primals
+    (theta_dot,) = tangents
+    x_star = _solve_forward_batch_eq_m8compat(theta_flat)
+    return x_star, jax.vmap(
+        lambda xs, th, td: _fwd_ift_jvp_single(xs, th, td, cmaq_m8_compat=True)
+    )(x_star, theta_flat, theta_dot)
+
+
+def _fwd_postprocess_single(
+    x_star: jax.Array,
+    theta: jax.Array,
+    *,
+    cmaq_m8_compat: bool = False,
+) -> IsorropiaResult:
+    """Explicit Forward speciation post-processing outside ``custom_vjp``."""
+    wi = theta[0:8]
+    rh = theta[8]
+    temp = theta[9]
+    molal, gas, oh, caso4, _, water = _fwd_speciate_from_x(
+        x_star, theta, cmaq_m8_compat=cmaq_m8_compat
+    )
+    ln_g_all, ionic = _calc_log_gama_and_ionic_single(molal, water, temp)
+    gama = jnp.exp(ln_g_all)
+    res_norm = jnp.max(jnp.abs(_fwd_residual(x_star, theta, cmaq_m8_compat=cmaq_m8_compat)))
+
+    if cmaq_m8_compat:
+        # Match CMAQ v6.0 CALCM8 post-convergence CALCHS4 bisulfate split (isofwd.f L9362-9367)
+        is_m8, _, _, _, _, _, _, _, _ = _cmaq_m8_prealloc(wi)
+        ln_a1, _, _, _, _ = _fwd_effective_log_k(x_star[1], x_star[2:7], rh, temp)
+        a1 = _safe_exp(ln_a1)
+        h_in = molal[0]
+        so4_in = molal[4]
+        b_hs4 = h_in + so4_in + a1
+        # Cancellation-free Citardauq root with strictly positive radicand >= a1^2 > 0
+        disc_hs4 = (h_in - so4_in) ** 2 + 2.0 * a1 * (h_in + so4_in) + a1 * a1
+        sq_hs4 = jnp.sqrt(jnp.maximum(disc_hs4, 1.0e-300))
+        denom_hs4 = b_hs4 + sq_hs4
+        active_hs4 = is_m8 & (water > 1.0e-19) & (h_in > 1.0e-20) & (so4_in > 1.0e-20)
+        delta_hs4 = jnp.where(
+            active_hs4,
+            (2.0 * h_in * so4_in) / jnp.where(denom_hs4 > 1.0e-300, denom_hs4, 1.0),
+            0.0,
+        )
+        h_post = _clip_nonneg(h_in - delta_hs4)
+        so4_post = _clip_nonneg(so4_in - delta_hs4)
+        molal = jnp.where(
+            is_m8,
+            molal.at[0].set(h_post).at[4].set(so4_post).at[5].set(delta_hs4),
+            molal,
+        )
+        ph = jnp.where(
+            is_m8,
+            -(_safe_log(h_post, 1.0e-120) - x_star[1]) / LN10,
+            -(x_star[0] - x_star[1]) / LN10,
+        )
+    else:
+        ph = -(x_star[0] - x_star[1]) / LN10
+
+    zero = jnp.zeros_like(water)
+    h2o_mol = water * (1.0e3 / 18.0)
+    aerliq = jnp.stack(
+        [
+            molal[0],  # 0: H+
+            molal[1],  # 1: Na+
+            molal[2],  # 2: NH4+
+            molal[3],  # 3: Cl-
+            molal[4],  # 4: SO4^2-
+            molal[5],  # 5: HSO4-
+            molal[6],  # 6: NO3-
+            h2o_mol,   # 7: H2O [mol m^-3]
+            zero,      # 8: NH3(aq)
+            zero,      # 9: HCl(aq)
+            zero,      # 10: HNO3(aq)
+            oh,        # 11: OH-
+            molal[7],  # 12: Ca^2+
+            molal[8],  # 13: K+
+            molal[9],  # 14: Mg^2+
+        ]
+    )
+    aersld = jnp.zeros((N_AERSLD,), dtype=jnp.float64).at[9].set(caso4)
+
+    return IsorropiaResult(
+        gas=gas,
+        aerliq=aerliq,
+        aersld=aersld,
+        water=water,
+        h_plus=molal[0],
+        ph=ph,
+        ionic=ionic,
+        gama=gama,
+        residual_norm=res_norm,
+    )
+
+
+def _isorropia_forward_single(
+    wi: jax.Array,
+    rh: jax.Array,
+    temp: jax.Array,
+    *,
+    cmaq_m8_compat: bool = False,
+) -> IsorropiaResult:
+    """Single-cell metastable Forward ISORROPIA II equilibrium."""
+    wi_pos = _clip_nonneg(wi)
+    theta = jnp.concatenate([wi_pos, jnp.array([rh, temp])])
+    x_star = _solve_forward_eq_m8compat(theta) if cmaq_m8_compat else _solve_forward_eq(theta)
+    return _fwd_postprocess_single(x_star, theta, cmaq_m8_compat=cmaq_m8_compat)
+
+
+def isorropia_forward(
+    wi: jax.Array,
+    rh: jax.Array,
+    temp: jax.Array,
+    *,
+    cmaq_m8_compat: bool = False,
+) -> IsorropiaResult:
+    """Differentiable metastable Forward ISORROPIA II (``CNTRL = [0, 1]``).
+
+    Equilibrates fine-mode total (gas + aerosol) inorganic precursors into
+    equilibrium gas ``(NH3, HNO3, HCl)``, aqueous ions, aerosol liquid water,
+    ``H+``, and insoluble ``CaSO4(s)``.
+
+    Supports both a single cell (``wi: (8,)``, scalar ``rh, temp``) and
+    arbitrary leading batch/grid dimensions ``(...,)`` (e.g., ``(nz, ny, nx)``)
+    via ``jax.vmap`` with packed active-subset rescue for high throughput.
+
+    Args:
+        wi: Total (gas + aerosol) component concentrations
+            ``(Na, SO4, NH4, NO3, Cl, Ca, K, Mg)``,
+            shape ``(..., 8)`` ``[mol m^-3]``.
+        rh: Ambient fractional relative humidity in ``(0, 1)``,
+            shape ``(...,)`` ``[1]``.
+        temp: Ambient temperature, shape ``(...,)`` ``[K]``.
+        cmaq_m8_compat: If ``False`` (default), solves exact simultaneous
+            gas-aerosol equilibrium in all regimes. If ``True``, reproduces
+            CMAQ v6.0 ``CALCM8`` (``isofwd.f`` L9279-9494) marine ``NaNO3``/``NaCl``
+            clamping and post-convergence ``CALCHS4`` splitting in regime ``M8``
+            for benchmark ablations against EPA CMAQ.
+
+    Returns:
+        ``IsorropiaResult`` with matching leading batch shape ``(...,)``.
+    """
+    wi = jnp.asarray(wi, dtype=jnp.float64)
+    rh = jnp.asarray(rh, dtype=jnp.float64)
+    temp = jnp.asarray(temp, dtype=jnp.float64)
+
+    if wi.ndim == 1 and rh.ndim == 0 and temp.ndim == 0:
+        return _isorropia_forward_single(wi, rh, temp, cmaq_m8_compat=cmaq_m8_compat)
+
+    batch_shape = jnp.broadcast_shapes(wi.shape[:-1], rh.shape, temp.shape)
+    wi_b = jnp.broadcast_to(wi, batch_shape + (N_COMP,)).reshape(-1, N_COMP)
+    rh_b = jnp.broadcast_to(rh, batch_shape).reshape(-1)
+    t_b = jnp.broadcast_to(temp, batch_shape).reshape(-1)
+    wi_pos = _clip_nonneg(wi_b)
+    theta_flat = jnp.concatenate([wi_pos, rh_b[:, None], t_b[:, None]], axis=-1)
+    x_star_flat = (
+        _solve_forward_batch_eq_m8compat(theta_flat)
+        if cmaq_m8_compat
+        else _solve_forward_batch_eq(theta_flat)
+    )
+    out_flat = jax.vmap(
+        lambda xs, th: _fwd_postprocess_single(xs, th, cmaq_m8_compat=cmaq_m8_compat)
+    )(x_star_flat, theta_flat)
+    return jax.tree_util.tree_map(
+        lambda leaf: leaf.reshape(batch_shape + leaf.shape[1:]), out_flat
+    )
+
+
+# ---------------------------------------------------------------------------
+# Unified Reverse-mode equilibrium physics & residual F_rev(x, theta_tilde) = 0
+# ---------------------------------------------------------------------------
+def _rev_effective_log_k(
+    omega: jax.Array,
+    ln_g_act: jax.Array,
+    rh: jax.Array,
+    temp: jax.Array,
+) -> tuple[
+    jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array
+]:
+    """Compute effective log equilibrium constants for Reverse mode.
+
+    Args:
+        omega: Natural log of aerosol liquid water ``ln(W)``, shape ``()`` ``[1]``
+            where ``W`` is in ``[kg H2O m^-3]``.
+        ln_g_act: Natural logs of active activity coefficients
+            ``(ln g5, ln g7, ln g8, ln g10, ln g11)``, shape ``(5,)`` ``[1]``.
+        rh: Ambient fractional relative humidity, shape ``()`` ``[1]``.
+        temp: Ambient temperature, shape ``()`` ``[K]``.
+
+    Returns:
+        Tuple ``(ln_a1, ln_aw, ln_anh3, ln_ahno3, ln_ahcl, ln_ka_nh4, ln_a42, ln_a32)``,
+        each shape ``()`` ``[1]`` (natural-log concentration units consistent with
+        ``[mol m^-3]``), including undissociated aqueous acid-base constants.
+    """
+    ln_k1, ln_k21, ln_k22, ln_k3, ln_k32, ln_k4, ln_k42, ln_kw = calc_equilibrium_log_constants(
+        temp
+    )
+    t_safe = _safe_clip(temp, 150.0, 400.0)
+    ln_rt = jnp.log(R_GAS_ISO * t_safe)
+    rh_eff = _safe_clip(rh, RH_EFF_MIN, 1.0)
+    ln_rh = jnp.log(rh_eff)
+
+    lg5, lg7, lg8, lg10, lg11 = ln_g_act[0], ln_g_act[1], ln_g_act[2], ln_g_act[3], ln_g_act[4]
+
+    ln_a1 = ln_k1 + omega + 2.0 * lg8 - 3.0 * lg7
+    ln_aw = ln_kw + ln_rh + 2.0 * omega
+    ln_anh3 = (ln_k21 + ln_k22 - ln_kw) + ln_rt + 2.0 * (lg10 - lg5)
+    ln_ahno3 = ln_k4 + ln_rt + 2.0 * (omega - lg10)
+    ln_ahcl = ln_k3 + ln_rt + 2.0 * (omega - lg11)
+
+    # Undissociated aqueous acid-base constants:
+    # NH4+ <-> NH3(aq) + H+: Ka_nh4 = (Kw * W / K22) * (g5 / g10)^2.
+    # Note: the Bromley identity g9/g8 == g5/g10 holds when log10(gama) is unclamped
+    # (deviating if g8 hits the +/-5 clamp at extreme I); using (g5 / g10)^2 directly
+    # keeps the NH3(g) <-> NH3(aq) <-> NH4+ Henry's Law cycle thermodynamically closed.
+    ln_ka_nh4 = (ln_kw - ln_k22) + omega + 2.0 * (lg5 - lg10)
+    ln_a42 = ln_k42 + omega - 2.0 * lg10  # HNO3(aq) <-> H+ + NO3-
+    ln_a32 = ln_k32 + omega - 2.0 * lg11  # HCl(aq)  <-> H+ + Cl-
+    return ln_a1, ln_aw, ln_anh3, ln_ahno3, ln_ahcl, ln_ka_nh4, ln_a42, ln_a32
+
+
+def _rev_charge_and_deriv(
+    y: jax.Array,
+    waer: jax.Array,
+    ln_a1: jax.Array,
+    ln_aw: jax.Array,
+    ln_ka_nh4: jax.Array,
+    ln_a42: jax.Array,
+    ln_a32: jax.Array,
+    include_undissociated_aq: bool,
+) -> tuple[jax.Array, jax.Array]:
+    """Cancellation-free reverse-mode electroneutrality ``(f_rev(y), df_rev/dy)``.
+
+    Strictly increasing in ``y = ln([H+])`` across the electroneutrality cliff
+    ``Delta Q = 0``. Uses per-species major/minor splitting across ``s_i = 0.5``
+    so undissociated dry acids/bases (``HNO3(aq)``, ``HCl(aq)``, ``NH3(aq)``)
+    and neutral salts never suffer catastrophic cancellation.
+
+    Args:
+        y: ``ln([H+])`` with ``[H+]`` in ``[mol m^-3]``, shape ``()`` ``[1]``.
+        waer: Non-negative aerosol component concentrations ``(Na, SO4, NH4, NO3,
+            Cl, Ca, K, Mg)``, shape ``(8,)`` ``[mol m^-3]``.
+        ln_a1: Effective log bisulfate constant, shape ``()`` ``[1]``.
+        ln_aw: Effective log water autoprotolysis constant, shape ``()`` ``[1]``.
+        ln_ka_nh4: Effective log ``NH4+ <-> NH3(aq) + H+`` constant, shape ``()`` ``[1]``.
+        ln_a42: Effective log ``HNO3(aq) <-> H+ + NO3-`` constant, shape ``()`` ``[1]``.
+        ln_a32: Effective log ``HCl(aq) <-> H+ + Cl-`` constant, shape ``()`` ``[1]``.
+        include_undissociated_aq: Whether aqueous undissociated species are active.
+
+    Returns:
+        Tuple ``(f_val, df_dy)``, each shape ``()`` ``[mol m^-3]``.
+    """
+    w_na, w_so4, w_nh4, w_no3, w_cl, w_ca, w_k, w_mg = (
+        waer[0], waer[1], waer[2], waer[3], waer[4], waer[5], waer[6], waer[7]
+    )
+    caso4 = _safe_min_nonneg(w_ca, w_so4)
+    s_tot = w_so4 - caso4
+    ca_aq = w_ca - caso4
+    q_nv = w_na + w_k + 2.0 * w_mg + 2.0 * ca_aq
+
+    h = _safe_exp(y)
+    oh = _safe_exp(ln_aw - y)
+    s_hso4, s_so4, ds_hso4 = _sigmoid_and_deriv(y - ln_a1)
+
+    base_so4 = jnp.where(s_so4 > 0.5, -2.0 * s_tot, -s_tot)
+    minor_so4 = jnp.where(s_so4 > 0.5, s_tot * s_hso4, -s_tot * s_so4)
+
+    if include_undissociated_aq:
+        s_nh3aq, s_nh4_ion, ds_nh3aq = _sigmoid_and_deriv(ln_ka_nh4 - y)
+        s_hno3aq, s_no3_ion, ds_hno3aq = _sigmoid_and_deriv(y - ln_a42)
+        s_hclaq, s_cl_ion, ds_hclaq = _sigmoid_and_deriv(y - ln_a32)
+
+        base_nh4 = jnp.where(s_nh4_ion > 0.5, w_nh4, 0.0)
+        minor_nh4 = jnp.where(s_nh4_ion > 0.5, -w_nh4 * s_nh3aq, w_nh4 * s_nh4_ion)
+
+        base_no3 = jnp.where(s_no3_ion > 0.5, -w_no3, 0.0)
+        minor_no3 = jnp.where(s_no3_ion > 0.5, w_no3 * s_hno3aq, -w_no3 * s_no3_ion)
+
+        base_cl = jnp.where(s_cl_ion > 0.5, -w_cl, 0.0)
+        minor_cl = jnp.where(s_cl_ion > 0.5, w_cl * s_hclaq, -w_cl * s_cl_ion)
+
+        q_base = q_nv + base_nh4 + base_so4 + base_no3 + base_cl
+        f_val = q_base + h - oh + minor_nh4 + minor_so4 + minor_no3 + minor_cl
+        df_dy = (
+            h + oh + s_tot * ds_hso4
+            + w_nh4 * ds_nh3aq + w_no3 * ds_hno3aq + w_cl * ds_hclaq
+        )
+    else:
+        q_base = q_nv + w_nh4 + base_so4 - w_no3 - w_cl
+        f_val = q_base + h - oh + minor_so4
+        df_dy = h + oh + s_tot * ds_hso4
+
+    return f_val, df_dy
+
+
+def _rev_y_bracket(
+    waer: jax.Array,
+    ln_aw: jax.Array,
+    include_undissociated_aq: bool,
+) -> tuple[jax.Array, jax.Array]:
+    """Guaranteed analytic bracket ``[y_lo, y_hi]`` for reverse-mode ``f_rev(y) = 0``."""
+    w_na, w_so4, w_nh4, w_no3, w_cl, w_ca, w_k, w_mg = (
+        waer[0], waer[1], waer[2], waer[3], waer[4], waer[5], waer[6], waer[7]
+    )
+    caso4 = _safe_min_nonneg(w_ca, w_so4)
+    s_tot = w_so4 - caso4
+    ca_aq = w_ca - caso4
+
+    delta_q = (2.0 * s_tot + w_no3 + w_cl) - (
+        w_na + w_nh4 + w_k + 2.0 * w_mg + 2.0 * ca_aq
+    )
+    q_hi = jnp.maximum(delta_q, 0.0) + (w_nh4 if include_undissociated_aq else 0.0)
+    q_lo = jnp.maximum(-delta_q, 0.0) + s_tot + (
+        (w_no3 + w_cl) if include_undissociated_aq else 0.0
+    )
+
+    sqrt_aw = _safe_exp(0.5 * ln_aw)
+    h_hi = jnp.maximum(q_hi + jnp.hypot(q_hi, 2.0 * sqrt_aw), 2.0 * sqrt_aw) * 2.0
+    oh_lo = jnp.maximum(q_lo + jnp.hypot(q_lo, 2.0 * sqrt_aw), 2.0 * sqrt_aw) * 2.0
+
+    y_hi = _safe_clip(_safe_log(h_hi, 1.0e-120) + 1.5, -200.0, 50.0)
+    y_lo = _safe_clip(ln_aw - _safe_log(oh_lo, 1.0e-120) - 1.5, -250.0, 40.0)
+    y_lo = jnp.minimum(y_lo, y_hi - 2.0)
+    return y_lo, y_hi
+
+
+def _rev_speciate_from_x(
+    x: jax.Array,
+    theta_tilde: jax.Array,
+    include_undissociated_aq: bool,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Unpack reverse state ``x = (y, ln_g5, ln_g7, ln_g8, ln_g10, ln_g11)``.
+
+    ``theta_tilde = (waer[0..7], rh, temp, water)`` of shape ``(11,)``.
+    Returns ``(molal, gas, gasaq, oh, caso4)``.
+    """
+    y = x[0]
+    ln_g_act = x[1:6]
+
+    waer = theta_tilde[0:8]
+    rh = theta_tilde[8]
+    temp = theta_tilde[9]
+    water = jnp.where(theta_tilde[10] > W_MIN, theta_tilde[10], W_MIN)
+    omega = _safe_log(water, W_MIN)
+
+    ln_a1, ln_aw, ln_anh3, ln_ahno3, ln_ahcl, ln_ka_nh4, ln_a42, ln_a32 = (
+        _rev_effective_log_k(omega, ln_g_act, rh, temp)
+    )
+
+    w_na, w_so4, w_nh4, w_no3, w_cl, w_ca, w_k, w_mg = (
+        waer[0], waer[1], waer[2], waer[3], waer[4], waer[5], waer[6], waer[7]
+    )
+    caso4 = _safe_min_nonneg(w_ca, w_so4)
+    s_tot = w_so4 - caso4
+    ca_aq = w_ca - caso4
+
+    h = _safe_exp(y)
+    oh = _safe_exp(ln_aw - y)
+    s_hso4, s_so4, _ = _sigmoid_and_deriv(y - ln_a1)
+    so4_m = s_tot * s_so4
+    hso4_m = s_tot * s_hso4
+
+    if include_undissociated_aq:
+        s_nh3aq, s_nh4_ion, _ = _sigmoid_and_deriv(ln_ka_nh4 - y)
+        s_hno3aq, s_no3_ion, _ = _sigmoid_and_deriv(y - ln_a42)
+        s_hclaq, s_cl_ion, _ = _sigmoid_and_deriv(y - ln_a32)
+        nh4_m = w_nh4 * s_nh4_ion
+        no3_m = w_no3 * s_no3_ion
+        cl_m = w_cl * s_cl_ion
+        nh3_aq = w_nh4 * s_nh3aq
+        hcl_aq = w_cl * s_hclaq
+        hno3_aq = w_no3 * s_hno3aq
+    else:
+        nh4_m = w_nh4
+        no3_m = w_no3
+        cl_m = w_cl
+        zero = jnp.zeros_like(water)
+        nh3_aq, hcl_aq, hno3_aq = zero, zero, zero
+
+    # Equilibrium vapor pressures [mol m^-3] with overflow-safe exponent clamp
+    g_nh3 = nh4_m * _safe_exp(-y - ln_anh3, lo=-300.0, hi=200.0)
+    g_hno3 = no3_m * _safe_exp(y - ln_ahno3, lo=-300.0, hi=200.0)
+    g_hcl = cl_m * _safe_exp(y - ln_ahcl, lo=-300.0, hi=200.0)
+
+    molal = jnp.stack([h, w_na, nh4_m, cl_m, so4_m, hso4_m, no3_m, ca_aq, w_k, w_mg])
+    gas = jnp.stack([g_nh3, g_hno3, g_hcl])
+    gasaq = jnp.stack([nh3_aq, hcl_aq, hno3_aq])
+    return molal, gas, gasaq, oh, caso4
+
+
+def _rev_residual(
+    x: jax.Array,
+    theta_tilde: jax.Array,
+    include_undissociated_aq: bool,
+    row0_scale: jax.Array | None = None,
+) -> jax.Array:
+    """6D coupled metastable Reverse residual ``F_rev(x, theta_tilde) = 0``.
+
+    State ``x = (y, ln_g5, ln_g7, ln_g8, ln_g10, ln_g11)`` (shape ``(6,)``):
+    - ``F[0]``: Row-equilibrated charge balance ``f_rev(y) / s_0``
+    - ``F[1:6]``: Log-activity fixed-point ``ln_g_act - ln_g_km(m(x), W, T)``
+    """
+    y = x[0]
+    ln_g_act = x[1:6]
+    waer = theta_tilde[0:8]
+    rh = theta_tilde[8]
+    temp = theta_tilde[9]
+    water = jnp.where(theta_tilde[10] > W_MIN, theta_tilde[10], W_MIN)
+    omega = _safe_log(water, W_MIN)
+
+    ln_a1, ln_aw, _, _, _, ln_ka_nh4, ln_a42, ln_a32 = _rev_effective_log_k(
+        omega, ln_g_act, rh, temp
+    )
+    f0, df0_dy = _rev_charge_and_deriv(
+        y, waer, ln_a1, ln_aw, ln_ka_nh4, ln_a42, ln_a32, include_undissociated_aq
+    )
+    if row0_scale is None:
+        s0 = jax.lax.stop_gradient(jnp.maximum(df0_dy, 1.0e-300))
+    else:
+        s0 = row0_scale
+
+    molal, _, _, _, _ = _rev_speciate_from_x(x, theta_tilde, include_undissociated_aq)
+    ln_g_all, _ = _calc_log_gama_and_ionic_single(molal, water, temp)
+    ln_g_km = ln_g_all[_ACT_GAMA_IDX]
+
+    return jnp.concatenate([jnp.array([f0 / s0]), ln_g_act - ln_g_km])
+
+
+@partial(jax.jit, static_argnums=(3, 4))
+def _rev_solve_inner_y(
+    ln_g_act: jax.Array,
+    theta_tilde: jax.Array,
+    y_init: jax.Array,
+    include_undissociated_aq: bool,
+    n_inner: int = 32,
+) -> jax.Array:
+    """Solve inner 1D reverse electroneutrality ``f_rev(y) = 0`` for fixed ``ln_g_act``."""
+    waer = theta_tilde[0:8]
+    rh = theta_tilde[8]
+    temp = theta_tilde[9]
+    water = jnp.where(theta_tilde[10] > W_MIN, theta_tilde[10], W_MIN)
+    omega = _safe_log(water, W_MIN)
+
+    ln_a1, ln_aw, _, _, _, ln_ka_nh4, ln_a42, ln_a32 = _rev_effective_log_k(
+        omega, ln_g_act, rh, temp
+    )
+    y_lo, y_hi = _rev_y_bracket(waer, ln_aw, include_undissociated_aq)
+    return _solve_1d_y_bracketed(
+        lambda y: _rev_charge_and_deriv(
+            y, waer, ln_a1, ln_aw, ln_ka_nh4, ln_a42, ln_a32, include_undissociated_aq
+        ),
+        y_lo,
+        y_hi,
+        y_init,
+        n_iter=n_inner,
+    )
+
+
+@partial(jax.jit, static_argnums=(3, 4))
+def _eval_rev_G(
+    z: jax.Array,
+    y_hint: jax.Array,
+    theta_tilde: jax.Array,
+    include_undissociated_aq: bool,
+    n_inner: int = 24,
+) -> tuple[jax.Array, jax.Array]:
+    """Evaluate Reverse fixed-point map ``G_rev(z) = ln gamma_KM`` on ``f0(y*, z) = 0``.
+
+    Args:
+        z: Reduced state ``ln_g_act = (ln_g5, ln_g7, ln_g8, ln_g10, ln_g11)``, shape ``(5,)`` ``[1]``.
+        y_hint: Initial guess for ``y = ln[H+]``, shape ``()`` ``[1]``.
+        theta_tilde: Augmented reverse parameter vector ``(waer[0..7], rh, temp, water)``, shape ``(11,)``.
+        include_undissociated_aq: Whether undissociated aqueous gases are modeled.
+        n_inner: Inner 1D safeguarded Newton-bisection iterations.
+
+    Returns:
+        Tuple ``(y_star, g_z)`` with ``y_star`` shape ``()`` ``[1]`` and ``g_z`` shape ``(5,)`` ``[1]``.
+    """
+    temp = theta_tilde[9]
+    water = jnp.where(theta_tilde[10] > W_MIN, theta_tilde[10], W_MIN)
+
+    y_star = _rev_solve_inner_y(
+        z, theta_tilde, y_hint, include_undissociated_aq, n_inner=n_inner
+    )
+    x = jnp.concatenate([jnp.array([y_star]), z])
+    molal, _, _, _, _ = _rev_speciate_from_x(x, theta_tilde, include_undissociated_aq)
+    ln_g_all, _ = _calc_log_gama_and_ionic_single(molal, water, temp)
+    return y_star, ln_g_all[_ACT_GAMA_IDX]
+
+
+@partial(jax.jit, static_argnums=(4,))
+def _rev_schur_lm_stage(
+    z0: jax.Array,
+    y0: jax.Array,
+    theta_tilde: jax.Array,
+    n_iter: jax.Array,
+    include_undissociated_aq: bool,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Single compiled Schur-LM stage for Reverse mode (shared across all passes).
+
+    Args:
+        z0: Initial reduced state ``ln_g[0..4]``, shape ``(5,)`` ``[1]``.
+        y0: Initial ``y = ln[H+]``, shape ``()`` ``[1]``.
+        theta_tilde: Augmented reverse parameters ``(waer[0..7], rh, temp, water)``, shape ``(11,)``.
+        n_iter: Number of Schur-LM iterations, scalar int32.
+        include_undissociated_aq: Static flag for undissociated aqueous gases.
+
+    Returns:
+        Tuple ``(z_star, y_star, res_inf)`` with shapes ``(5,)``, ``()``, ``()``.
+    """
+    g_lo = LOG10_GAMA_MIN * LN10
+    g_hi = LOG10_GAMA_MAX * LN10
+    z_lo = jnp.full((N_ACT_GAMA,), g_lo, dtype=jnp.float64)
+    z_hi = jnp.full((N_ACT_GAMA,), g_hi, dtype=jnp.float64)
+    res_fn = lambda xx: _rev_residual(xx, theta_tilde, include_undissociated_aq)
+    eval_G = lambda zz, yh: _eval_rev_G(zz, yh, theta_tilde, include_undissociated_aq, n_inner=24)
+    return _schur_lm_loop(z0, y0, res_fn, eval_G, z_lo, z_hi, n_iter=n_iter)
+
+
+def _rev_final_y_sync(
+    x_star: jax.Array,
+    theta_tilde: jax.Array,
+    include_undissociated_aq: bool,
+) -> jax.Array:
+    """Conditional final 1D charge-balance sync for Reverse state ``x_star``.
+
+    Args:
+        x_star: Converged reverse state ``(y, ln_g[0..4])``, shape ``(6,)`` ``[1]``.
+        theta_tilde: Augmented reverse parameters ``(waer[0..7], rh, temp, water)``, shape ``(11,)``.
+        include_undissociated_aq: Whether undissociated aqueous gases are modeled.
+
+    Returns:
+        Synchronized reverse state ``x_star``, shape ``(6,)`` ``[1]``.
+    """
+    waer = theta_tilde[0:8]
+    rh = theta_tilde[8]
+    temp = theta_tilde[9]
+    water = jnp.where(theta_tilde[10] > W_MIN, theta_tilde[10], W_MIN)
+    omega = _safe_log(water, W_MIN)
+    ln_a1, ln_aw, _, _, _, ln_ka_nh4, ln_a42, ln_a32 = _rev_effective_log_k(
+        omega, x_star[1:6], rh, temp
+    )
+    f0, df0_dy = _rev_charge_and_deriv(
+        x_star[0], waer, ln_a1, ln_aw, ln_ka_nh4, ln_a42, ln_a32, include_undissociated_aq
+    )
+    need_sync = jnp.abs(f0) > 1.0e-13 * jnp.maximum(df0_dy, 1.0e-300)
+    y_synced = jax.lax.cond(
+        need_sync,
+        lambda _: _rev_solve_inner_y(
+            x_star[1:6], theta_tilde, x_star[0], include_undissociated_aq, n_inner=32
+        ),
+        lambda _: x_star[0],
+        None,
+    )
+    return x_star.at[0].set(y_synced)
+
+
+def _rev_pass1_single(
+    theta_tilde: jax.Array,
+    include_undissociated_aq: bool,
+    x_hint: jax.Array | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    """Fast Pass-1 Reverse solver (cold: 3 Picard + 7 damped Newton; warm: 3 damped Newton).
+
+    Args:
+        theta_tilde: Augmented reverse parameters ``(waer[0..7], rh, temp, water)``, shape ``(11,)``.
+        include_undissociated_aq: Whether undissociated aqueous gases are modeled.
+        x_hint: Optional warm-start state ``(y_hint, ln_g_hint[0..4])``, shape ``(6,)`` ``[1]``.
+            When provided, skips cold ``y0`` and Picard warm-start and runs 3 fast Schur-Newton
+            iterations before ``_packed_rescue_batch``.
+
+    Returns:
+        Tuple ``(x1, res1)`` where ``x1`` has shape ``(6,)`` ``[1]`` and ``res1``
+        is the reduced residual infinity norm, shape ``()`` ``[1]``.
+    """
+    rh = theta_tilde[8]
+    temp = theta_tilde[9]
+    water = jnp.where(theta_tilde[10] > W_MIN, theta_tilde[10], W_MIN)
+    omega = _safe_log(water, W_MIN)
+
+    g_lo = LOG10_GAMA_MIN * LN10
+    g_hi = LOG10_GAMA_MAX * LN10
+    z_lo = jnp.full((N_ACT_GAMA,), g_lo, dtype=jnp.float64)
+    z_hi = jnp.full((N_ACT_GAMA,), g_hi, dtype=jnp.float64)
+    res_fn = lambda xx: _rev_residual(xx, theta_tilde, include_undissociated_aq)
+    if x_hint is None:
+        eval_G = lambda zz, yh: _eval_rev_G(zz, yh, theta_tilde, include_undissociated_aq, n_inner=14)
+        z0 = jnp.zeros((N_ACT_GAMA,), dtype=jnp.float64)
+        _, ln_aw0, _, _, _, _, _, _ = _rev_effective_log_k(omega, z0, rh, temp)
+        y0 = _rev_solve_inner_y(
+            z0, theta_tilde, 0.5 * ln_aw0, include_undissociated_aq, n_inner=24
+        )
+        z_w1, y_w1 = _picard_warmstart(z0, y0, eval_G, z_lo, z_hi, n_iter=3, alpha=0.75)
+        z1, y1, res1 = _schur_newton_fast_loop(z_w1, y_w1, res_fn, eval_G, z_lo, z_hi, n_iter=7)
+    else:
+        eval_G = lambda zz, yh: _eval_rev_G(zz, yh, theta_tilde, include_undissociated_aq, n_inner=12)
+        xh = jax.lax.stop_gradient(jnp.asarray(x_hint, dtype=jnp.float64))
+        z0 = _safe_clip(jnp.where(jnp.isfinite(xh[1:6]), xh[1:6], 0.0), z_lo, z_hi)
+        y0 = _safe_clip(jnp.where(jnp.isfinite(xh[0]), xh[0], -10.0), -80.0, 40.0)
+        z1, y1, res1 = _schur_newton_fast_loop(z0, y0, res_fn, eval_G, z_lo, z_hi, n_iter=3)
+    return jnp.concatenate([jnp.array([y1]), z1]), res1
+
+
+def _rev_rescue_single(
+    theta_tilde: jax.Array,
+    x1: jax.Array,
+    res1: jax.Array,
+    include_undissociated_aq: bool,
+) -> jax.Array:
+    """Multi-stage Reverse rescue solver for the <0.5% of cells that miss Pass 1.
+
+    Args:
+        theta_tilde: Augmented reverse parameters ``(waer[0..7], rh, temp, water)``, shape ``(11,)``.
+        x1: Pass-1 state ``(y1, z1)``, shape ``(6,)`` ``[1]``.
+        res1: Pass-1 reduced residual infinity norm, shape ``()`` ``[1]``.
+        include_undissociated_aq: Whether undissociated aqueous gases are modeled.
+
+    Returns:
+        Converged reverse state ``x_star``, shape ``(6,)`` ``[1]``.
+    """
+    waer = theta_tilde[0:8]
+    rh = theta_tilde[8]
+    temp = theta_tilde[9]
+    water = jnp.where(theta_tilde[10] > W_MIN, theta_tilde[10], W_MIN)
+    omega = _safe_log(water, W_MIN)
+
+    g_lo = LOG10_GAMA_MIN * LN10
+    g_hi = LOG10_GAMA_MAX * LN10
+    z_lo = jnp.full((N_ACT_GAMA,), g_lo, dtype=jnp.float64)
+    z_hi = jnp.full((N_ACT_GAMA,), g_hi, dtype=jnp.float64)
+    eval_G = lambda zz, yh: _eval_rev_G(zz, yh, theta_tilde, include_undissociated_aq, n_inner=24)
+
+    z0 = jnp.zeros((N_ACT_GAMA,), dtype=jnp.float64)
+    _, ln_aw0, _, _, _, _, _, _ = _rev_effective_log_k(omega, z0, rh, temp)
+    y0 = _rev_solve_inner_y(
+        z0, theta_tilde, 0.5 * ln_aw0, include_undissociated_aq, n_inner=32
+    )
+    p1_y = x1[0]
+    p1_z = x1[1:6]
+
+    n_stages = 2 if include_undissociated_aq else 1
+    n_iters = (
+        jnp.array([18, 16], dtype=jnp.int32)
+        if include_undissociated_aq
+        else jnp.array([16], dtype=jnp.int32)
+    )
+
+    def _prep_pass2(_):
+        z_sad = jnp.array([0.0, -3.0, 2.0, 0.0, 0.0], dtype=jnp.float64)
+        if not include_undissociated_aq:
+            z_p2 = z_sad
+        else:
+            caso4 = _safe_min_nonneg(waer[IDX_CA], waer[IDX_SO4])
+            s_tot = waer[IDX_SO4] - caso4
+            is_alk_cliff = (p1_z[2] > 5.0) & (p1_y < -40.0)
+            is_so4_rich = (~is_alk_cliff) & (
+                s_tot > 0.1 * (s_tot + waer[IDX_NO3] + waer[IDX_CL])
+            )
+            z_alk = jnp.array([-11.0, 11.0, 11.0, 0.0, 11.0], dtype=jnp.float64)
+            z_hi_seed = jnp.array([0.0, 0.0, 8.0, 3.0, 6.0], dtype=jnp.float64)
+            z_p2 = jnp.where(is_alk_cliff, z_alk, jnp.where(is_so4_rich, z_sad, z_hi_seed))
+        _, ln_aw_p2, _, _, _, _, _, _ = _rev_effective_log_k(omega, z_p2, rh, temp)
+        y_p2 = _rev_solve_inner_y(
+            z_p2, theta_tilde, 0.5 * ln_aw_p2, include_undissociated_aq, n_inner=32
+        )
+        return z_p2, y_p2
+
+    def _prep_pass3(_):
+        return _adaptive_picard_loop(
+            z0, y0, eval_G, z_lo, z_hi, n_iter=200, alpha_init=0.20, alpha_min=0.005, alpha_max=0.35
+        )
+
+    def _run_stage(k, carry):
+        best_z, best_y, best_res, _ = carry
+        z_p2, y_p2 = jax.lax.cond(k == 0, _prep_pass2, lambda _: (z0, y0), None)
+        if include_undissociated_aq:
+            z_pol3, y_pol3, z_ap3, y_ap3, r_ap3 = jax.lax.cond(
+                k == 1,
+                _prep_pass3,
+                lambda _: (z0, y0, z0, y0, jnp.asarray(1.0e300, dtype=jnp.float64)),
+                None,
+            )
+            z_seed = jnp.where(k == 0, z_p2, z_pol3)
+            y_seed = jnp.where(k == 0, y_p2, y_pol3)
+        else:
+            z_ap3, y_ap3, r_ap3 = z0, y0, jnp.asarray(1.0e300, dtype=jnp.float64)
+            z_seed = z_p2
+            y_seed = y_p2
+
+        z_out, y_out, r_out = _rev_schur_lm_stage(
+            z_seed, y_seed, theta_tilde, n_iters[k], include_undissociated_aq
+        )
+        pre_better = (k == 1) & (r_ap3 < r_out)
+        z_cand = jnp.where(pre_better, z_ap3, z_out)
+        y_cand = jnp.where(pre_better, y_ap3, y_out)
+        r_cand = jnp.where(pre_better, r_ap3, r_out)
+
+        use_cand = r_cand < best_res
+        best_z_n = jnp.where(use_cand, z_cand, best_z)
+        best_y_n = jnp.where(use_cand, y_cand, best_y)
+        best_res_n = jnp.where(use_cand, r_cand, best_res)
+        return (best_z_n, best_y_n, best_res_n, best_res_n < 1.0e-10)
+
+    def _stage_body(k, carry):
+        done = carry[3]
+        return jax.lax.cond(done, lambda c: c, lambda c: _run_stage(k, c), carry)
+
+    init_carry = (p1_z, p1_y, res1, res1 < 1.0e-10)
+    z_star, y_star, _, _ = jax.lax.fori_loop(0, n_stages, _stage_body, init_carry)
+    return jnp.concatenate([jnp.array([y_star]), z_star])
+
+
+def _solve_reverse_raw(
+    theta_tilde: jax.Array,
+    include_undissociated_aq: bool,
+    x_hint: jax.Array | None = None,
+) -> jax.Array:
+    """Single-cell metastable Reverse equilibrium solver (Pass 1 + conditional rescue).
+
+    Args:
+        theta_tilde: Augmented reverse parameters ``(waer[0..7], rh, temp, water)``, shape ``(11,)``.
+        include_undissociated_aq: Whether undissociated aqueous gases are modeled.
+        x_hint: Optional warm-start state ``(y, ln_g[0..4])``, shape ``(6,)`` ``[1]``.
+
+    Returns:
+        Converged reverse state ``x_star = (y, ln_g[0..4])``, shape ``(6,)`` ``[1]``.
+    """
+    x1, res1 = _rev_pass1_single(theta_tilde, include_undissociated_aq, x_hint=x_hint)
+    x_star = jax.lax.cond(
+        res1 < 1.0e-10,
+        lambda _: x1,
+        lambda _: _rev_rescue_single(theta_tilde, x1, res1, include_undissociated_aq),
+        None,
+    )
+    return _rev_final_y_sync(x_star, theta_tilde, include_undissociated_aq)
+
+
+def _solve_reverse_batch_raw(
+    theta_tilde_flat: jax.Array,
+    include_undissociated_aq: bool,
+    x_hint_flat: jax.Array | None = None,
+) -> jax.Array:
+    """Batched metastable Reverse solver with packed active-subset rescue.
+
+    Args:
+        theta_tilde_flat: Augmented reverse parameter batch, shape ``(N, 11)``.
+        include_undissociated_aq: Whether undissociated aqueous gases are modeled.
+        x_hint_flat: Optional warm-start state batch ``(N, 6)`` ``[1]``.
+
+    Returns:
+        Converged reverse state batch ``x_star``, shape ``(N, 6)`` ``[1]``.
+    """
+    rescue_fn = partial(_rev_rescue_single, include_undissociated_aq=include_undissociated_aq)
+    sync_fn = partial(_rev_final_y_sync, include_undissociated_aq=include_undissociated_aq)
+
+    if x_hint_flat is None:
+        pass1_fn = partial(_rev_pass1_single, include_undissociated_aq=include_undissociated_aq)
+        x1_all, res1_all = jax.vmap(pass1_fn)(theta_tilde_flat)
+    else:
+        x1_all, res1_all = jax.vmap(
+            lambda th, xh: _rev_pass1_single(th, include_undissociated_aq, x_hint=xh)
+        )(theta_tilde_flat, jax.lax.stop_gradient(x_hint_flat))
+    x_all = _packed_rescue_batch(theta_tilde_flat, x1_all, res1_all, rescue_fn)
+    return jax.vmap(sync_fn)(x_all, theta_tilde_flat)
+
+
+def _rev_ift_jvp_single(
+    x_star: jax.Array,
+    theta_tilde: jax.Array,
+    theta_dot: jax.Array,
+    include_undissociated_aq: bool,
+) -> jax.Array:
+    """Per-cell Reverse Implicit Function Theorem JVP ``-(dF/dx)^{-1} (dF/dtheta) theta_dot``.
+
+    Args:
+        x_star: Converged reverse state, shape ``(6,)`` ``[1]``.
+        theta_tilde: Augmented parameter vector ``(waer[0..7], rh, temp, water)``, shape ``(11,)``.
+        theta_dot: Parameter tangent ``dtheta_tilde``, shape ``(11,)``.
+        include_undissociated_aq: Whether undissociated aqueous gases are modeled.
+
+    Returns:
+        State tangent ``dx_star``, shape ``(6,)`` ``[1]``.
+    """
+    waer = theta_tilde[0:8]
+    rh = theta_tilde[8]
+    temp = theta_tilde[9]
+    water = jnp.where(theta_tilde[10] > W_MIN, theta_tilde[10], W_MIN)
+    omega = _safe_log(water, W_MIN)
+
+    ln_a1, ln_aw, _, _, _, ln_ka_nh4, ln_a42, ln_a32 = _rev_effective_log_k(
+        omega, x_star[1:6], rh, temp
+    )
+    _, df0_dy = _rev_charge_and_deriv(
+        x_star[0], waer, ln_a1, ln_aw, ln_ka_nh4, ln_a42, ln_a32,
+        include_undissociated_aq,
+    )
+    s0 = jax.lax.stop_gradient(jnp.maximum(df0_dy, 1.0e-300))
+
+    jx = jax.jacfwd(
+        lambda xx: _rev_residual(xx, theta_tilde, include_undissociated_aq, row0_scale=s0)
+    )(x_star)
+    eye6 = jnp.eye(6, dtype=jnp.float64)
+    inv_jx = jnp.linalg.solve(jx + 1.0e-14 * eye6, eye6)
+    inv_jx = jnp.where(jnp.all(jnp.isfinite(inv_jx)), inv_jx, jnp.zeros_like(eye6))
+
+    _, f_th_dot = jax.jvp(
+        lambda th: _rev_residual(x_star, th, include_undissociated_aq, row0_scale=s0),
+        (theta_tilde,),
+        (theta_dot,),
+    )
+    return -(inv_jx @ f_th_dot)
+
+
+def _make_reverse_eq_solver(include_undissociated_aq: bool):
+    """Build single-cell and batched ``@jax.custom_jvp`` reverse solvers for the static flag."""
+
+    @jax.custom_jvp
+    def _solve_rev(theta_tilde: jax.Array) -> jax.Array:
+        return _solve_reverse_raw(theta_tilde, include_undissociated_aq)
+
+    @_solve_rev.defjvp
+    def _jvp(
+        primals: tuple[jax.Array],
+        tangents: tuple[jax.Array],
+    ) -> tuple[jax.Array, jax.Array]:
+        (theta_tilde,) = primals
+        (theta_dot,) = tangents
+        x_star = _solve_rev(theta_tilde)
+        return x_star, _rev_ift_jvp_single(
+            x_star, theta_tilde, theta_dot, include_undissociated_aq
+        )
+
+    @jax.custom_jvp
+    def _solve_rev_batch(theta_tilde_flat: jax.Array) -> jax.Array:
+        return _solve_reverse_batch_raw(theta_tilde_flat, include_undissociated_aq)
+
+    @_solve_rev_batch.defjvp
+    def _jvp_b(
+        primals: tuple[jax.Array],
+        tangents: tuple[jax.Array],
+    ) -> tuple[jax.Array, jax.Array]:
+        (theta_tilde_flat,) = primals
+        (theta_dot,) = tangents
+        x_star = _solve_rev_batch(theta_tilde_flat)
+        jvp_fn = partial(_rev_ift_jvp_single, include_undissociated_aq=include_undissociated_aq)
+        return x_star, jax.vmap(jvp_fn)(x_star, theta_tilde_flat, theta_dot)
+
+    @jax.custom_jvp
+    def _solve_rev_warm(theta_tilde: jax.Array, x_hint: jax.Array) -> jax.Array:
+        return _solve_reverse_raw(
+            theta_tilde, include_undissociated_aq, x_hint=jax.lax.stop_gradient(x_hint)
+        )
+
+    @_solve_rev_warm.defjvp
+    def _jvp_w(
+        primals: tuple[jax.Array, jax.Array],
+        tangents: tuple[jax.Array, jax.Array],
+    ) -> tuple[jax.Array, jax.Array]:
+        theta_tilde, x_hint = primals
+        theta_dot, _ = tangents  # dx*/dx_hint = 0 at the converged root
+        x_star = _solve_rev_warm(theta_tilde, jax.lax.stop_gradient(x_hint))
+        return x_star, _rev_ift_jvp_single(
+            x_star, theta_tilde, theta_dot, include_undissociated_aq
+        )
+
+    @jax.custom_jvp
+    def _solve_rev_batch_warm(
+        theta_tilde_flat: jax.Array, x_hint_flat: jax.Array
+    ) -> jax.Array:
+        return _solve_reverse_batch_raw(
+            theta_tilde_flat,
+            include_undissociated_aq,
+            x_hint_flat=jax.lax.stop_gradient(x_hint_flat),
+        )
+
+    @_solve_rev_batch_warm.defjvp
+    def _jvp_bw(
+        primals: tuple[jax.Array, jax.Array],
+        tangents: tuple[jax.Array, jax.Array],
+    ) -> tuple[jax.Array, jax.Array]:
+        theta_tilde_flat, x_hint_flat = primals
+        theta_dot, _ = tangents  # dx*/dx_hint = 0 at the converged root
+        x_star = _solve_rev_batch_warm(theta_tilde_flat, jax.lax.stop_gradient(x_hint_flat))
+        jvp_fn = partial(_rev_ift_jvp_single, include_undissociated_aq=include_undissociated_aq)
+        return x_star, jax.vmap(jvp_fn)(x_star, theta_tilde_flat, theta_dot)
+
+    return _solve_rev, _solve_rev_batch, _solve_rev_warm, _solve_rev_batch_warm
+
+
+(
+    _SOLVE_REV_NO_AQ,
+    _SOLVE_REV_NO_AQ_BATCH,
+    _SOLVE_REV_NO_AQ_WARM,
+    _SOLVE_REV_NO_AQ_BATCH_WARM,
+) = _make_reverse_eq_solver(False)
+(
+    _SOLVE_REV_WITH_AQ,
+    _SOLVE_REV_WITH_AQ_BATCH,
+    _SOLVE_REV_WITH_AQ_WARM,
+    _SOLVE_REV_WITH_AQ_BATCH_WARM,
+) = _make_reverse_eq_solver(True)
+
+
+def _rev_postprocess_single(
+    x_star: jax.Array,
+    theta_tilde: jax.Array,
+    include_undissociated_aq: bool,
+) -> IsorropiaResult:
+    """Explicit Reverse speciation post-processing outside ``custom_vjp``."""
+    temp = theta_tilde[9]
+    water = theta_tilde[10]
+    molal, gas, gasaq, oh, caso4 = _rev_speciate_from_x(
+        x_star, theta_tilde, include_undissociated_aq
+    )
+    ln_g_all, ionic = _calc_log_gama_and_ionic_single(molal, water, temp)
+    gama = jnp.exp(ln_g_all)
+
+    h2o_mol = water * (1.0e3 / 18.0)
+    aerliq = jnp.stack(
+        [
+            molal[0],   # 0: H+
+            molal[1],   # 1: Na+
+            molal[2],   # 2: NH4+
+            molal[3],   # 3: Cl-
+            molal[4],   # 4: SO4^2-
+            molal[5],   # 5: HSO4-
+            molal[6],   # 6: NO3-
+            h2o_mol,    # 7: H2O [mol m^-3]
+            gasaq[0],   # 8: NH3(aq)
+            gasaq[1],   # 9: HCl(aq)
+            gasaq[2],   # 10: HNO3(aq)
+            oh,         # 11: OH-
+            molal[7],   # 12: Ca^2+
+            molal[8],   # 13: K+
+            molal[9],   # 14: Mg^2+
+        ]
+    )
+    aersld = jnp.zeros((N_AERSLD,), dtype=jnp.float64).at[9].set(caso4)
+    ph = -(x_star[0] - _safe_log(water, W_MIN)) / LN10
+    res_norm = jnp.max(jnp.abs(_rev_residual(x_star, theta_tilde, include_undissociated_aq)))
+
+    return IsorropiaResult(
+        gas=gas,
+        aerliq=aerliq,
+        aersld=aersld,
+        water=water,
+        h_plus=molal[0],
+        ph=ph,
+        ionic=ionic,
+        gama=gama,
+        residual_norm=res_norm,
+    )
+
+
+def _isorropia_reverse_single_with_x(
+    waer: jax.Array,
+    rh: jax.Array,
+    temp: jax.Array,
+    include_undissociated_aq: bool = False,
+    x_hint: jax.Array | None = None,
+) -> tuple[IsorropiaResult, jax.Array]:
+    """Single-cell metastable Reverse ISORROPIA II returning ``(result, stop_gradient(x_star))``."""
+    waer_pos = _clip_nonneg(waer)
+    # In reverse mode, ZSR water depends explicitly on fixed aerosol moles & RH
+    water = calc_zsr_water(waer_pos, rh, w_regime=None, mode_reverse=True)
+    theta_tilde = jnp.concatenate([waer_pos, jnp.array([rh, temp, water])])
+
+    if x_hint is None:
+        solver = _SOLVE_REV_WITH_AQ if include_undissociated_aq else _SOLVE_REV_NO_AQ
+        x_star = solver(theta_tilde)
+    else:
+        solver_w = _SOLVE_REV_WITH_AQ_WARM if include_undissociated_aq else _SOLVE_REV_NO_AQ_WARM
+        x_star = solver_w(theta_tilde, jax.lax.stop_gradient(jnp.asarray(x_hint, dtype=jnp.float64)))
+    return _rev_postprocess_single(x_star, theta_tilde, include_undissociated_aq), jax.lax.stop_gradient(x_star)
+
+
+def _isorropia_reverse_with_x(
+    waer: jax.Array,
+    rh: jax.Array,
+    temp: jax.Array,
+    *,
+    include_undissociated_aq: bool = False,
+    x_hint: jax.Array | None = None,
+) -> tuple[IsorropiaResult, jax.Array]:
+    """Differentiable Reverse ISORROPIA II also returning stop-gradient ``x_star: (..., 6)`` for warm-starting."""
+    waer = jnp.asarray(waer, dtype=jnp.float64)
+    rh = jnp.asarray(rh, dtype=jnp.float64)
+    temp = jnp.asarray(temp, dtype=jnp.float64)
+
+    if waer.ndim == 1 and rh.ndim == 0 and temp.ndim == 0:
+        return _isorropia_reverse_single_with_x(
+            waer, rh, temp, include_undissociated_aq=include_undissociated_aq, x_hint=x_hint
+        )
+
+    batch_shape = jnp.broadcast_shapes(waer.shape[:-1], rh.shape, temp.shape)
+    wa_b = jnp.broadcast_to(waer, batch_shape + (N_COMP,)).reshape(-1, N_COMP)
+    rh_b = jnp.broadcast_to(rh, batch_shape).reshape(-1)
+    t_b = jnp.broadcast_to(temp, batch_shape).reshape(-1)
+    wa_pos = _clip_nonneg(wa_b)
+    water_flat = jax.vmap(
+        lambda w, r: calc_zsr_water(w, r, w_regime=None, mode_reverse=True)
+    )(wa_pos, rh_b)
+    theta_tilde_flat = jnp.concatenate(
+        [wa_pos, rh_b[:, None], t_b[:, None], water_flat[:, None]], axis=-1
+    )
+    if x_hint is None:
+        batch_solver = _SOLVE_REV_WITH_AQ_BATCH if include_undissociated_aq else _SOLVE_REV_NO_AQ_BATCH
+        x_star_flat = batch_solver(theta_tilde_flat)
+    else:
+        xh_flat = jax.lax.stop_gradient(
+            jnp.broadcast_to(
+                jnp.asarray(x_hint, dtype=jnp.float64), batch_shape + (6,)
+            ).reshape(-1, 6)
+        )
+        batch_solver_w = (
+            _SOLVE_REV_WITH_AQ_BATCH_WARM if include_undissociated_aq else _SOLVE_REV_NO_AQ_BATCH_WARM
+        )
+        x_star_flat = batch_solver_w(theta_tilde_flat, xh_flat)
+    post_fn = partial(_rev_postprocess_single, include_undissociated_aq=include_undissociated_aq)
+    out_flat = jax.vmap(post_fn)(x_star_flat, theta_tilde_flat)
+    out = jax.tree_util.tree_map(
+        lambda leaf: leaf.reshape(batch_shape + leaf.shape[1:]), out_flat
+    )
+    x_star_out = jax.lax.stop_gradient(x_star_flat.reshape(batch_shape + (6,)))
+    return out, x_star_out
+
+
+def isorropia_reverse(
+    waer: jax.Array,
+    rh: jax.Array,
+    temp: jax.Array,
+    *,
+    include_undissociated_aq: bool = False,
+    x_hint: jax.Array | None = None,
+) -> IsorropiaResult:
+    """Differentiable metastable Reverse ISORROPIA II (``CNTRL = [1, 1]``).
+
+    Computes equilibrium gas partial pressures ``(NH3, HNO3, HCl)``, aerosol
+    liquid water, and ``H+`` from fixed coarse-mode aerosol ion concentrations.
+
+    Supports both a single cell (``waer: (8,)``, scalar ``rh, temp``) and
+    arbitrary leading batch/grid dimensions ``(...,)`` (e.g., ``(nz, ny, nx)``)
+    via ``jax.vmap`` with packed active-subset rescue for high throughput.
+
+    Args:
+        waer: Aerosol-phase component concentrations
+            ``(Na, SO4, NH4, NO3, Cl, Ca, K, Mg)``,
+            shape ``(..., 8)`` ``[mol m^-3]``.
+        rh: Ambient fractional relative humidity in ``(0, 1)``,
+            shape ``(...,)`` ``[1]``.
+        temp: Ambient temperature, shape ``(...,)`` ``[K]``.
+        include_undissociated_aq: If ``False`` (default), aligns with CMAQ v6.0's
+            active 8-species ``VOLINORG`` coarse-mode path (``ISRP4R``: ``CALCV7``,
+            ``CALCU8``, ``CALCW13``), where undissociated aqueous gases
+            ``NH3(aq)``, ``HCl(aq)``, ``HNO3(aq)`` are omitted. If ``True``,
+            includes simultaneous aqueous undissociated equilibria.
+        x_hint: Optional warm-start state ``(y, ln_g[0..4])``, shape ``(..., 6)``
+            ``[dimensionless]``. Wrapped in ``jax.lax.stop_gradient`` with zero
+            tangent in the IFT ``custom_jvp`` rule (``dx*/dx_hint = 0`` at the
+            converged root).
+
+    Returns:
+        ``IsorropiaResult`` with matching leading batch shape ``(...,)``.
+    """
+    out, _ = _isorropia_reverse_with_x(
+        waer, rh, temp, include_undissociated_aq=include_undissociated_aq, x_hint=x_hint
+    )
+    return out

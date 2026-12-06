@@ -1,0 +1,4999 @@
+"""Differentiable 3D Gas-Phase and Aerosol CMAQ Driver in JAX.
+
+Couples CMAQ's verified 3D transport, gas-phase chemistry, heterogeneous aerosol
+chemistry, and modal aerosol microphysics operators inside a checkpointed
+`jax.lax.scan` loop:
+- Vertical turbulent diffusion, dry deposition, and emissions (`vdiff_step`,
+  vectorized over `(ny, nx)` via nested `jax.vmap`), fusing gas, `NR`, and
+  density-normalized modal aerosol (`mass`, `num`, `srf`) fields matching CMAQ
+  `CONV_CGRID -> VDIFFACMX -> REV_CGRID`, with optional online STAGE Emerson
+  (2020) aerosol deposition (`stage_compute_aero_depv_e20`), online STAGE EPIC
+  `NH3` bidirectional exchange (`stage_nh3_bidi_step`, `ABFLUX`), and aerosol
+  gravitational settling (`grav_setl_3d_step`, `GRAV_SETL`).
+- Coupled 3D PPM horizontal advection (`hadv_coupled_step`), WRF mass-consistent
+  vertical advection (`zadv_coupled_step`), and multiscale horizontal diffusion
+  (`hdiff_coupled_step`) matching CMAQ `COUPLE -> HADV -> ZADV -> HDIFF -> DECOUPLE`
+  (with `q_gas = rhoj * conc` and `q_aero = (rhoj / rho) * aero = J * aero`).
+- Inline Fast-JX photolysis (`phot_3d_step`) with `CAL_CFRAC_3D`, `QR`/`QS`/`QG`
+  aggregate cloud optics, and 2-pass `USE_ACM_CLOUD` convective attenuation
+  (`PHOT_CLD`).
+- 3D `ACM_AE7` cloud dynamics and aqueous chemistry (`cldproc_3d_step`:
+  `RESCLD -> CONVCLD_ACM`, `CLDPROC`) with wet deposition (`WETDEP`).
+- Heterogeneous aerosol reaction rate calculation (`compute_khetero_3d`),
+  CB6r5 ROS3 gas-phase + heterogeneous chemistry (`chem_step`, vectorized over
+  `(nz, ny, nx)` with Markowitz sparse LU via `sparse_pattern`),
+  `HETCHEM_UPDATE_AERO` dry surface area update, and optional upper-tropospheric
+  potential-vorticity `O3` scaling (`pvo3_step`, `PVO3`).
+- Full modal aerosol microphysics & thermodynamics (`aero_3d_step`:
+  `ORGAER -> VOLINORG -> COAG/MODEMERGE`, with optional vertical-layer chunked
+  `jax.lax.scan` via `aero_chunk_z`).
+
+3D Array Conventions (matching `hadv.py`/`zadv.py`/`hdiff.py`):
+- Prognostic gas mixing ratios `conc`: `(nz, ny, nx, n_spc)` `[ppmV]`, bottom-up
+  with layer `0` at the surface and layer `nz - 1` at model top.
+- Optional non-reactive (`NR`) gas mixing ratios `nr_conc`: `(nz, ny, nx, n_nr)` `[ppmV]`.
+- Optional modal aerosol state `aero` (`AeroState`):
+  - `mass`: `(nz, ny, nx, n_aerospc, 3)` `[ug m^-3]`
+  - `num`:  `(nz, ny, nx, 3)` `[# m^-3]`
+  - `srf`:  `(nz, ny, nx, 3)` `[m^2 m^-3]` (dry surface area `pi * M2_dry`)
+- Air-density Jacobian `rhoj` (CMAQ `DENSA_J`): `(nz, ny, nx)` `[kg m^-2]`.
+- Arakawa-C staggered contravariant horizontal velocities:
+  - `u` (`UWINDC`): `(nz, ny, nx + 1)` `[m s^-1]`
+  - `v` (`VWINDC`): `(nz, ny + 1, nx)` `[m s^-1]`
+- Time-unit boundary: `step_3d` and `run_3d_trajectory` take `dt_sec` in
+  **seconds** `[s]` (matching `VDIFF`, `HADV`, `ZADV`, `HDIFF`, `AERO`), while
+  `chem_3d_step` converts `dt_min = dt_sec / 60.0` `[min]` before invoking
+  `chem_step` (`rj` `[min^-1]`, `het` `[CMAQ native / min]`).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import tempfile
+import warnings
+from dataclasses import dataclass, replace
+from functools import partial
+from pathlib import Path
+from typing import Any, Callable, Literal, Mapping, Sequence
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from .aero import (
+    AeroMechMap,
+    aero_3d_step,
+    compute_khetero_3d,
+    extract_aero_from_chem_conc,
+    hetchem_update_aero_srf,
+    inject_aero_into_chem_conc,
+)
+from .aero_data import N_MODE, AeroState, AeroTable, load_aero_table
+from .aq_data import AqDataTable
+from .box import chem_step
+from .cldproc import (
+    MVOMA as _CLD_MVOMA,
+    STDATMPA as _CLD_STDATMPA,
+    CloudMet3D,
+    cldproc_3d_step,
+    compute_acm_cloud_props_3d,
+)
+from .grav_setl import grav_setl_3d_step
+from .hadv import HadvBcon, hadv_coupled_step
+from .hdiff import (
+    BoundaryCondition,
+    compute_hdiff_coeffs,
+    compute_wind_deformation,
+    hdiff_coupled_step,
+)
+from .kinetics import KineticsTable
+from .phot import COS85, apply_cfrac_2d_filter, compute_cfrac_3d, phot_3d_step
+from .phot_data import OpticsTable, PhotTable
+from .pvo3 import pvo3_step
+from .rates import RateTable
+from .solvers.ros3 import ROS3Config
+from .solvers.sparse_lu import SparseLUPattern
+from .stage import (
+    AbfluxState,
+    StageBidiMet2D,
+    apply_daily_abflux_fert,
+    stage_compute_aero_depv_e20,
+    stage_nh3_bidi_step,
+)
+from .state import (
+    AeroBcon,
+    ColumnMet,
+    ColumnState,
+    pack_aero_fields,
+    pack_transport_state,
+    unpack_aero_fields,
+    unpack_transport_state,
+)
+from .vdiff import air_density_kg_m3, vdiff_step
+from .volinorg import AERO_DYN_TSTEP
+from .zadv import zadv_coupled_step
+
+SplittingScheme = Literal["strang", "sequential"]
+PrecisionMode = Literal["fp64", "mixed"]
+
+
+def _resolve_precision_dtype(precision: PrecisionMode) -> Any:
+    """Resolve Tier-1 prognostic/transport dtype for a :data:`PrecisionMode`."""
+    if precision == "fp64":
+        return jnp.float64
+    if precision == "mixed":
+        return jnp.float32
+    raise ValueError(
+        f"Unsupported precision={precision!r}; expected 'fp64' or 'mixed'."
+    )
+
+
+def cast_state3d_for_precision(
+    state: State3D,
+    precision: PrecisionMode = "fp64",
+) -> State3D:
+    """Cast a :class:`State3D` to operator-stratified dtypes for ``precision``.
+
+    - Tier-1 prognostic concentrations (``conc``, ``nr_conc``, ``aero``) are cast
+      to ``float32`` under ``precision="mixed"`` and ``float64`` under ``"fp64"``.
+    - Tier-3 cumulative deposition accumulators (``ddep``, ``nr_ddep``,
+      ``aero_ddep``, ``wdep``, ``nr_wdep``, ``aero_wdep``, ``hp_wdep``) and
+      ``abflux_state`` are always preserved in ``float64``.
+    """
+    t1_dtype = _resolve_precision_dtype(precision)
+    conc = jnp.asarray(state.conc, dtype=t1_dtype)
+    nr_conc = (
+        jnp.asarray(state.nr_conc, dtype=t1_dtype)
+        if state.nr_conc is not None
+        else None
+    )
+    aero = (
+        AeroState(
+            mass=jnp.asarray(state.aero.mass, dtype=t1_dtype),
+            num=jnp.asarray(state.aero.num, dtype=t1_dtype),
+            srf=jnp.asarray(state.aero.srf, dtype=t1_dtype),
+        )
+        if state.aero is not None
+        else None
+    )
+    aero_ddep = (
+        AeroState(
+            mass=jnp.asarray(state.aero_ddep.mass, dtype=jnp.float64),
+            num=jnp.asarray(state.aero_ddep.num, dtype=jnp.float64),
+            srf=jnp.asarray(state.aero_ddep.srf, dtype=jnp.float64),
+        )
+        if state.aero_ddep is not None
+        else None
+    )
+    aero_wdep = (
+        AeroState(
+            mass=jnp.asarray(state.aero_wdep.mass, dtype=jnp.float64),
+            num=jnp.asarray(state.aero_wdep.num, dtype=jnp.float64),
+            srf=jnp.asarray(state.aero_wdep.srf, dtype=jnp.float64),
+        )
+        if state.aero_wdep is not None
+        else None
+    )
+    abflux = (
+        AbfluxState(
+            gamma1=jnp.asarray(state.abflux_state.gamma1, dtype=jnp.float64),
+            gamma2=jnp.asarray(state.abflux_state.gamma2, dtype=jnp.float64),
+            nh3_bidi_emis=jnp.asarray(state.abflux_state.nh3_bidi_emis, dtype=jnp.float64),
+            nh3_bidi_emis_ag=jnp.asarray(state.abflux_state.nh3_bidi_emis_ag, dtype=jnp.float64),
+            nh3_bidi_emis_bio=jnp.asarray(state.abflux_state.nh3_bidi_emis_bio, dtype=jnp.float64),
+        )
+        if state.abflux_state is not None
+        else None
+    )
+    return State3D(
+        conc=conc,
+        ddep=jnp.asarray(state.ddep, dtype=jnp.float64),
+        xy_first=jnp.asarray(state.xy_first, dtype=jnp.bool_),
+        aero=aero,
+        nr_conc=nr_conc,
+        aero_ddep=aero_ddep,
+        nr_ddep=(
+            jnp.asarray(state.nr_ddep, dtype=jnp.float64)
+            if state.nr_ddep is not None
+            else None
+        ),
+        wdep=(
+            jnp.asarray(state.wdep, dtype=jnp.float64)
+            if state.wdep is not None
+            else None
+        ),
+        nr_wdep=(
+            jnp.asarray(state.nr_wdep, dtype=jnp.float64)
+            if state.nr_wdep is not None
+            else None
+        ),
+        aero_wdep=aero_wdep,
+        hp_wdep=(
+            jnp.asarray(state.hp_wdep, dtype=jnp.float64)
+            if state.hp_wdep is not None
+            else None
+        ),
+        abflux_state=abflux,
+    )
+
+
+@partial(
+    jax.tree_util.register_dataclass,
+    data_fields=["dx1", "dx2", "x3face", "msfd2", "purb"],
+    meta_fields=[],
+)
+@dataclass(frozen=True)
+class Grid3D:
+    """Time-invariant 3D grid geometry for CMAQ transport operators.
+
+    Registered as a JAX PyTree so grid parameters can be passed through
+    `jax.jit`, `jax.grad`, and `jax.lax.scan`.
+
+    Attributes:
+        dx1: Horizontal grid spacing in x, shape `()` `[m]` on conformal grids
+            (`GDTYP=2/5/6`) or shape `(ny,)` `[m]` on Lat-Lon grids (`GDTYP=1`,
+            `DG2M * XCELL * cos(lat(y))`).
+        dx2: Horizontal grid spacing in y, shape `()` `[m]` (`YCELL` on conformal
+            grids, `DG2M * YCELL` on Lat-Lon grids).
+        x3face: Vertical interface coordinates (`X3FACE_GD`), shape `(nz + 1,)`
+            `[dimensionless]` (bottom-up sigma coordinates from `1.0` to `0.0`,
+            or monotonic `[m]`). Layer thicknesses `ds = |diff(x3face)|` are
+            used by `zadv_coupled_step`.
+        msfd2: Optional squared dot-point map-scale factor (`MSFD2`), shape
+            `(ny + 1, nx + 1)` `[dimensionless]`. Defaults to ones in `HDIFF`.
+        purb: Optional urban land-cover percentage (`GRIDCRO2D: PURB`, `0..100`),
+            shape `(ny, nx)` `[%]`, used by `CTM_SFC_HONO` when enabled.
+    """
+
+    dx1: jax.Array | float
+    dx2: jax.Array | float
+    x3face: jax.Array
+    msfd2: jax.Array | None = None
+    purb: jax.Array | None = None
+
+
+@partial(
+    jax.tree_util.register_dataclass,
+    data_fields=[
+        "conc",
+        "ddep",
+        "xy_first",
+        "aero",
+        "nr_conc",
+        "aero_ddep",
+        "nr_ddep",
+        "wdep",
+        "nr_wdep",
+        "aero_wdep",
+        "hp_wdep",
+        "abflux_state",
+    ],
+    meta_fields=[],
+)
+@dataclass(frozen=True)
+class State3D:
+    """Prognostic state of a 3D gas-phase or coupled gas + aerosol CMAQ simulation.
+
+    Attributes:
+        conc: Gas-phase volume mixing ratios, shape `(nz, ny, nx, n_spc)` `[ppmV]`.
+        ddep: Cumulative surface dry deposition, shape `(ny, nx, n_spc)`, in
+            `[ppmV * m]` when `dd_conv is None` (default) or physical areal
+            mass `[kg ha^-1]` when `dd_conv` is supplied.
+        xy_first: Persistent per-layer X-first vs. Y-first horizontal advection
+            sweep alternation flag (`XYFIRST` in CMAQ `hadvppm.F`), shape
+            `(nz,)` `[bool]`.
+        aero: Optional 3D modal aerosol `AeroState`:
+            - `mass`: `(nz, ny, nx, n_aerospc, 3)` `[ug m^-3]`
+            - `num`:  `(nz, ny, nx, 3)` `[# m^-3]`
+            - `srf`:  `(nz, ny, nx, 3)` `[m^2 m^-3]` (dry surface area `pi * M2_dry`)
+            When `None` (default), gas-phase-only behavior is preserved.
+        nr_conc: Optional 3D non-reactive (`NR`) gas mixing ratios (`NH3`,
+            `SVISO1`-`SVMT6`), shape `(nz, ny, nx, n_nr)` `[ppmV]`.
+        aero_ddep: Optional cumulative surface aerosol dry deposition `AeroState`:
+            - `mass`: `(ny, nx, n_aerospc, 3)` `[ug m^-2]`
+            - `num`:  `(ny, nx, 3)` `[# m^-2]`
+            - `srf`:  `(ny, nx, 3)` `[m^2 m^-2]`
+        nr_ddep: Optional cumulative surface `NR` gas dry deposition, shape
+            `(ny, nx, n_nr)` `[ppmV * m]`.
+        wdep: Optional cumulative surface gas wet deposition (`CLDPROC`), shape
+            `(ny, nx, n_spc)` `[kg ha^-1]`. Cumulative across steps/hours
+            (matching `ddep`); hourly increments are returned in
+            `HourlyStepOutput.wdep_hour`.
+        nr_wdep: Optional cumulative surface `NR` gas wet deposition, shape
+            `(ny, nx, n_nr)` `[kg ha^-1]`.
+        aero_wdep: Optional cumulative surface aerosol wet deposition `AeroState`:
+            - `mass`: `(ny, nx, n_aerospc, 3)` `[kg ha^-1]`
+            - `num`:  `(ny, nx, 3)` `[# ha^-1]`
+            - `srf`:  `(ny, nx, 3)` `[m^2 ha^-1]`
+        hp_wdep: Optional cumulative hydrogen ion (`H+`) wet deposition
+            (`REMOVAC = HPWDEP`), shape `(ny, nx)` `[mm mol L^-1]`.
+    """
+
+    conc: jax.Array
+    ddep: jax.Array
+    xy_first: jax.Array
+    aero: AeroState | None = None
+    nr_conc: jax.Array | None = None
+    aero_ddep: AeroState | None = None
+    nr_ddep: jax.Array | None = None
+    wdep: jax.Array | None = None
+    nr_wdep: jax.Array | None = None
+    aero_wdep: AeroState | None = None
+    hp_wdep: jax.Array | None = None
+    abflux_state: AbfluxState | None = None
+
+    @classmethod
+    def from_conc(
+        cls,
+        conc: jax.Array,
+        *,
+        aero: AeroState | None = None,
+        nr_conc: jax.Array | None = None,
+    ) -> State3D:
+        """Construct a `State3D` with zero dry deposition and `xy_first=True`.
+
+        Args:
+            conc: Initial gas-phase mixing ratios, shape `(nz, ny, nx, n_spc)`
+                `[ppmV]`.
+            aero: Optional initial 3D `AeroState` (`mass: (nz, ny, nx, n_aerospc, 3)
+                [ug m^-3]`, `num: (nz, ny, nx, 3) [# m^-3]`, `srf: (nz, ny, nx, 3)
+                [m^2 m^-3]`).
+            nr_conc: Optional initial 3D `NR` gas mixing ratios, shape
+                `(nz, ny, nx, n_nr)` `[ppmV]`.
+
+        Returns:
+            `State3D` with `conc` cast to `float64`, `ddep` initialized to
+            zeros of shape `(ny, nx, n_spc)` `[ppmV * m]`, `xy_first`
+            initialized to `True` of shape `(nz,)` `[bool]`, and matching zero
+            aerosol/`NR` dry-deposition arrays when `aero`/`nr_conc` are given.
+        """
+        conc_arr = jnp.asarray(conc, dtype=jnp.float64)
+        if conc_arr.ndim != 4:
+            raise ValueError(
+                f"conc must have shape (nz, ny, nx, n_spc), got {conc_arr.shape}"
+            )
+        nz, ny, nx, n_spc = conc_arr.shape
+
+        aero_f64 = None
+        aero_ddep = None
+        if aero is not None:
+            aero_f64 = AeroState(
+                mass=jnp.asarray(aero.mass, dtype=jnp.float64),
+                num=jnp.asarray(aero.num, dtype=jnp.float64),
+                srf=jnp.asarray(aero.srf, dtype=jnp.float64),
+            )
+            if aero_f64.mass.shape[:3] != (nz, ny, nx):
+                raise ValueError(
+                    f"aero.mass leading shape must be {(nz, ny, nx)}, got {aero_f64.mass.shape}"
+                )
+            n_aerospc = aero_f64.mass.shape[3]
+            aero_ddep = AeroState(
+                mass=jnp.zeros((ny, nx, n_aerospc, N_MODE), dtype=jnp.float64),
+                num=jnp.zeros((ny, nx, N_MODE), dtype=jnp.float64),
+                srf=jnp.zeros((ny, nx, N_MODE), dtype=jnp.float64),
+            )
+
+        nr_f64 = None
+        nr_ddep = None
+        if nr_conc is not None:
+            nr_f64 = jnp.asarray(nr_conc, dtype=jnp.float64)
+            if nr_f64.ndim != 4 or nr_f64.shape[:3] != (nz, ny, nx):
+                raise ValueError(
+                    f"nr_conc must have shape ({nz}, {ny}, {nx}, n_nr), got {nr_f64.shape}"
+                )
+            nr_ddep = jnp.zeros((ny, nx, nr_f64.shape[3]), dtype=jnp.float64)
+
+        return cls(
+            conc=conc_arr,
+            ddep=jnp.zeros((ny, nx, n_spc), dtype=jnp.float64),
+            xy_first=jnp.ones((nz,), dtype=jnp.bool_),
+            aero=aero_f64,
+            nr_conc=nr_f64,
+            aero_ddep=aero_ddep,
+            nr_ddep=nr_ddep,
+        )
+
+
+@partial(
+    jax.tree_util.register_dataclass,
+    data_fields=[
+        "cos_sza",
+        "rsqd",
+        "zsfc",
+        "total_o3_col",
+        "albedo",
+        "lwc",
+        "iwc",
+        "cldfrac",
+        "owater_frac",
+        "seaice_frac",
+        "snow_frac",
+    ],
+    meta_fields=[],
+)
+@dataclass(frozen=True)
+class PhotMet3D:
+    """Single-step 3D meteorological and optical inputs for inline :func:`phot_3d_step`.
+
+    All continuous fields are JAX arrays (or scalars) registered as a PyTree so
+    `PhotMet3D` can be interpolated across sub-hourly steps in `run_3d_hour`,
+    stacked in `run_3d_trajectory`, and differentiated with `jax.grad`/`jax.jvp`.
+
+    Attributes:
+        cos_sza: Cosine of solar zenith angle, shape `(ny, nx)` `[dimensionless]`.
+        rsqd: Squared Earth-Sun distance, shape `()` `[AU^2]` (default `1.0`).
+        zsfc: Surface elevation MSL, shape `()` or `(ny, nx)` `[m]` (default `0.0`).
+        total_o3_col: Total column ozone (e.g., from CMAQ OMI `o3totcol.f`),
+            shape `()` or `(ny, nx)` `[DU]` (default `300.0`).
+        albedo: Optional spectral surface albedo, shape `(n_wl,)` or
+            `(ny, nx, n_wl)` `[dimensionless]` (defaults to `optics_table.default_alb`).
+        lwc: Optional cloud liquid water content (`QC * DENS * 1000`),
+            shape `(nz, ny, nx)` `[g m^-3]`.
+        iwc: Optional cloud ice water content (`QI * DENS * 1000`),
+            shape `(nz, ny, nx)` `[g m^-3]`.
+        cldfrac: Optional 3D resolved cloud fraction in `[0, 1]`,
+            shape `(nz, ny, nx)` `[dimensionless]`.
+        owater_frac: Open-water fraction, shape `()` or `(ny, nx)` `[dimensionless]`.
+        seaice_frac: Sea-ice fraction, shape `()` or `(ny, nx)` `[dimensionless]`.
+        snow_frac: Snow-cover fraction, shape `()` or `(ny, nx)` `[dimensionless]`.
+    """
+
+    cos_sza: jax.Array
+    rsqd: jax.Array | float = 1.0
+    zsfc: jax.Array | float = 0.0
+    total_o3_col: jax.Array | float = 300.0
+    albedo: jax.Array | None = None
+    lwc: jax.Array | None = None
+    iwc: jax.Array | None = None
+    cldfrac: jax.Array | None = None
+    owater_frac: jax.Array | float = 0.0
+    seaice_frac: jax.Array | float = 0.0
+    snow_frac: jax.Array | float = 0.0
+
+
+@partial(
+    jax.tree_util.register_dataclass,
+    data_fields=[
+        "temp2",
+        "tempg",
+        "prsfc",
+        "ustar",
+        "ra",
+        "lai",
+        "veg",
+        "z0",
+        "soim1",
+        "soit2",
+        "wfc",
+        "seaice",
+        "stage_lufrac",
+        "wr",
+        "q2",
+        "qss_grnd",
+        "rn",
+        "rc",
+    ],
+    meta_fields=[],
+)
+@dataclass(frozen=True)
+class StageAeroDepMet2D:
+    """Surface meteorology & 11-tile STAGE land use for online ``stage_compute_aero_depv_e20``.
+
+    When attached to :class:`Met3D` as ``stage_aero_met``, :func:`vdiff_3d_step`
+    computes Emerson et al. (2020) modal aerosol dry deposition velocities live from
+    the prognostic layer-0 :class:`AeroState` (differentiable end-to-end through
+    ``getpar``) instead of using static precomputed ``met.aero_vd``.
+
+    Shapes & units:
+        - ``temp2``, ``tempg``, ``soit2``: ``(ny, nx)`` ``[K]``
+        - ``prsfc``: ``(ny, nx)`` ``[Pa]``
+        - ``ustar``: ``(ny, nx)`` ``[m s^-1]``
+        - ``ra``: ``(ny, nx)`` ``[s m^-1]``
+        - ``lai``: ``(ny, nx)`` ``[m^2 m^-2]``
+        - ``veg``, ``seaice``: ``(ny, nx)`` ``[1]``
+        - ``z0``: ``(ny, nx)`` ``[m]``
+        - ``soim1``, ``wfc``: ``(ny, nx)`` ``[m^3 m^-3]``
+        - ``stage_lufrac``: ``(ny, nx, 11)`` ``[1]``
+        - ``wr``: optional ``(ny, nx)`` ``[m]``
+        - ``q2``, ``qss_grnd``: optional ``(ny, nx)`` ``[kg kg^-1]``
+        - ``rn``, ``rc``: optional ``(ny, nx)`` ``[cm]``
+    """
+
+    temp2: jax.Array
+    tempg: jax.Array
+    prsfc: jax.Array
+    ustar: jax.Array
+    ra: jax.Array
+    lai: jax.Array
+    veg: jax.Array
+    z0: jax.Array
+    soim1: jax.Array
+    soit2: jax.Array
+    wfc: jax.Array
+    seaice: jax.Array
+    stage_lufrac: jax.Array
+    wr: jax.Array | None = None
+    q2: jax.Array | None = None
+    qss_grnd: jax.Array | None = None
+    rn: jax.Array | None = None
+    rc: jax.Array | None = None
+
+
+@partial(
+    jax.tree_util.register_dataclass,
+    data_fields=[
+        "rhoj",
+        "u",
+        "v",
+        "bcon",
+        "zf",
+        "zh",
+        "kz",
+        "pbl",
+        "hol",
+        "convct",
+        "lcbl",
+        "temp",
+        "pres",
+        "h2o",
+        "rj",
+        "het",
+        "seawater",
+        "lsunlight",
+        "vd",
+        "emis",
+        "airdens",
+        "aero_vd",
+        "aero_emis",
+        "nr_vd",
+        "nr_emis",
+        "aero_bcon",
+        "nr_bcon",
+        "phot_met",
+        "cloud_met",
+        "stage_aero_met",
+        "stage_bidi_met",
+        "pv",
+        "pvo3_lat",
+        "pvo3_gc",
+        "lai",
+    ],
+    meta_fields=[],
+)
+@dataclass(frozen=True)
+class Met3D:
+    """Single-step 3D meteorology, transport, chemistry, emissions, deposition, and BCON inputs.
+
+    Registered as a JAX PyTree so time-stacked sequences `met_seq` with leading
+    axis `n_steps` can be scanned directly with `jax.lax.scan` and
+    differentiated with `jax.grad`.
+
+    Attributes:
+        rhoj: Air-density Jacobian (`DENSA_J`), shape `(nz, ny, nx)` `[kg m^-2]`.
+        u: Arakawa-C staggered contravariant x-velocity (`UWINDC`), shape
+            `(nz, ny, nx + 1)` `[m s^-1]`.
+        v: Arakawa-C staggered contravariant y-velocity (`VWINDC`), shape
+            `(nz, ny + 1, nx)` `[m s^-1]`.
+        bcon: Optional `HadvBcon` lateral boundary mixing ratios and boundary `rhoj`
+            for gas-phase species:
+            - `west`, `east`: `(nz, ny, n_spc)` `[ppmV]`
+            - `south`, `north`: `(nz, nx, n_spc)` `[ppmV]`
+            - `rhoj_west`, `rhoj_east`: `(nz, ny)` `[kg m^-2]`
+            - `rhoj_south`, `rhoj_north`: `(nz, nx)` `[kg m^-2]`
+            When `None`, `hadv_coupled_step` uses frozen initial-edge Dirichlet
+            boundary values on inflow faces.
+        zf: Full-level (layer-top) heights above ground, shape `(nz, ny, nx)`
+            `[m]`, strictly increasing along axis `0` with `zf[0] > 0`.
+        zh: Half-level (layer-midpoint) heights above ground, shape `(nz, ny, nx)`
+            `[m]`, strictly increasing along axis `0`.
+        kz: Vertical eddy diffusivity at layer-top interfaces, shape
+            `(nz, ny, nx)` `[m^2 s^-1]` (`kz[-1] = 0.0` zero-flux top BC).
+        pbl: Planetary boundary layer height, shape `(ny, nx)` `[m]`.
+        hol: Stability parameter `PBL / MOL`, shape `(ny, nx)` `[dimensionless]`.
+        convct: ACM2 convective mixing flag, shape `(ny, nx)` `[bool]`.
+        lcbl: 1-based PBL top layer index (`1 <= lcbl < nz`), shape `(ny, nx)`
+            `[int32]`.
+        temp: Air temperature, shape `(nz, ny, nx)` `[K]`.
+        pres: Air pressure, shape `(nz, ny, nx)` `[atm]`.
+        h2o: Water vapor volume mixing ratio, shape `(nz, ny, nx)` `[ppmV]`.
+        rj: Photolysis rates, shape `(nz, ny, nx, n_photab)` `[min^-1]`.
+        het: Heterogeneous reaction rates, shape `(nz, ny, nx, n_hetero)`
+            `[CMAQ native / min]` (overridden dynamically by `compute_khetero_3d`
+            when aerosol coupling is enabled).
+        seawater: Open-ocean fraction in `[0, 1]`, shape `(nz, ny, nx)`
+            `[dimensionless]`.
+        lsunlight: Daytime photolysis mask, shape `(nz, ny, nx)` `[bool]`.
+        vd: Surface dry deposition velocities (`>= 0`), shape `(ny, nx, n_spc)`
+            `[m s^-1]`.
+        emis: Emission tendency (`VDEMIS_DIFF`) `[ppmV s^-1]`, either
+            surface-only of shape `(ny, nx, n_spc)` or multi-layer of shape
+            `(desid_lays, ny, nx, n_spc)` with `1 <= desid_lays <= nz`.
+        airdens: Optional 3D air mass density, shape `(nz, ny, nx)` `[kg m^-3]`.
+            Computed via `air_density_kg_m3(temp, pres, h2o)` when `None`.
+        aero_vd: Optional surface aerosol dry deposition velocities (`AeroState`:
+            `mass: (ny, nx, n_aerospc, 3)`, `num: (ny, nx, 3)`, `srf: (ny, nx, 3)`
+            `[m s^-1]`). Defaults to zeros when `state.aero` is present.
+        aero_emis: Optional aerosol emission tendencies (`AeroState` with
+            `mass [ug m^-3 s^-1]`, `num [# m^-3 s^-1]`, `srf [m^2 m^-3 s^-1]`),
+            either surface-only `(ny, nx, ...)` or multi-layer `(desid_lays, ny, nx, ...)`.
+            Defaults to zeros when `state.aero` is present.
+        nr_vd: Optional `NR` gas dry deposition velocities, shape `(ny, nx, n_nr)`
+            `[m s^-1]`. Defaults to zeros when `state.nr_conc` is present.
+        nr_emis: Optional `NR` gas emission tendency, shape `(ny, nx, n_nr)` or
+            `(desid_lays, ny, nx, n_nr)` `[ppmV s^-1]`.
+        aero_bcon: Optional `AeroBcon` lateral boundary aerosol concentrations
+            `[ug m^-3, # m^-3, m^2 m^-3]`.
+        nr_bcon: Optional `HadvBcon` lateral boundary `NR` gas concentrations `[ppmV]`.
+        phot_met: Optional :class:`PhotMet3D` inputs enabling live inline photolysis
+            (`phot_3d_step`) from prognostic `O3` and `NO2` inside `_chem_and_aero_block`.
+    """
+
+    rhoj: jax.Array
+    u: jax.Array
+    v: jax.Array
+    bcon: HadvBcon | None
+    zf: jax.Array
+    zh: jax.Array
+    kz: jax.Array
+    pbl: jax.Array
+    hol: jax.Array
+    convct: jax.Array
+    lcbl: jax.Array
+    temp: jax.Array
+    pres: jax.Array
+    h2o: jax.Array
+    rj: jax.Array | None
+    het: jax.Array
+    seawater: jax.Array
+    lsunlight: jax.Array
+    vd: jax.Array
+    emis: jax.Array
+    airdens: jax.Array | None = None
+    aero_vd: AeroState | None = None
+    aero_emis: AeroState | None = None
+    nr_vd: jax.Array | None = None
+    nr_emis: jax.Array | None = None
+    aero_bcon: AeroBcon | None = None
+    nr_bcon: HadvBcon | None = None
+    phot_met: PhotMet3D | None = None
+    cloud_met: CloudMet3D | None = None
+    stage_aero_met: StageAeroDepMet2D | None = None
+    stage_bidi_met: StageBidiMet2D | None = None
+    pv: jax.Array | None = None
+    pvo3_lat: jax.Array | None = None
+    pvo3_gc: jax.Array | None = None
+    lai: jax.Array | None = None
+
+
+def _get_airdens_3d(met: Met3D, *, dtype: Any = jnp.float64) -> jax.Array:
+    """Return 3D air mass density ``(nz, ny, nx)`` ``[kg m^-3]`` from ``met``."""
+    if met.airdens is not None:
+        return jnp.asarray(met.airdens, dtype=dtype)
+    return air_density_kg_m3(
+        jnp.asarray(met.temp, dtype=dtype),
+        jnp.asarray(met.pres, dtype=dtype),
+        jnp.asarray(met.h2o, dtype=dtype),
+    )
+
+
+def _compute_hdiff_coeffs_from_winds(
+    u: jax.Array,
+    v: jax.Array,
+    rhoj: jax.Array,
+    dx1: float | jax.Array,
+    dx2: float | jax.Array,
+    *,
+    msfd2: jax.Array | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Compute multiscale HDIFF face diffusivities and CFL limit from `(u, v, rhoj)`.
+
+    Reconstructs coupled horizontal mass fluxes (`uhat_jd`, `vhat_jd`) from
+    contravariant velocities `(u, v)` and edge-replicated face-averaged `rhoj`,
+    then delegates to CMAQ's `compute_wind_deformation` (`deform.F`) and
+    `compute_hdiff_coeffs` (`hcdiff3d.F`).
+
+    Args:
+        u: Contravariant x-velocity on x-faces, shape `(nz, ny, nx + 1)` `[m s^-1]`.
+        v: Contravariant y-velocity on y-faces, shape `(nz, ny + 1, nx)` `[m s^-1]`.
+        rhoj: Air-density Jacobian (`DENSA_J`), shape `(nz, ny, nx)` `[kg m^-2]`.
+        dx1: Conformal grid spacing in x, shape `()` `[m]`.
+        dx2: Conformal grid spacing in y, shape `()` `[m]`.
+        msfd2: Optional squared dot-point map-scale factor, shape
+            `(ny + 1, nx + 1)` `[dimensionless]`.
+
+    Returns:
+        Tuple `(k11bar, k22bar, dt_cfl)`:
+            - `k11bar`: Contravariant x-face diffusivity, shape `(nz, ny, nx + 1)` `[m^2 s^-1]`.
+            - `k22bar`: Contravariant y-face diffusivity, shape `(nz, ny + 1, nx)` `[m^2 s^-1]`.
+            - `dt_cfl`: Explicit HDIFF CFL stability time step limit, shape `()` `[s]`.
+    """
+    u_raw = jnp.asarray(u)
+    dtype = u_raw.dtype if jnp.issubdtype(u_raw.dtype, jnp.floating) else jnp.float64
+    u_arr = jnp.asarray(u_raw, dtype=dtype)
+    v_arr = jnp.asarray(v, dtype=dtype)
+    rhoj_arr = jnp.asarray(rhoj, dtype=dtype)
+
+    rhoj_pad = jnp.pad(rhoj_arr, ((0, 0), (1, 1), (1, 1)), mode="edge")
+    half = jnp.asarray(0.5, dtype=dtype)
+    dj_u = half * (rhoj_pad[:, 1:-1, 1:] + rhoj_pad[:, 1:-1, :-1])
+    dj_v = half * (rhoj_pad[:, 1:, 1:-1] + rhoj_pad[:, :-1, 1:-1])
+
+    deform = compute_wind_deformation(u_arr * dj_u, v_arr * dj_v, rhoj_arr, dx1, dx2)
+    return compute_hdiff_coeffs(deform, dx1, dx2, msfd2=msfd2)
+
+
+def _pack_bcon(
+    met: Met3D,
+    conc: jax.Array,
+    nr_conc: jax.Array | None,
+    aero: AeroState | None,
+    rhoj: jax.Array,
+    airdens: jax.Array | None,
+) -> HadvBcon | None:
+    """Assemble a combined ``HadvBcon`` across packed gas, ``NR``, and aerosol channels."""
+    has_nr = nr_conc is not None
+    has_aero = aero is not None
+    if not has_nr and not has_aero:
+        return met.bcon
+
+    if met.bcon is None and met.nr_bcon is None and met.aero_bcon is None:
+        return None
+
+    dtype = conc.dtype if jnp.issubdtype(conc.dtype, jnp.floating) else jnp.float64
+    gas_bcon = (
+        met.bcon if met.bcon is not None else HadvBcon.from_interior(conc, rhoj)
+    )
+    west_parts = [jnp.asarray(gas_bcon.west, dtype=dtype)]
+    east_parts = [jnp.asarray(gas_bcon.east, dtype=dtype)]
+    south_parts = [jnp.asarray(gas_bcon.south, dtype=dtype)]
+    north_parts = [jnp.asarray(gas_bcon.north, dtype=dtype)]
+
+    if has_nr:
+        nr_bc = (
+            met.nr_bcon
+            if met.nr_bcon is not None
+            else HadvBcon.from_interior(nr_conc, rhoj)
+        )
+        west_parts.append(jnp.asarray(nr_bc.west, dtype=dtype))
+        east_parts.append(jnp.asarray(nr_bc.east, dtype=dtype))
+        south_parts.append(jnp.asarray(nr_bc.south, dtype=dtype))
+        north_parts.append(jnp.asarray(nr_bc.north, dtype=dtype))
+
+    if has_aero:
+        assert aero is not None and airdens is not None
+        aero_bc = (
+            met.aero_bcon
+            if met.aero_bcon is not None
+            else AeroBcon.from_interior(aero)
+        )
+        rho_bc = jnp.asarray(airdens, dtype=dtype)
+        west_parts.append(jnp.asarray(pack_aero_fields(aero_bc.west), dtype=dtype) / rho_bc[:, :, 0, None])
+        east_parts.append(jnp.asarray(pack_aero_fields(aero_bc.east), dtype=dtype) / rho_bc[:, :, -1, None])
+        south_parts.append(jnp.asarray(pack_aero_fields(aero_bc.south), dtype=dtype) / rho_bc[:, 0, :, None])
+        north_parts.append(jnp.asarray(pack_aero_fields(aero_bc.north), dtype=dtype) / rho_bc[:, -1, :, None])
+
+    return HadvBcon(
+        west=jnp.concatenate(west_parts, axis=-1),
+        east=jnp.concatenate(east_parts, axis=-1),
+        south=jnp.concatenate(south_parts, axis=-1),
+        north=jnp.concatenate(north_parts, axis=-1),
+        rhoj_west=(
+            jnp.asarray(gas_bcon.rhoj_west, dtype=dtype)
+            if gas_bcon.rhoj_west is not None
+            else None
+        ),
+        rhoj_east=(
+            jnp.asarray(gas_bcon.rhoj_east, dtype=dtype)
+            if gas_bcon.rhoj_east is not None
+            else None
+        ),
+        rhoj_south=(
+            jnp.asarray(gas_bcon.rhoj_south, dtype=dtype)
+            if gas_bcon.rhoj_south is not None
+            else None
+        ),
+        rhoj_north=(
+            jnp.asarray(gas_bcon.rhoj_north, dtype=dtype)
+            if gas_bcon.rhoj_north is not None
+            else None
+        ),
+    )
+
+
+def _pack_vdiff_emis(
+    emis: jax.Array,
+    nr_emis: jax.Array | None,
+    aero_emis: AeroState | None,
+    rho: jax.Array | None,
+    *,
+    ny: int,
+    nx: int,
+    n_nr: int,
+    n_aerospc: int,
+    has_nr: bool,
+    has_aero: bool,
+    dtype: Any = jnp.float64,
+) -> jax.Array:
+    """Pack gas, optional ``NR``, and density-normalized aerosol emissions for ``vdiff_3d_step``."""
+    gas_e = jnp.asarray(emis, dtype=dtype)
+    if not has_nr and not has_aero:
+        return gas_e
+
+    n_aero_ch = n_aerospc * N_MODE + 2 * N_MODE
+    parts: list[jax.Array] = [gas_e]
+
+    if has_nr:
+        if nr_emis is None:
+            parts.append(jnp.zeros((ny, nx, n_nr), dtype=dtype))
+        else:
+            parts.append(jnp.asarray(nr_emis, dtype=dtype))
+
+    if has_aero:
+        assert rho is not None
+        rho_e = jnp.asarray(rho, dtype=dtype)
+        if aero_emis is None:
+            parts.append(jnp.zeros((ny, nx, n_aero_ch), dtype=dtype))
+        else:
+            ae_packed = jnp.asarray(pack_aero_fields(aero_emis), dtype=dtype)
+            if ae_packed.ndim == 3:
+                # Surface-only (ny, nx, n_aero_ch) -> divide by layer-0 air density
+                parts.append(ae_packed / rho_e[0, :, :, None])
+            elif ae_packed.ndim == 4:
+                desid_lays = ae_packed.shape[0]
+                parts.append(ae_packed / rho_e[:desid_lays, :, :, None])
+            else:
+                raise ValueError(
+                    f"aero_emis packed ndim must be 3 or 4, got shape {ae_packed.shape}"
+                )
+
+    any_4d = any(p.ndim == 4 for p in parts)
+    if not any_4d:
+        return jnp.concatenate(parts, axis=-1)
+
+    max_lays = max(p.shape[0] if p.ndim == 4 else 1 for p in parts)
+    promoted: list[jax.Array] = []
+    for p in parts:
+        if p.ndim == 3:
+            p4 = p[None, ...]
+        else:
+            p4 = p
+        if p4.shape[0] < max_lays:
+            pad_lays = max_lays - p4.shape[0]
+            p4 = jnp.pad(p4, ((0, pad_lays), (0, 0), (0, 0), (0, 0)))
+        promoted.append(p4)
+    return jnp.concatenate(promoted, axis=-1)
+
+
+def _vdiff_3d_packed(
+    conc: jax.Array,
+    ddep: jax.Array,
+    met: Met3D,
+    vd: jax.Array,
+    emis: jax.Array,
+    dt_sec: jax.Array,
+    *,
+    max_substeps: int,
+    n_substeps: int | None,
+    dd_conv: jax.Array | None,
+    dens1: jax.Array | float | None,
+    bidi_emis: jax.Array | None = None,
+    sfc_hono_indices: tuple[int, int, int] | None = None,
+    sfc_hono_lai: jax.Array | None = None,
+    sfc_hono_purb: jax.Array | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    """Run nested-``vmap`` ``vdiff_step`` over a packed ``(nz, ny, nx, n_tot)`` species array."""
+    dtype = conc.dtype if jnp.issubdtype(conc.dtype, jnp.floating) else jnp.float64
+    zf = jnp.asarray(met.zf, dtype=dtype)
+    zh = jnp.asarray(met.zh, dtype=dtype)
+    kz = jnp.asarray(met.kz, dtype=dtype)
+    pbl = jnp.asarray(met.pbl, dtype=dtype)
+    hol = jnp.asarray(met.hol, dtype=dtype)
+    convct = jnp.asarray(met.convct, dtype=jnp.bool_)
+    lcbl = jnp.asarray(met.lcbl, dtype=jnp.int32)
+    temp = jnp.asarray(met.temp, dtype=dtype)
+    pres = jnp.asarray(met.pres, dtype=dtype)
+    h2o = jnp.asarray(met.h2o, dtype=dtype)
+    rj = jnp.asarray(met.rj, dtype=dtype) if met.rj is not None else None
+    rj_axis = 1 if rj is not None else None
+    het = jnp.asarray(met.het, dtype=dtype)
+    seawater = jnp.asarray(met.seawater, dtype=dtype)
+    lsunlight = jnp.asarray(met.lsunlight, dtype=jnp.bool_)
+    vd = jnp.asarray(vd, dtype=dtype)
+    emis = jnp.asarray(emis, dtype=dtype)
+    dt_vdiff = jnp.asarray(dt_sec, dtype=dtype)
+
+    _, ny, nx, n_tot = conc.shape
+
+    if emis.ndim == 3:
+        if emis.shape != (ny, nx, n_tot):
+            raise ValueError(
+                f"3D emis must have shape {(ny, nx, n_tot)}, got {emis.shape}"
+            )
+        emis_y_axis = 0
+        emis_x_axis = 0
+    elif emis.ndim == 4:
+        if emis.shape[1:] != (ny, nx, n_tot):
+            raise ValueError(
+                f"4D emis must have shape (desid_lays, {ny}, {nx}, {n_tot}), "
+                f"got {emis.shape}"
+            )
+        emis_y_axis = 1
+        emis_x_axis = 1
+    else:
+        raise ValueError(
+            f"emis must be 3D (ny, nx, n_tot) or 4D (desid_lays, ny, nx, n_tot), "
+            f"got {emis.shape}"
+        )
+
+    if dens1 is None:
+        dens1_arg = None
+        dens1_y_axis = None
+        dens1_x_axis = None
+    else:
+        dens1_arr = jnp.asarray(dens1, dtype=jnp.float64)
+        if dens1_arr.ndim == 0:
+            dens1_arg = dens1_arr
+            dens1_y_axis = None
+            dens1_x_axis = None
+        elif dens1_arr.shape == (ny, nx):
+            dens1_arg = dens1_arr
+            dens1_y_axis = 0
+            dens1_x_axis = 0
+        else:
+            raise ValueError(
+                f"dens1 must be scalar () or 2D {(ny, nx)}, got {dens1_arr.shape}"
+            )
+
+    def _col_vdiff(
+        c_col: jax.Array,
+        ddep_col: jax.Array,
+        zf_col: jax.Array,
+        zh_col: jax.Array,
+        kz_col: jax.Array,
+        pbl_col: jax.Array,
+        hol_col: jax.Array,
+        convct_col: jax.Array,
+        lcbl_col: jax.Array,
+        temp_col: jax.Array,
+        pres_col: jax.Array,
+        h2o_col: jax.Array,
+        rj_col: jax.Array,
+        het_col: jax.Array,
+        sw_col: jax.Array,
+        sun_col: jax.Array,
+        vd_col: jax.Array,
+        emis_col: jax.Array,
+        dens1_col: jax.Array | None,
+        bidi_col: jax.Array | None,
+        lai_col: jax.Array | None,
+        purb_col: jax.Array | None,
+    ) -> ColumnState:
+        col_state = ColumnState(conc=c_col, ddep=ddep_col)
+        col_met = ColumnMet(
+            zf=zf_col,
+            zh=zh_col,
+            kz=kz_col,
+            pbl=pbl_col,
+            hol=hol_col,
+            convct=convct_col,
+            lcbl=lcbl_col,
+            temp=temp_col,
+            pres=pres_col,
+            h2o=h2o_col,
+            rj=rj_col,
+            het=het_col,
+            seawater=sw_col,
+            lsunlight=sun_col,
+            vd=vd_col,
+            emis=emis_col,
+        )
+        return vdiff_step(
+            col_state,
+            col_met,
+            dt_vdiff,
+            max_substeps=max_substeps,
+            n_substeps=n_substeps,
+            dd_conv=dd_conv,
+            dens1=dens1_col,
+            bidi_emis=bidi_col,
+            sfc_hono_indices=sfc_hono_indices,
+            sfc_hono_lai=lai_col,
+            sfc_hono_purb=purb_col,
+        )
+
+    bidi_arg = jnp.asarray(bidi_emis, dtype=dtype) if bidi_emis is not None else None
+    bidi_axis = 0 if bidi_arg is not None else None
+    lai_arg = jnp.asarray(sfc_hono_lai, dtype=dtype) if sfc_hono_lai is not None else None
+    lai_axis = 0 if lai_arg is not None else None
+    purb_arg = jnp.asarray(sfc_hono_purb, dtype=dtype) if sfc_hono_purb is not None else None
+    purb_axis = 0 if purb_arg is not None else None
+
+    x_axes = (
+        1, 0,
+        1, 1, 1, 0, 0, 0, 0,
+        1, 1, 1, rj_axis, 1, 1, 1,
+        0, emis_x_axis, dens1_x_axis, bidi_axis, lai_axis, purb_axis,
+    )
+    y_axes = (
+        1, 0,
+        1, 1, 1, 0, 0, 0, 0,
+        1, 1, 1, rj_axis, 1, 1, 1,
+        0, emis_y_axis, dens1_y_axis, bidi_axis, lai_axis, purb_axis,
+    )
+    out_axes = ColumnState(conc=1, ddep=0)
+
+    vmapped_x = jax.vmap(_col_vdiff, in_axes=x_axes, out_axes=out_axes)
+
+    all_args = (
+        conc, ddep,
+        zf, zh, kz, pbl, hol, convct, lcbl,
+        temp, pres, h2o, rj, het, seawater, lsunlight,
+        vd, emis, dens1_arg, bidi_arg, lai_arg, purb_arg,
+    )
+    row_xs = tuple(
+        jnp.moveaxis(a, ax, 0) if (ax is not None and a is not None) else None
+        for a, ax in zip(all_args, y_axes)
+    )
+
+    # Scan over independent y-rows with per-row checkpointing so reverse-mode AD
+    # never retains all (ny, nx, nz, n_tot) ACM2 substep intermediates at once.
+    @partial(jax.checkpoint, prevent_cse=False)
+    def _scan_row(_carry: None, row_in: tuple[jax.Array | None, ...]) -> tuple[None, ColumnState]:
+        call_args = tuple(
+            r if (ax is not None and orig is not None) else orig
+            for r, orig, ax in zip(row_in, all_args, y_axes)
+        )
+        return None, vmapped_x(*call_args)
+
+    _, out_rows = jax.lax.scan(_scan_row, None, row_xs)
+    return jnp.moveaxis(out_rows.conc, 0, 1), out_rows.ddep
+
+
+def _resolve_sfc_hono_inputs(
+    enable_sfc_hono: bool,
+    met: Met3D,
+    *,
+    ny: int,
+    nx: int,
+    n_spc: int,
+    no2_idx: int | None,
+    hono_idx: int | None,
+    hno3_idx: int | None,
+    sfc_hono_purb: jax.Array | None,
+) -> tuple[tuple[int, int, int] | None, jax.Array | None, jax.Array | None]:
+    """Validate and resolve `(indices, lai, purb)` for `CTM_SFC_HONO`."""
+    if not enable_sfc_hono:
+        return None, None, None
+    if no2_idx is None or hono_idx is None or hno3_idx is None:
+        raise ValueError(
+            "enable_sfc_hono=True requires no2_idx, hono_idx, and hno3_idx "
+            "(species indices for NO2, HONO, and HNO3)."
+        )
+    idx_tuple = (int(no2_idx), int(hono_idx), int(hno3_idx))
+    if len(set(idx_tuple)) != 3 or any(i < 0 or i >= n_spc for i in idx_tuple):
+        raise ValueError(
+            f"SFC_HONO gas species indices {idx_tuple} must be 3 distinct indices in [0, {n_spc})."
+        )
+    if met.lai is not None:
+        lai_2d = jnp.asarray(met.lai, dtype=jnp.float64)
+    elif met.stage_aero_met is not None:
+        lai_2d = jnp.asarray(met.stage_aero_met.lai, dtype=jnp.float64)
+    else:
+        raise ValueError(
+            "enable_sfc_hono=True requires leaf area index `met.lai` "
+            "(or `met.stage_aero_met.lai`), but both are None. "
+            "Re-preprocess the bundle with LAI populated from METCRO2D."
+        )
+    if sfc_hono_purb is None:
+        raise ValueError(
+            "enable_sfc_hono=True requires urban fraction `grid.purb` / `sfc_hono_purb` "
+            "of shape (ny, nx) [%], but got None."
+        )
+    purb_2d = jnp.asarray(sfc_hono_purb, dtype=jnp.float64)
+    if lai_2d.shape != (ny, nx):
+        raise ValueError(f"SFC_HONO lai must have shape {(ny, nx)}, got {lai_2d.shape}")
+    if purb_2d.shape != (ny, nx):
+        raise ValueError(f"SFC_HONO purb must have shape {(ny, nx)}, got {purb_2d.shape}")
+    return idx_tuple, lai_2d, purb_2d
+
+
+def vdiff_3d_step(
+    state: State3D,
+    met: Met3D,
+    dt_sec: float | jax.Array,
+    *,
+    max_substeps: int = 1024,
+    n_substeps: int | None = None,
+    dd_conv: jax.Array | None = None,
+    dens1: jax.Array | float | None = None,
+    aero_table: AeroTable | None = None,
+    nh3_nr_idx: int = 0,
+    enable_grav_setl: bool = False,
+    grav_setl_max_substeps: int = 11,
+    grav_setl_n_substeps: int | None = None,
+    aero_minchk: bool = True,
+    enable_sfc_hono: bool = False,
+    no2_idx: int | None = None,
+    hono_idx: int | None = None,
+    hno3_idx: int | None = None,
+    sfc_hono_purb: jax.Array | None = None,
+) -> State3D:
+    """Advance ACM2 vertical diffusion, emissions, and dry deposition over all `(ny, nx)` columns.
+
+    Vectorizes `vdiff_step` across horizontal dimensions `(ny, nx)` via nested
+    `jax.vmap` without modifying `state.xy_first`. When `state.aero` or
+    `state.nr_conc` are present, fuses all gas, `NR`, and density-normalized
+    aerosol fields (`aero / rho`, matching CMAQ `CONV_CGRID`/`REV_CGRID`) into
+    one vectorized ACM2 solve.
+
+    Args:
+        state: Input 3D prognostic state:
+            - `state.conc`: Gas mixing ratios, shape `(nz, ny, nx, n_spc)` `[ppmV]`.
+            - `state.ddep`: Accumulated dry deposition, shape `(ny, nx, n_spc)`
+              `[ppmV * m]` (or `[kg ha^-1]` when `dd_conv` is provided).
+            - `state.xy_first`: Horizontal advection split flags, shape `(nz,)` `[bool]`.
+            - `state.aero`: Optional 3D `AeroState` `[ug m^-3, # m^-3, m^2 m^-3]`.
+            - `state.nr_conc`: Optional 3D `NR` gas mixing ratios `(nz, ny, nx, n_nr)` `[ppmV]`.
+        met: Single-step `Met3D` meteorology, surface exchange, and optional aerosol/`NR`
+            deposition/emission fields.
+        dt_sec: Vertical diffusion integration interval, shape `()` `[s]`.
+        max_substeps: Static upper bound on adaptive ACM2 substeps per column.
+        n_substeps: Optional fixed static ACM2 substep count for jump-free AD
+            across CFL thresholds.
+        dd_conv: Optional CMAQ dry-deposition conversion factor for gas species,
+            shape `(n_spc,)` `[kg ha^-1 / (ppmV * m * kg m^-3)]`. Applies strictly
+            to gas `ddep` (`[kg ha^-1]`); `nr_ddep` remains in `[ppmV * m]` and
+            `aero_ddep` remains in `[ug m^-2, # m^-2, m^2 m^-2]`.
+        dens1: Optional layer-1 air mass density `[kg m^-3]` for gas `dd_conv`
+            conversion, either scalar `()` or 2D `(ny, nx)`.
+
+    Returns:
+        Updated `State3D` with updated `conc`, `ddep`, and (when present) `aero`,
+        `aero_ddep`, `nr_conc`, `nr_ddep`.
+    """
+    conc_raw = jnp.asarray(state.conc)
+    dtype = conc_raw.dtype if jnp.issubdtype(conc_raw.dtype, jnp.floating) else jnp.float64
+    conc = jnp.asarray(conc_raw, dtype=dtype)
+    ddep = jnp.asarray(state.ddep, dtype=jnp.float64)
+    dt_f64 = jnp.asarray(dt_sec, dtype=jnp.float64)
+    dt_arr = jnp.asarray(dt_sec, dtype=dtype)
+
+    if conc.ndim != 4:
+        raise ValueError(
+            f"state.conc must have shape (nz, ny, nx, n_spc), got {conc.shape}"
+        )
+    _, ny, nx, n_spc = conc.shape
+
+    has_nr = state.nr_conc is not None
+    has_aero = state.aero is not None
+
+    sfc_hono_indices, sfc_hono_lai, sfc_hono_purb_2d = _resolve_sfc_hono_inputs(
+        enable_sfc_hono,
+        met,
+        ny=ny,
+        nx=nx,
+        n_spc=n_spc,
+        no2_idx=no2_idx,
+        hono_idx=hono_idx,
+        hno3_idx=hno3_idx,
+        sfc_hono_purb=sfc_hono_purb,
+    )
+
+    # Fast untouched gas-only path (100% backward compatible)
+    if not has_nr and not has_aero:
+        vd = jnp.asarray(met.vd, dtype=dtype)
+        emis = jnp.asarray(met.emis, dtype=dtype)
+        conc_out, ddep_out = _vdiff_3d_packed(
+            conc,
+            ddep,
+            met,
+            vd,
+            emis,
+            dt_arr,
+            max_substeps=max_substeps,
+            n_substeps=n_substeps,
+            dd_conv=dd_conv,
+            dens1=dens1,
+            sfc_hono_indices=sfc_hono_indices,
+            sfc_hono_lai=sfc_hono_lai,
+            sfc_hono_purb=sfc_hono_purb_2d,
+        )
+        return State3D(
+            conc=conc_out,
+            ddep=ddep_out,
+            xy_first=state.xy_first,
+            wdep=state.wdep,
+            nr_wdep=state.nr_wdep,
+            aero_wdep=state.aero_wdep,
+            hp_wdep=state.hp_wdep,
+            abflux_state=state.abflux_state,
+        )
+
+    abflux_active = (
+        has_nr
+        and (state.abflux_state is not None)
+        and (met.stage_bidi_met is not None)
+        and (met.stage_aero_met is not None)
+    )
+    rho_f64 = _get_airdens_3d(met, dtype=jnp.float64) if (has_aero or abflux_active) else None
+    rho = jnp.asarray(rho_f64, dtype=dtype) if rho_f64 is not None else None
+    n_nr = state.nr_conc.shape[-1] if has_nr else 0
+    n_aerospc = state.aero.mass.shape[3] if has_aero else 0
+    n_aero_ch = n_aerospc * N_MODE + 2 * N_MODE if has_aero else 0
+
+    # CMAQ vdiffproc.F L495-502 order:
+    # 1. GET_DEPV (uses pre-SEDI state.aero; evaluated below)
+    # 2. SEDI (gravitational settling updates aero prior to VDIFFACMX)
+    aero_for_vdiff = state.aero
+    if enable_grav_setl and has_aero:
+        assert state.aero is not None
+        eff_grav_table = aero_table if aero_table is not None else load_aero_table()
+        aero_for_vdiff = grav_setl_3d_step(
+            eff_grav_table,
+            state.aero,
+            jnp.asarray(met.temp, dtype=dtype),
+            jnp.asarray(met.pres, dtype=dtype),
+            jnp.asarray(met.zf, dtype=dtype),
+            dt_arr,
+            pres_in_atm=True,
+            max_substeps=grav_setl_max_substeps,
+            n_substeps=grav_setl_n_substeps,
+            minchk=aero_minchk,
+        )
+
+    packed_in = pack_transport_state(conc, state.nr_conc, aero_for_vdiff, rho)
+    n_tot = packed_in.shape[-1]
+
+    # Optional online CMAQ v6.0 STAGE NH3 bidirectional exchange (NH3_BIDI_MOD + STAGE_MOD)
+    abflux_out = state.abflux_state
+    bidi_emis_packed: jax.Array | None = None
+    vd_nh3_override: jax.Array | None = None
+    if abflux_active:
+        assert (
+            state.nr_conc is not None
+            and state.abflux_state is not None
+            and met.stage_bidi_met is not None
+            and met.stage_aero_met is not None
+            and rho_f64 is not None
+        )
+        sam = met.stage_aero_met
+        sbm = met.stage_bidi_met
+        c_nh3_sfc = jnp.asarray(state.nr_conc[0, :, :, nh3_nr_idx], dtype=jnp.float64)
+        z2d = jnp.zeros((ny, nx), dtype=jnp.float64)
+        (
+            vd_nh3_override,
+            bidi_nh3,
+            bidi_ag,
+            bidi_bio,
+            g1_new,
+            g2_new,
+        ) = stage_nh3_bidi_step(
+            c_nh3=c_nh3_sfc,
+            gamma1=state.abflux_state.gamma1,
+            gamma2=state.abflux_state.gamma2,
+            dt_sec=dt_f64,
+            dens1=rho_f64[0],
+            temp2=sam.temp2,
+            tempg=sam.tempg,
+            q2=sbm.q2,
+            qss_grnd=sbm.qss_grnd,
+            ustar=sam.ustar,
+            ra=sam.ra,
+            rs=sbm.rs,
+            rgrnd=sbm.rgrnd,
+            lai=sam.lai,
+            veg=sam.veg,
+            z0=sam.z0,
+            zh1=met.zh[0],
+            soim1=sam.soim1,
+            soim2=sbm.soim2,
+            soit1=sbm.soit1,
+            soit2=sam.soit2,
+            wsat=sbm.wsat,
+            wfc=sam.wfc,
+            wwlt=sbm.wwlt,
+            wres=sbm.wres,
+            bslp=sbm.bslp,
+            snocov=sbm.snocov,
+            lwmask=sbm.lwmask,
+            ocean=z2d,
+            szone=z2d,
+            seaice=sam.seaice,
+            stage_lufrac=sam.stage_lufrac,
+            mhp1=sbm.mhp1,
+            mhp2=sbm.mhp2,
+            bds1=sbm.bds1,
+            bds2=sbm.bds2,
+            knit1=sbm.knit1,
+            knit2=sbm.knit2,
+            frac_ag=sbm.frac_ag,
+            frac_ir=sbm.frac_ir,
+            c_gam=sbm.c_gam,
+            wr=sam.wr,
+            rn=sam.rn,
+            rc=sam.rc,
+        )
+        # Wire bidi_emis specifically onto the NR NH3 channel (n_spc + nh3_nr_idx)
+        bidi_emis_packed = jnp.zeros((ny, nx, n_tot), dtype=dtype).at[
+            :, :, n_spc + nh3_nr_idx
+        ].set(jnp.asarray(bidi_nh3, dtype=dtype))
+        abflux_out = AbfluxState(
+            gamma1=g1_new,
+            gamma2=g2_new,
+            nh3_bidi_emis=state.abflux_state.nh3_bidi_emis + dt_f64 * bidi_nh3,
+            nh3_bidi_emis_ag=state.abflux_state.nh3_bidi_emis_ag + dt_f64 * bidi_ag,
+            nh3_bidi_emis_bio=state.abflux_state.nh3_bidi_emis_bio + dt_f64 * bidi_bio,
+        )
+
+    # Assemble packed surface deposition velocities [m s^-1]
+    vd_parts = [jnp.asarray(met.vd, dtype=dtype)]
+    if has_nr:
+        nr_vd_eff = (
+            jnp.asarray(met.nr_vd, dtype=dtype)
+            if met.nr_vd is not None
+            else jnp.zeros((ny, nx, n_nr), dtype=dtype)
+        )
+        if vd_nh3_override is not None:
+            nr_vd_eff = nr_vd_eff.at[:, :, nh3_nr_idx].set(
+                jnp.asarray(vd_nh3_override, dtype=dtype)
+            )
+        vd_parts.append(nr_vd_eff)
+    if has_aero:
+        if met.stage_aero_met is not None:
+            assert state.aero is not None and rho_f64 is not None
+            eff_aero_table = aero_table if aero_table is not None else load_aero_table()
+            sam = met.stage_aero_met
+            aero_sfc = AeroState(
+                mass=jnp.asarray(state.aero.mass[0], dtype=jnp.float64),
+                num=jnp.asarray(state.aero.num[0], dtype=jnp.float64),
+                srf=jnp.asarray(state.aero.srf[0], dtype=jnp.float64),
+            )
+            aero_vd_eff = stage_compute_aero_depv_e20(
+                eff_aero_table,
+                aero_sfc,
+                temp2=sam.temp2,
+                tempg=sam.tempg,
+                prsfc=sam.prsfc,
+                dens1=rho_f64[0],
+                ustar=sam.ustar,
+                ra=sam.ra,
+                lai=sam.lai,
+                veg=sam.veg,
+                z0=sam.z0,
+                zh1=met.zh[0],
+                soim1=sam.soim1,
+                soit2=sam.soit2,
+                wfc=sam.wfc,
+                seaice=sam.seaice,
+                stage_lufrac=sam.stage_lufrac,
+                wr=sam.wr,
+                q2=sam.q2,
+                qss_grnd=sam.qss_grnd,
+                rn=sam.rn,
+                rc=sam.rc,
+            )
+            vd_parts.append(jnp.asarray(pack_aero_fields(aero_vd_eff), dtype=dtype))
+        else:
+            vd_parts.append(
+                jnp.asarray(pack_aero_fields(met.aero_vd), dtype=dtype)
+                if met.aero_vd is not None
+                else jnp.zeros((ny, nx, n_aero_ch), dtype=dtype)
+            )
+    vd_packed = jnp.concatenate(vd_parts, axis=-1)
+
+    emis_packed = _pack_vdiff_emis(
+        met.emis,
+        met.nr_emis,
+        met.aero_emis,
+        rho,
+        ny=ny,
+        nx=nx,
+        n_nr=n_nr,
+        n_aerospc=n_aerospc,
+        has_nr=has_nr,
+        has_aero=has_aero,
+        dtype=dtype,
+    )
+
+    # Validate dd_conv / dens1 consistency identically to vdiff_step
+    if dd_conv is None and dens1 is not None:
+        raise ValueError(
+            "dens1 cannot be specified when dd_conv is None (would produce ambiguous "
+            "hybrid ddep units). Pass dd_conv=cmaq_dd_conv(molwt) for [kg ha^-1], "
+            "or omit both dd_conv and dens1 for [ppmV * m]."
+        )
+
+    dens1_gas: jax.Array | None = None
+    dd_conv_gas: jax.Array | None = None
+    if dd_conv is not None:
+        dd_conv_gas = jnp.asarray(dd_conv, dtype=jnp.float64)
+        if dens1 is None:
+            dens1_gas = air_density_kg_m3(met.temp[0], met.pres[0], met.h2o[0])
+        else:
+            dens1_arr = jnp.asarray(dens1, dtype=jnp.float64)
+            if dens1_arr.ndim == 0:
+                dens1_gas = jnp.broadcast_to(dens1_arr, (ny, nx))
+            elif dens1_arr.shape == (ny, nx):
+                dens1_gas = dens1_arr
+            else:
+                raise ValueError(
+                    f"dens1 must be scalar () or 2D {(ny, nx)}, got {dens1_arr.shape}"
+                )
+
+    # Accumulate raw per-step ddep increment [conc_unit * m] from zeros and convert
+    # gas, NR, and aerosol dry deposition cleanly in their respective physical units
+    # without cross-contaminating NR or aerosol channels with gas dd_conv / dens1.
+    ddep_zero = jnp.zeros((ny, nx, n_tot), dtype=jnp.float64)
+    packed_out, ddep_inc_raw = _vdiff_3d_packed(
+        packed_in,
+        ddep_zero,
+        met,
+        vd_packed,
+        emis_packed,
+        dt_arr,
+        max_substeps=max_substeps,
+        n_substeps=n_substeps,
+        dd_conv=None,
+        dens1=None,
+        bidi_emis=bidi_emis_packed,
+        sfc_hono_indices=sfc_hono_indices,
+        sfc_hono_lai=sfc_hono_lai,
+        sfc_hono_purb=sfc_hono_purb_2d,
+    )
+
+    conc_out, nr_out, aero_out = unpack_transport_state(
+        packed_out,
+        rho,
+        n_spc=n_spc,
+        n_nr=n_nr,
+        n_aerospc=n_aerospc,
+        has_nr=has_nr,
+        has_aero=has_aero,
+    )
+
+    offset = n_spc
+    gas_inc = ddep_inc_raw[..., :offset]
+    if dd_conv_gas is not None:
+        assert dens1_gas is not None
+        gas_inc = gas_inc * dens1_gas[:, :, None] * dd_conv_gas[None, None, :]
+    ddep_out = ddep + gas_inc
+
+    nr_ddep_out = None
+    if has_nr:
+        nr_ddep_prev = (
+            jnp.asarray(state.nr_ddep, dtype=jnp.float64)
+            if state.nr_ddep is not None
+            else jnp.zeros((ny, nx, n_nr), dtype=jnp.float64)
+        )
+        # Always [ppmV * m], unaffected by gas dd_conv / dens1
+        nr_ddep_out = nr_ddep_prev + ddep_inc_raw[..., offset : offset + n_nr]
+        offset += n_nr
+
+    aero_ddep_out = None
+    if has_aero:
+        assert rho_f64 is not None
+        aero_ddep_prev = (
+            state.aero_ddep
+            if state.aero_ddep is not None
+            else AeroState(
+                mass=jnp.zeros((ny, nx, n_aerospc, N_MODE), dtype=jnp.float64),
+                num=jnp.zeros((ny, nx, N_MODE), dtype=jnp.float64),
+                srf=jnp.zeros((ny, nx, N_MODE), dtype=jnp.float64),
+            )
+        )
+        # Multiply specific mixing-ratio increment [X kg_air^-1 * m] by the exact
+        # layer-0 air density rho_f64[0] in float64 -> [ug m^-2, # m^-2, m^2 m^-2]
+        aero_inc_packed = ddep_inc_raw[..., offset:] * rho_f64[0, :, :, None]
+        aero_inc = unpack_aero_fields(aero_inc_packed, n_aerospc)
+        aero_ddep_out = AeroState(
+            mass=jnp.asarray(aero_ddep_prev.mass, dtype=jnp.float64) + aero_inc.mass,
+            num=jnp.asarray(aero_ddep_prev.num, dtype=jnp.float64) + aero_inc.num,
+            srf=jnp.asarray(aero_ddep_prev.srf, dtype=jnp.float64) + aero_inc.srf,
+        )
+
+    return State3D(
+        conc=conc_out,
+        ddep=ddep_out,
+        xy_first=state.xy_first,
+        aero=aero_out,
+        nr_conc=nr_out,
+        aero_ddep=aero_ddep_out,
+        nr_ddep=nr_ddep_out,
+        wdep=state.wdep,
+        nr_wdep=state.nr_wdep,
+        aero_wdep=state.aero_wdep,
+        hp_wdep=state.hp_wdep,
+        abflux_state=abflux_out,
+    )
+
+
+def chem_3d_step(
+    rtab: RateTable,
+    ktab: KineticsTable,
+    conc: jax.Array,
+    met: Met3D,
+    dt_sec: float | jax.Array,
+    *,
+    config: ROS3Config = ROS3Config(),
+    sparse_pattern: SparseLUPattern | None = None,
+    het_override: jax.Array | None = None,
+    rj_override: jax.Array | None = None,
+    lsunlight_override: jax.Array | None = None,
+    chunk_size: int | None = None,
+    checkpoint_chunks: bool = False,
+) -> jax.Array:
+    """Advance gas-phase CB6r5 chemistry across all `(nz, ny, nx)` grid cells.
+
+    Vectorizes `chem_step` over all `nz * ny * nx` cells via `jax.vmap` (or
+    memory-bounded `jax.lax.scan` over flattened chunks when `chunk_size` is
+    set) and converts `dt_sec` `[s]` to `dt_min = dt_sec / 60.0` `[min]`.
+
+    When `chunk_size` does not evenly divide `nz * ny * nx`, tail padding
+    replicates the last real cell (`mode="edge"`) so dummy cells always carry
+    physical `(temp, pres, h2o, conc)` and never produce `NaN`/`Inf` in
+    `jax.grad`, `jax.jvp`, or 2nd-order AD.
+
+    Args:
+        rtab: Compiled `RateTable` for the chemical mechanism.
+        ktab: Compiled `KineticsTable` for the chemical mechanism.
+        conc: Gas-phase mixing ratios, shape `(nz, ny, nx, n_spc)` `[ppmV]`.
+        met: Single-step `Met3D` containing 3D chemistry inputs:
+            - `met.temp`: Air temperature, shape `(nz, ny, nx)` `[K]`.
+            - `met.pres`: Air pressure, shape `(nz, ny, nx)` `[atm]`.
+            - `met.h2o`: Water vapor mixing ratio, shape `(nz, ny, nx)` `[ppmV]`.
+            - `met.rj`: Photolysis rates, shape `(nz, ny, nx, n_photab)` `[min^-1]`.
+            - `met.het`: Heterogeneous rates, shape `(nz, ny, nx, n_hetero)`
+              `[CMAQ native / min]` (used when `het_override is None`).
+            - `met.seawater`: Open-ocean fraction, shape `(nz, ny, nx)`
+              `[dimensionless]`.
+            - `met.lsunlight`: Daytime photolysis mask, shape `(nz, ny, nx)`
+              `[bool]`.
+        dt_sec: Chemistry integration interval, shape `()` `[s]`.
+        config: `ROS3Config` tolerances and step bounds.
+        sparse_pattern: Optional `SparseLUPattern` (e.g., `model.sparse_lu`)
+            for Markowitz sparse LU factorization (dense LU if `None`).
+        het_override: Optional dynamically computed `KHETERO` array, shape
+            `(nz, ny, nx, n_hetero)` `[ppm^(1 - nreact) min^-1]`.
+        chunk_size: Optional flattened cell batch size `>= 1` (e.g., `4096`
+            for 280k-cell A100 runs) executed via `jax.lax.scan` to bound peak
+            VRAM. `None` or `>= nz * ny * nx` runs a single flat `jax.vmap`.
+        checkpoint_chunks: If `True` and `chunk_size` is active, wrap each
+            scanned chunk in `jax.checkpoint` to minimize reverse-mode AD VRAM.
+
+    Returns:
+        Updated gas-phase mixing ratios `conc_next`, shape
+        `(nz, ny, nx, n_spc)` `[ppmV]`.
+    """
+    conc_arr = jnp.asarray(conc, dtype=jnp.float64)
+    if conc_arr.ndim != 4:
+        raise ValueError(
+            f"conc must have shape (nz, ny, nx, n_spc), got {conc_arr.shape}"
+        )
+    nz, ny, nx, n_spc = conc_arr.shape
+    n_cells = nz * ny * nx
+    dt_min = jnp.asarray(dt_sec, dtype=jnp.float64) / 60.0
+    het_arr = (
+        jnp.asarray(het_override, dtype=jnp.float64)
+        if het_override is not None
+        else jnp.asarray(met.het, dtype=jnp.float64)
+    )
+    if rj_override is not None:
+        rj_arr = jnp.asarray(rj_override, dtype=jnp.float64)
+    elif met.rj is not None:
+        rj_arr = jnp.asarray(met.rj, dtype=jnp.float64)
+    else:
+        raise ValueError(
+            "met.rj is None and rj_override was not supplied; either populate met.rj "
+            "or enable inline photolysis (phot_met + phot_table + optics_table)."
+        )
+    lsun_arr = (
+        jnp.asarray(lsunlight_override, dtype=jnp.bool_)
+        if lsunlight_override is not None
+        else jnp.asarray(met.lsunlight, dtype=jnp.bool_)
+    )
+
+    def _cell_chem(
+        c: jax.Array,
+        t: jax.Array,
+        p: jax.Array,
+        w: jax.Array,
+        j: jax.Array,
+        h: jax.Array,
+        sw: jax.Array,
+        sun: jax.Array,
+    ) -> jax.Array:
+        return chem_step(
+            rtab,
+            ktab,
+            c,
+            t,
+            p,
+            w,
+            j,
+            h,
+            sw,
+            sun,
+            dt_min,
+            config=config,
+            sparse_pattern=sparse_pattern,
+        )
+
+    flat_inputs = (
+        conc_arr.reshape((n_cells, n_spc)),
+        jnp.asarray(met.temp, dtype=jnp.float64).reshape((n_cells,)),
+        jnp.asarray(met.pres, dtype=jnp.float64).reshape((n_cells,)),
+        jnp.asarray(met.h2o, dtype=jnp.float64).reshape((n_cells,)),
+        rj_arr.reshape((n_cells, -1)),
+        het_arr.reshape((n_cells, -1)),
+        jnp.asarray(met.seawater, dtype=jnp.float64).reshape((n_cells,)),
+        lsun_arr.reshape((n_cells,)),
+    )
+
+    if chunk_size is None:
+        out_flat = jax.vmap(_cell_chem)(*flat_inputs)
+        return out_flat.reshape((nz, ny, nx, n_spc))
+
+    cs = int(chunk_size)
+    if cs < 1:
+        raise ValueError(f"chunk_size must be a positive integer or None, got {chunk_size}")
+    if cs >= n_cells:
+        out_flat = jax.vmap(_cell_chem)(*flat_inputs)
+        return out_flat.reshape((nz, ny, nx, n_spc))
+
+    n_chunks = (n_cells + cs - 1) // cs
+    n_pad = n_chunks * cs
+    pad = n_pad - n_cells
+
+    def _pad_and_chunk(arr: jax.Array) -> jax.Array:
+        if pad > 0:
+            # Replicate the last real cell (never zero-pad) so T/P/H2O stay strictly physical
+            pad_width = ((0, pad),) + ((0, 0),) * (arr.ndim - 1)
+            arr = jnp.pad(arr, pad_width, mode="edge")
+        return arr.reshape((n_chunks, cs) + arr.shape[1:])
+
+    chunked_inputs = tuple(_pad_and_chunk(a) for a in flat_inputs)
+
+    def _scan_body(_carry, chunk_in):
+        return None, jax.vmap(_cell_chem)(*chunk_in)
+
+    if checkpoint_chunks:
+        _scan_body = jax.checkpoint(_scan_body)
+
+    _, out_chunks = jax.lax.scan(_scan_body, None, chunked_inputs)
+    out_flat = out_chunks.reshape((n_pad, n_spc))[:n_cells]
+    return out_flat.reshape((nz, ny, nx, n_spc))
+
+
+def _transport_forward_block(
+    conc: jax.Array,
+    nr_conc: jax.Array | None,
+    aero: AeroState | None,
+    xy_first: jax.Array,
+    rhoj0: jax.Array,
+    rho: jax.Array | None,
+    u_arr: jax.Array,
+    v_arr: jax.Array,
+    k11bar: jax.Array,
+    k22bar: jax.Array,
+    dt_cfl: jax.Array,
+    met: Met3D,
+    grid: Grid3D,
+    dt_arr: jax.Array,
+    *,
+    hdiff_bc: BoundaryCondition,
+    hadv_max_substeps: int,
+    hadv_n_substeps: int | jax.Array | None,
+    hdiff_max_substeps: int,
+    hdiff_n_substeps: int | None,
+    zadv_epsf: float,
+    zadv_max_vel_iter: int,
+    zadv_max_cfl_iter: int,
+    zadv_zero_top_flux: bool,
+) -> tuple[jax.Array, jax.Array | None, AeroState | None, jax.Array, jax.Array]:
+    """Run ``COUPLE -> HADV -> ZADV -> HDIFF -> DECOUPLE`` on packed gas/NR/aerosol fields."""
+    has_nr = nr_conc is not None
+    has_aero = aero is not None
+    n_spc = conc.shape[-1]
+    n_nr = nr_conc.shape[-1] if has_nr else 0
+    n_aerospc = aero.mass.shape[3] if has_aero else 0
+
+    c_packed = pack_transport_state(conc, nr_conc, aero, rho)
+    bcon_packed = _pack_bcon(met, conc, nr_conc, aero, rhoj0, rho)
+
+    q0 = rhoj0[..., None] * c_packed
+    q1, rhoj1, xy1 = hadv_coupled_step(
+        q0,
+        rhoj0,
+        u_arr,
+        v_arr,
+        grid.dx1,
+        grid.dx2,
+        dt_arr,
+        bcon=bcon_packed,
+        xy_first=xy_first,
+        max_substeps=hadv_max_substeps,
+        n_substeps=hadv_n_substeps,
+    )
+    q2, rhoj_end, _ = zadv_coupled_step(
+        q1,
+        rhoj1,
+        rhoj0,
+        dt_arr,
+        x3face=grid.x3face,
+        epsf=zadv_epsf,
+        max_vel_iter=zadv_max_vel_iter,
+        max_cfl_iter=zadv_max_cfl_iter,
+        zero_top_flux=zadv_zero_top_flux,
+    )
+    q3 = hdiff_coupled_step(
+        q2,
+        rhoj_end,
+        k11bar,
+        k22bar,
+        grid.dx1,
+        grid.dx2,
+        dt_arr,
+        dt_cfl=dt_cfl,
+        bc=hdiff_bc,
+        max_substeps=hdiff_max_substeps,
+        n_substeps=hdiff_n_substeps,
+    )
+    c_end = q3 / rhoj_end[..., None]
+    conc_out, nr_out, aero_out = unpack_transport_state(
+        c_end,
+        rho,
+        n_spc=n_spc,
+        n_nr=n_nr,
+        n_aerospc=n_aerospc,
+        has_nr=has_nr,
+        has_aero=has_aero,
+    )
+    return conc_out, nr_out, aero_out, rhoj_end, xy1
+
+
+def _transport_mirrored_block(
+    conc: jax.Array,
+    nr_conc: jax.Array | None,
+    aero: AeroState | None,
+    xy_first: jax.Array,
+    rhoj_mid: jax.Array,
+    rho: jax.Array | None,
+    u_arr: jax.Array,
+    v_arr: jax.Array,
+    k11bar: jax.Array,
+    k22bar: jax.Array,
+    dt_cfl: jax.Array,
+    met: Met3D,
+    grid: Grid3D,
+    dt_arr: jax.Array,
+    *,
+    hdiff_bc: BoundaryCondition,
+    hadv_max_substeps: int,
+    hadv_n_substeps: int | jax.Array | None,
+    hdiff_max_substeps: int,
+    hdiff_n_substeps: int | None,
+    zadv_epsf: float,
+    zadv_max_vel_iter: int,
+    zadv_max_cfl_iter: int,
+    zadv_zero_top_flux: bool,
+) -> tuple[jax.Array, jax.Array | None, AeroState | None, jax.Array]:
+    """Run mirrored ``COUPLE -> HDIFF -> HADV -> ZADV -> DECOUPLE`` for Strang post-step."""
+    has_nr = nr_conc is not None
+    has_aero = aero is not None
+    n_spc = conc.shape[-1]
+    n_nr = nr_conc.shape[-1] if has_nr else 0
+    n_aerospc = aero.mass.shape[3] if has_aero else 0
+
+    c_packed = pack_transport_state(conc, nr_conc, aero, rho)
+    bcon_packed = _pack_bcon(met, conc, nr_conc, aero, rhoj_mid, rho)
+
+    q4 = rhoj_mid[..., None] * c_packed
+    q5 = hdiff_coupled_step(
+        q4,
+        rhoj_mid,
+        k11bar,
+        k22bar,
+        grid.dx1,
+        grid.dx2,
+        dt_arr,
+        dt_cfl=dt_cfl,
+        bc=hdiff_bc,
+        max_substeps=hdiff_max_substeps,
+        n_substeps=hdiff_n_substeps,
+    )
+    q6, rhoj6, xy2 = hadv_coupled_step(
+        q5,
+        rhoj_mid,
+        u_arr,
+        v_arr,
+        grid.dx1,
+        grid.dx2,
+        dt_arr,
+        bcon=bcon_packed,
+        xy_first=xy_first,
+        max_substeps=hadv_max_substeps,
+        n_substeps=hadv_n_substeps,
+    )
+    q7, rhoj_end, _ = zadv_coupled_step(
+        q6,
+        rhoj6,
+        rhoj_mid,
+        dt_arr,
+        x3face=grid.x3face,
+        epsf=zadv_epsf,
+        max_vel_iter=zadv_max_vel_iter,
+        max_cfl_iter=zadv_max_cfl_iter,
+        zero_top_flux=zadv_zero_top_flux,
+    )
+    c_post = q7 / rhoj_end[..., None]
+    conc_out, nr_out, aero_out = unpack_transport_state(
+        c_post,
+        rho,
+        n_spc=n_spc,
+        n_nr=n_nr,
+        n_aerospc=n_aerospc,
+        has_nr=has_nr,
+        has_aero=has_aero,
+    )
+    return conc_out, nr_out, aero_out, xy2
+
+
+def _chem_and_aero_block(
+    rtab: RateTable,
+    ktab: KineticsTable,
+    conc: jax.Array,
+    nr_conc: jax.Array | None,
+    aero: AeroState | None,
+    met: Met3D,
+    grid: Grid3D,
+    rho: jax.Array | None,
+    dt_arr: jax.Array,
+    *,
+    ros3_config: ROS3Config,
+    sparse_pattern: SparseLUPattern | None,
+    chem_chunk_size: int | None,
+    chem_checkpoint_chunks: bool,
+    checkpoint_operators: bool,
+    phot_active: bool,
+    phot_table: PhotTable | None,
+    optics_table: OpticsTable | None,
+    o3_idx: int | None,
+    no2_idx: int | None,
+    phot_chunk_y: int | None,
+    phot_checkpoint_chunks: bool,
+    cldproc_active: bool,
+    aq_table: AqDataTable | None,
+    cld_chunk_y: int | None,
+    cld_checkpoint_chunks: bool,
+    cld_res_batch_size: int | None,
+    cld_conv_batch_size: int | None,
+    acm_max_substeps: int,
+    aqchem_max_substeps: int,
+    aqchem_smooth_ph: bool,
+    cld_check_convergence: bool,
+    aero_active: bool,
+    aero_map: AeroMechMap | None,
+    aero_chunk_z: int | None,
+    aero_checkpoint_chunks: bool,
+    volinorg_dt_substep_max: float,
+    volinorg_n_substeps: int | None,
+    aero_fastcoag: bool,
+    aero_coag_moments: int,
+    aero_do_modemerge: bool,
+    aero_minchk: bool,
+    cmaq_m8_compat: bool = False,
+    volinorg_stop_grad_coarse_rev: bool = False,
+    pvo3_active: bool = False,
+    phot_cloud_optics_active: bool = False,
+    phot_use_acm_cloud: bool = True,
+) -> tuple[
+    jax.Array,
+    jax.Array | None,
+    AeroState | None,
+    jax.Array | None,
+    jax.Array | None,
+    AeroState | None,
+    jax.Array | None,
+]:
+    """Run exact CMAQ ``sciproc.F`` block: ``[PHOT ->] [CLDPROC ->] [KHETERO ->] CHEM [-> PVO3] [-> AERO]``.
+
+    Note on inline ``PHOT`` cloud coupling:
+        In CMAQ v6.0, ``RESTRANS`` and ``SUBTRANS`` returned by ``CLDPROC`` are
+        diagnostic-only outputs (written solely to ``CTM_WET_DEP_2`` and never
+        read by ``phot.F``). Running ``PHOT`` before ``CLDPROC`` matches
+        ``sciproc.F`` L291-296. When ``phot_cloud_optics_active=True`` and
+        ``met.cloud_met`` is populated, ``phot_3d_step`` additionally computes
+        ``CAL_CFRAC_3D`` (when ``pm.cldfrac is None``), resolved ``QR/QS/QG``
+        aggregate hydrometeor optics (``GET_AGGREGATE_OPTICS``), and (when
+        ``phot_use_acm_cloud=True``) two-pass ``USE_ACM_CLOUD`` subgrid
+        convective cloud attenuation via ``compute_acm_cloud_props_3d``.
+    """
+    out_dtype = conc.dtype if jnp.issubdtype(conc.dtype, jnp.floating) else jnp.float64
+    conc = jnp.asarray(conc, dtype=jnp.float64)
+    nr_conc = jnp.asarray(nr_conc, dtype=jnp.float64) if nr_conc is not None else None
+    aero = (
+        AeroState(
+            mass=jnp.asarray(aero.mass, dtype=jnp.float64),
+            num=jnp.asarray(aero.num, dtype=jnp.float64),
+            srf=jnp.asarray(aero.srf, dtype=jnp.float64),
+        )
+        if aero is not None
+        else None
+    )
+    rho = jnp.asarray(rho, dtype=jnp.float64) if rho is not None else None
+    dt_arr = jnp.asarray(dt_arr, dtype=jnp.float64)
+
+    def _cast_tier1_outputs(
+        c_out: jax.Array,
+        nr_out: jax.Array | None,
+        a_out: AeroState | None,
+    ) -> tuple[jax.Array, jax.Array | None, AeroState | None]:
+        if out_dtype == jnp.float64:
+            return c_out, nr_out, a_out
+        return (
+            jnp.asarray(c_out, dtype=out_dtype),
+            jnp.asarray(nr_out, dtype=out_dtype) if nr_out is not None else None,
+            (
+                AeroState(
+                    mass=jnp.asarray(a_out.mass, dtype=out_dtype),
+                    num=jnp.asarray(a_out.num, dtype=out_dtype),
+                    srf=jnp.asarray(a_out.srf, dtype=out_dtype),
+                )
+                if a_out is not None
+                else None
+            ),
+        )
+
+    rj_eff: jax.Array | None = None
+    lsun_eff: jax.Array | None = None
+    if phot_active:
+        assert phot_table is not None and optics_table is not None
+        assert o3_idx is not None and no2_idx is not None
+        assert met.phot_met is not None
+
+        def _run_phot(c_in, m_in, dx1_in):
+            pm = m_in.phot_met
+            assert pm is not None
+            lwc_eff = pm.lwc
+            iwc_eff = pm.iwc
+            rwc_eff = None
+            swc_eff = None
+            gwc_eff = None
+            cf_eff = pm.cldfrac
+            acm_clouds_eff = None
+            acm_cfrac_eff = None
+            acm_lwc_eff = None
+            acm_iwc_eff = None
+            acm_rwc_eff = None
+            acm_gwc_eff = None
+
+            if phot_cloud_optics_active and m_in.cloud_met is not None:
+                cm = m_in.cloud_met
+                rho_p = _get_airdens_3d(m_in)
+                mscale = 1.0e3 * rho_p
+                lwc_eff = jnp.maximum(cm.qc, 0.0) * mscale
+                iwc_eff = jnp.maximum(cm.qi, 0.0) * mscale
+                rwc_eff = jnp.maximum(cm.qr, 0.0) * mscale
+                swc_eff = jnp.maximum(cm.qs, 0.0) * mscale
+                gwc_eff = jnp.maximum(cm.qg, 0.0) * mscale
+
+                if cf_eff is None:
+                    qv_p = jnp.maximum(jnp.asarray(m_in.h2o, dtype=jnp.float64), 0.0) * (
+                        1.0e-6 * _CLD_MVOMA
+                    )
+                    cf_eff = compute_cfrac_3d(
+                        m_in.temp,
+                        m_in.pres * _CLD_STDATMPA,
+                        qv_p,
+                        cm.qc,
+                        cm.qi,
+                        cm.qs,
+                        cm.qg,
+                    )
+                cf_eff = apply_cfrac_2d_filter(cf_eff, m_in.zf)
+
+                if phot_use_acm_cloud:
+                    acm_props = compute_acm_cloud_props_3d(
+                        m_in.temp,
+                        m_in.pres,
+                        m_in.h2o,
+                        m_in.zf,
+                        m_in.zh,
+                        m_in.pbl,
+                        cm,
+                        dx1_in,
+                    )
+                    acm_clouds_eff = acm_props.acm_clouds
+                    acm_cfrac_eff = acm_props.acm_cfrac
+                    acm_lwc_eff = acm_props.acm_qc * mscale
+                    acm_iwc_eff = acm_props.acm_qi * mscale
+                    acm_rwc_eff = acm_props.acm_qr * mscale
+                    acm_gwc_eff = acm_props.acm_qg * mscale
+
+            return phot_3d_step(
+                phot_table,
+                optics_table,
+                m_in.temp,
+                m_in.pres,
+                m_in.zf,
+                m_in.zh,
+                c_in[..., o3_idx],
+                c_in[..., no2_idx],
+                pm.cos_sza,
+                pm.rsqd,
+                zsfc=pm.zsfc,
+                total_o3_col=pm.total_o3_col,
+                albedo=pm.albedo,
+                lwc=lwc_eff,
+                iwc=iwc_eff,
+                rwc=rwc_eff,
+                swc=swc_eff,
+                gwc=gwc_eff,
+                cldfrac=cf_eff,
+                owater_frac=pm.owater_frac,
+                seaice_frac=pm.seaice_frac,
+                snow_frac=pm.snow_frac,
+                acm_clouds=acm_clouds_eff,
+                acm_cfrac=acm_cfrac_eff,
+                acm_lwc=acm_lwc_eff,
+                acm_iwc=acm_iwc_eff,
+                acm_rwc=acm_rwc_eff,
+                acm_gwc=acm_gwc_eff,
+                chunk_y=phot_chunk_y,
+                checkpoint_chunks=phot_checkpoint_chunks,
+            )
+
+        if checkpoint_operators:
+            _run_phot = jax.checkpoint(_run_phot)
+
+        dx1_cld = (
+            grid.dx1
+            if jnp.ndim(grid.dx1) == 0
+            else jnp.asarray(grid.dx1, dtype=jnp.float64)[jnp.asarray(grid.dx1).shape[0] // 2]
+        )
+        rj_eff = _run_phot(conc, met, dx1_cld)
+        cos_sza_2d = jnp.asarray(met.phot_met.cos_sza, dtype=jnp.float64)
+        lsun_eff = jnp.broadcast_to((cos_sza_2d > COS85)[None, :, :], conc.shape[:3])
+
+    wdep_inc: jax.Array | None = None
+    nr_wdep_inc: jax.Array | None = None
+    aero_wdep_inc: AeroState | None = None
+    hp_wdep_inc: jax.Array | None = None
+    if cldproc_active:
+        assert aq_table is not None and met.cloud_met is not None
+        rho_cld = rho if rho is not None else _get_airdens_3d(met)
+        cosz_fb = met.phot_met.cos_sza if met.phot_met is not None else None
+
+        def _run_cldproc(c_in, nr_in, a_in, m_in, r_in, dx1_in, dt_in):
+            assert m_in.cloud_met is not None
+            return cldproc_3d_step(
+                aq_table,
+                c_in,
+                nr_in,
+                a_in,
+                m_in.temp,
+                m_in.pres,
+                m_in.h2o,
+                m_in.zf,
+                m_in.zh,
+                m_in.pbl,
+                r_in,
+                m_in.cloud_met,
+                dx1_in,
+                dt_in,
+                cosz_fallback=cosz_fb,
+                chunk_y=cld_chunk_y,
+                checkpoint_chunks=cld_checkpoint_chunks,
+                res_batch_size=cld_res_batch_size,
+                conv_batch_size=cld_conv_batch_size,
+                acm_max_substeps=acm_max_substeps,
+                aqchem_max_substeps=aqchem_max_substeps,
+                aqchem_smooth_ph=aqchem_smooth_ph,
+                check_convergence=cld_check_convergence,
+            )
+
+        if checkpoint_operators:
+            _run_cldproc = jax.checkpoint(_run_cldproc)
+
+        dx1_cld = (
+            grid.dx1
+            if jnp.ndim(grid.dx1) == 0
+            else jnp.asarray(grid.dx1, dtype=jnp.float64)[jnp.asarray(grid.dx1).shape[0] // 2]
+        )
+        cld_res = _run_cldproc(conc, nr_conc, aero, met, rho_cld, dx1_cld, dt_arr)
+        conc = cld_res.conc
+        nr_conc = cld_res.nr_conc
+        aero = cld_res.aero
+        wdep_inc = cld_res.wdep
+        nr_wdep_inc = cld_res.nr_wdep
+        aero_wdep_inc = cld_res.aero_wdep
+        hp_wdep_inc = cld_res.hp_wdep
+
+    def _run_chem(c_in, m_in, h_in, rj_in, lsun_in, dt_in):
+        return chem_3d_step(
+            rtab,
+            ktab,
+            c_in,
+            m_in,
+            dt_in,
+            config=ros3_config,
+            sparse_pattern=sparse_pattern,
+            het_override=h_in,
+            rj_override=rj_in,
+            lsunlight_override=lsun_in,
+            chunk_size=chem_chunk_size,
+            checkpoint_chunks=chem_checkpoint_chunks,
+        )
+
+    if checkpoint_operators:
+        _run_chem = jax.checkpoint(_run_chem)
+
+    if not aero_active:
+        conc_chem = _run_chem(conc, met, None, rj_eff, lsun_eff, dt_arr)
+        if pvo3_active:
+            assert (
+                o3_idx is not None
+                and met.pv is not None
+                and met.pvo3_lat is not None
+                and met.pvo3_gc is not None
+            )
+            conc_chem = pvo3_step(
+                conc_chem,
+                met.pres,
+                met.pv,
+                met.pvo3_lat,
+                met.pvo3_gc,
+                o3_idx=o3_idx,
+                pres_in_atm=True,
+            )
+        c_ret, nr_ret, a_ret = _cast_tier1_outputs(conc_chem, nr_conc, aero)
+        return c_ret, nr_ret, a_ret, wdep_inc, nr_wdep_inc, aero_wdep_inc, hp_wdep_inc
+
+    assert aero_map is not None and aero is not None and rho is not None
+
+    # 1. Dynamic heterogeneous rates KHETERO from current aerosol, gas & photolysis state
+    def _run_khetero(a_in, c_in, m_in, rj_in, lsun_in, r_in):
+        rj_k = rj_in if rj_in is not None else m_in.rj
+        lsun_k = lsun_in if lsun_in is not None else m_in.lsunlight
+        return compute_khetero_3d(
+            aero_map,
+            a_in,
+            c_in,
+            m_in.temp,
+            m_in.pres,
+            m_in.h2o,
+            rj=rj_k,
+            lsunlight=lsun_k,
+            airdens=r_in,
+            chunk_z=aero_chunk_z,
+            checkpoint_chunks=aero_checkpoint_chunks,
+            minchk=aero_minchk,
+        )
+
+    def _run_aero(c_in, nr_in, a_in, m_in, r_in, dt_in):
+        # 4. Extract updated aerosol species [ppmV -> ug m^-3] & HETCHEM_UPDATE_AERO srf
+        aero_chem_mass = extract_aero_from_chem_conc(aero_map, c_in, a_in, r_in)
+        aero_after_chem = hetchem_update_aero_srf(
+            aero_map.aero_table, a_in, aero_chem_mass, minchk=aero_minchk
+        )
+        # 5. Full AEROPROC (ORGAER -> VOLINORG -> COAG/MODEMERGE) + counter reset
+        return aero_3d_step(
+            aero_map,
+            c_in,
+            nr_in,
+            aero_after_chem,
+            m_in.temp,
+            m_in.pres,
+            m_in.h2o,
+            dt_in,
+            airdens=r_in,
+            chunk_z=aero_chunk_z,
+            checkpoint_chunks=aero_checkpoint_chunks,
+            volinorg_dt_substep_max=volinorg_dt_substep_max,
+            volinorg_n_substeps=volinorg_n_substeps,
+            fastcoag=aero_fastcoag,
+            coag_moments=aero_coag_moments,
+            do_modemerge=aero_do_modemerge,
+            minchk=aero_minchk,
+            cmaq_m8_compat=cmaq_m8_compat,
+            volinorg_stop_grad_coarse_rev=volinorg_stop_grad_coarse_rev,
+        )
+
+    if checkpoint_operators:
+        _run_khetero = jax.checkpoint(_run_khetero)
+        _run_aero = jax.checkpoint(_run_aero)
+
+    het_3d = _run_khetero(aero, conc, met, rj_eff, lsun_eff, rho)
+
+    # 2. Inject mechanism-embedded aerosol species [ug m^-3 -> ppmV] & zero counters
+    conc_in_chem = inject_aero_into_chem_conc(
+        aero_map, conc, aero, rho, zero_counters=True
+    )
+
+    # 3. Gas-phase + heterogeneous ROS3 chemistry
+    conc_after_chem = _run_chem(conc_in_chem, met, het_3d, rj_eff, lsun_eff, dt_arr)
+
+    # 3b. Optional CMAQ v6.0 PVO3 stratospheric O3 scaling (sciproc.F L313-320)
+    if pvo3_active:
+        assert (
+            o3_idx is not None
+            and met.pv is not None
+            and met.pvo3_lat is not None
+            and met.pvo3_gc is not None
+        )
+        conc_after_chem = pvo3_step(
+            conc_after_chem,
+            met.pres,
+            met.pv,
+            met.pvo3_lat,
+            met.pvo3_gc,
+            o3_idx=o3_idx,
+            pres_in_atm=True,
+        )
+
+    # 4-5. HETCHEM_UPDATE_AERO + Full AEROPROC (checkpointed as one block)
+    conc_fin, nr_fin, aero_fin = _run_aero(
+        conc_after_chem, nr_conc, aero, met, rho, dt_arr
+    )
+    c_ret, nr_ret, a_ret = _cast_tier1_outputs(conc_fin, nr_fin, aero_fin)
+    return c_ret, nr_ret, a_ret, wdep_inc, nr_wdep_inc, aero_wdep_inc, hp_wdep_inc
+
+
+def _resolve_cldproc_active(
+    met: Met3D,
+    aq_table: AqDataTable | None,
+    enable_cldproc: bool | None,
+) -> bool:
+    """Determine whether inline CMAQ ``ACM_AE7`` cloud processing should run and validate inputs."""
+    if enable_cldproc is False:
+        return False
+    if enable_cldproc is True:
+        if met.cloud_met is None:
+            raise ValueError("enable_cldproc=True requires met.cloud_met (CloudMet3D)")
+        if aq_table is None:
+            raise ValueError("enable_cldproc=True requires aq_table=build_aq_data_table(...)")
+        return True
+    if met.cloud_met is not None and aq_table is not None:
+        return True
+    return False
+
+
+def _accum_wdep(
+    state: State3D,
+    wdep_inc: jax.Array | None,
+    nr_wdep_inc: jax.Array | None,
+    aero_wdep_inc: AeroState | None,
+    hp_wdep_inc: jax.Array | None,
+) -> tuple[jax.Array | None, jax.Array | None, AeroState | None, jax.Array | None]:
+    """Accumulate per-step wet deposition increments onto ``state``'s wetdep fields."""
+    if wdep_inc is None:
+        return state.wdep, state.nr_wdep, state.aero_wdep, state.hp_wdep
+    wdep_out = (
+        jnp.asarray(state.wdep, dtype=jnp.float64) + wdep_inc
+        if state.wdep is not None
+        else wdep_inc
+    )
+    nr_wdep_out = None
+    if nr_wdep_inc is not None:
+        nr_wdep_out = (
+            jnp.asarray(state.nr_wdep, dtype=jnp.float64) + nr_wdep_inc
+            if state.nr_wdep is not None
+            else nr_wdep_inc
+        )
+    aero_wdep_out = None
+    if aero_wdep_inc is not None:
+        if state.aero_wdep is not None:
+            aero_wdep_out = AeroState(
+                mass=jnp.asarray(state.aero_wdep.mass, dtype=jnp.float64) + aero_wdep_inc.mass,
+                num=jnp.asarray(state.aero_wdep.num, dtype=jnp.float64) + aero_wdep_inc.num,
+                srf=jnp.asarray(state.aero_wdep.srf, dtype=jnp.float64) + aero_wdep_inc.srf,
+            )
+        else:
+            aero_wdep_out = aero_wdep_inc
+    hp_wdep_out = None
+    if hp_wdep_inc is not None:
+        hp_wdep_out = (
+            jnp.asarray(state.hp_wdep, dtype=jnp.float64) + hp_wdep_inc
+            if state.hp_wdep is not None
+            else hp_wdep_inc
+        )
+    return wdep_out, nr_wdep_out, aero_wdep_out, hp_wdep_out
+
+
+def _resolve_inline_phot_active(
+    met: Met3D,
+    phot_table: PhotTable | None,
+    optics_table: OpticsTable | None,
+    o3_idx: int | None,
+    no2_idx: int | None,
+    enable_inline_phot: bool | None,
+) -> bool:
+    """Determine whether live inline photolysis (`phot_3d_step`) should run and validate inputs."""
+    if enable_inline_phot is False:
+        return False
+    if enable_inline_phot is True:
+        if met.phot_met is None:
+            raise ValueError("enable_inline_phot=True requires met.phot_met (PhotMet3D)")
+        if phot_table is None or optics_table is None:
+            raise ValueError("enable_inline_phot=True requires both phot_table and optics_table")
+        if o3_idx is None or no2_idx is None:
+            raise ValueError(
+                "enable_inline_phot=True requires o3_idx and no2_idx "
+                "(e.g., mech.species_index['O3'], mech.species_index['NO2'])"
+            )
+        return True
+    # enable_inline_phot is None (auto): activate when phot_met + tables are supplied
+    if met.phot_met is not None and phot_table is not None and optics_table is not None:
+        if o3_idx is None or no2_idx is None:
+            raise ValueError(
+                "Inline photolysis auto-enabled by met.phot_met + phot_table/optics_table, "
+                "but o3_idx / no2_idx were not provided."
+            )
+        return True
+    return False
+
+
+def _resolve_aero_active(
+    state: State3D,
+    aero_map: AeroMechMap | None,
+    enable_aero: bool | None,
+) -> bool:
+    """Determine whether coupled ``KHETERO + AERO`` physics should run and validate inputs."""
+    if enable_aero is False:
+        return False
+    if enable_aero is True:
+        if state.aero is None:
+            raise ValueError("enable_aero=True requires state.aero to be populated (not None)")
+        if aero_map is None:
+            raise ValueError("enable_aero=True requires aero_map=build_aero_mech_map(mech)")
+        return True
+    # enable_aero is None (auto): activate whenever both state.aero and aero_map are provided
+    if state.aero is not None and aero_map is not None:
+        return True
+    return False
+
+
+def step_3d(
+    rtab: RateTable,
+    ktab: KineticsTable,
+    state: State3D,
+    met: Met3D,
+    grid: Grid3D,
+    dt_sec: float | jax.Array,
+    *,
+    splitting: SplittingScheme = "sequential",
+    ros3_config: ROS3Config = ROS3Config(),
+    sparse_pattern: SparseLUPattern | None = None,
+    chem_chunk_size: int | None = None,
+    chem_checkpoint_chunks: bool = False,
+    checkpoint_operators: bool = False,
+    hdiff_bc: BoundaryCondition = "zero_flux",
+    vdiff_max_substeps: int = 1024,
+    vdiff_n_substeps: int | None = None,
+    hadv_max_substeps: int = 256,
+    hadv_n_substeps: int | jax.Array | None = None,
+    hdiff_max_substeps: int = 1024,
+    hdiff_n_substeps: int | None = None,
+    zadv_epsf: float = 1.0e-3,
+    zadv_max_vel_iter: int = 50,
+    zadv_max_cfl_iter: int = 30,
+    zadv_zero_top_flux: bool = True,
+    dd_conv: jax.Array | None = None,
+    dens1: jax.Array | float | None = None,
+    aero_map: AeroMechMap | None = None,
+    enable_aero: bool | None = None,
+    aero_chunk_z: int | None = None,
+    aero_checkpoint_chunks: bool = False,
+    volinorg_dt_substep_max: float = AERO_DYN_TSTEP,
+    volinorg_n_substeps: int | None = None,
+    aero_fastcoag: bool = True,
+    aero_coag_moments: int = 2,
+    aero_do_modemerge: bool = True,
+    aero_minchk: bool = True,
+    cmaq_m8_compat: bool = False,
+    volinorg_stop_grad_coarse_rev: bool = False,
+    phot_table: PhotTable | None = None,
+    optics_table: OpticsTable | None = None,
+    o3_idx: int | None = None,
+    no2_idx: int | None = None,
+    enable_inline_phot: bool | None = None,
+    enable_phot_cloud_optics: bool = False,
+    phot_use_acm_cloud: bool = True,
+    phot_chunk_y: int | None = None,
+    phot_checkpoint_chunks: bool = False,
+    aq_table: AqDataTable | None = None,
+    enable_cldproc: bool | None = None,
+    cld_chunk_y: int | None = None,
+    cld_checkpoint_chunks: bool = False,
+    cld_res_batch_size: int | None = None,
+    cld_conv_batch_size: int | None = None,
+    acm_max_substeps: int = 128,
+    aqchem_max_substeps: int = 256,
+    aqchem_smooth_ph: bool = False,
+    cld_check_convergence: bool = True,
+    enable_grav_setl: bool = False,
+    grav_setl_max_substeps: int = 11,
+    grav_setl_n_substeps: int | None = None,
+    enable_pvo3: bool = False,
+    enable_sfc_hono: bool = False,
+    hono_idx: int | None = None,
+    hno3_idx: int | None = None,
+    precision: PrecisionMode = "fp64",
+) -> State3D:
+    """Advance the 3D CMAQ model (gas-only or coupled gas + aerosol) by one sync step `dt_sec`.
+
+    Operator splitting modes:
+    - `splitting="sequential"` (default): CMAQ v6.0 `sciproc.F` Lie splitting:
+        `VDIFF(dt) -> COUPLE(rhoj) -> HADV(dt) -> ZADV(dt) -> HDIFF(dt) -> DECOUPLE(rhoj_end)`
+        `-> [PHOT] -> [CLDPROC] -> [KHETERO] -> CHEM(dt) -> [HETCHEM_UPDATE_AERO -> AERO(dt)]`
+    - `splitting="strang"`: Symmetric Strang splitting around chemistry/aerosol:
+        1. `VDIFF(dt/2)`
+        2. `COUPLE(rhoj) -> HADV(dt/2) -> ZADV(dt/2) -> HDIFF(dt/2) -> DECOUPLE(rhoj_mid)`
+        3. `[PHOT] -> [CLDPROC] -> [KHETERO] -> CHEM(dt) -> [HETCHEM_UPDATE_AERO -> AERO(dt)]`
+        4. `COUPLE(rhoj_mid) -> HDIFF(dt/2) -> HADV(dt/2) -> ZADV(dt/2) -> DECOUPLE(rhoj_end)`
+        5. `VDIFF(dt/2)`
+
+    Inline photolysis scope:
+        When enabled, ``PHOT`` runs before ``CLDPROC`` (matching ``sciproc.F``)
+        using resolved-cloud ``PhotMet3D`` fields (``lwc``, ``iwc``, ``cldfrac``).
+        When ``enable_phot_cloud_optics=True`` and ``met.cloud_met`` is provided,
+        ``PHOT`` also computes online ``CAL_CFRAC_3D`` when ``cldfrac is None``,
+        includes ``QR``/``QS``/``QG`` aggregate hydrometeor optics
+        (``GET_AGGREGATE_OPTICS``), and performs CMAQ's 2-pass subgrid convective
+        cloud blend (``USE_ACM_CLOUD``) when ``phot_use_acm_cloud=True``.
+        ``CLDPROC`` transmissivities ``RESTRANS``/``SUBTRANS`` remain
+        diagnostic-only in CMAQ v6.0.
+
+    Backward compatibility:
+        When `state.aero is None` (or `enable_aero=False`), gas-phase-only execution
+        matches the original gas-only driver identically.
+
+    Args:
+        rtab: Compiled `RateTable` for the chemical mechanism.
+        ktab: Compiled `KineticsTable` for the chemical mechanism.
+        state: Input prognostic `State3D` (`conc: (nz, ny, nx, n_spc) [ppmV]`,
+            optional `aero: AeroState [ug m^-3, # m^-3, m^2 m^-3]`, optional
+            `nr_conc: (nz, ny, nx, n_nr) [ppmV]`).
+        met: Single-step `Met3D` meteorology, transport, chemistry, emissions,
+            deposition, and lateral BCON fields.
+        grid: Static `Grid3D` (`dx1 [m]`, `dx2 [m]`, `x3face`, optional `msfd2`).
+        dt_sec: Synchronization time step, shape `()` `[s]`.
+        splitting: Operator-splitting scheme (`"sequential"` default or `"strang"`).
+        ros3_config: `ROS3Config` tolerances and step bounds for chemistry.
+        sparse_pattern: Optional `SparseLUPattern` (e.g., `model.sparse_lu`).
+        hdiff_bc: Lateral boundary condition for `HDIFF` (`"zero_flux"` or `"cmaq_dirichlet"`).
+        vdiff_max_substeps: Bounded substep budget for adaptive `VDIFF`.
+        vdiff_n_substeps: Optional static substep override for `VDIFF`.
+        hadv_max_substeps: Bounded substep budget for adaptive `HADV`.
+        hadv_n_substeps: Optional static `int` or `(nz,)` substep override for `HADV`.
+        hdiff_max_substeps: Bounded substep budget for adaptive `HDIFF`.
+        hdiff_n_substeps: Optional static substep override for `HDIFF`.
+        zadv_epsf: Relative flux tolerance in `VPPM` velocity adjustment.
+        zadv_max_vel_iter: Maximum `VPPM` velocity-adjustment iterations.
+        zadv_max_cfl_iter: Maximum per-column vertical CFL subcycling iterations.
+        zadv_zero_top_flux: Enforce exact zero top mass flux in `ZADV`.
+        dd_conv: Optional CMAQ dry-deposition conversion factor, shape `(n_spc,)`
+            `[kg ha^-1 / (ppmV * m * kg m^-3)]`.
+        dens1: Optional layer-1 air density `[kg m^-3]`, scalar `()` or 2D `(ny, nx)`.
+        aero_map: Optional compiled `AeroMechMap` enabling `KHETERO` and `AERO`.
+        enable_aero: Optional explicit toggle (`None` activates when both `state.aero`
+            and `aero_map` are provided; `False` skips `KHETERO` and `AERO`).
+        aero_chunk_z: Optional vertical chunk size for memory-safe `jax.lax.scan`
+            in `compute_khetero_3d` and `aero_3d_step`.
+        aero_checkpoint_chunks: If `True`, checkpoint vertical chunks inside `AERO`.
+        volinorg_dt_substep_max: Maximum coarse-mode `VOLINORG` sub-step `[s]` (default `90.0`).
+        volinorg_n_substeps: Optional static `VOLINORG` sub-step count.
+        aero_fastcoag: Use `GETCOAGS` (`True`) or Gauss-Hermite (`False`) in `COAG`.
+        aero_coag_moments: Number of coagulating moments (`2` or `3`).
+        aero_do_modemerge: Enable Aitken-to-Accumulation mode merging (`True`).
+        aero_minchk: Enforce CMAQ minimum concentration floors in `KHETERO`/`AERO`.
+
+    Returns:
+        Updated `State3D` with updated `conc`, `ddep`, `xy_first`, and (when present)
+        `aero`, `nr_conc`, `aero_ddep`, `nr_ddep`.
+    """
+    if splitting not in ("strang", "sequential"):
+        raise ValueError(
+            f"Unsupported splitting={splitting!r}; expected 'strang' or 'sequential'."
+        )
+
+    aero_active = _resolve_aero_active(state, aero_map, enable_aero)
+    phot_active = _resolve_inline_phot_active(
+        met, phot_table, optics_table, o3_idx, no2_idx, enable_inline_phot
+    )
+    cldproc_active = _resolve_cldproc_active(met, aq_table, enable_cldproc)
+    pvo3_active = bool(enable_pvo3)
+    if pvo3_active:
+        if met.pv is None or met.pvo3_lat is None or met.pvo3_gc is None:
+            raise ValueError(
+                "enable_pvo3=True requires met.pv, met.pvo3_lat, and met.pvo3_gc to be populated"
+            )
+        if o3_idx is None:
+            raise ValueError("enable_pvo3=True requires o3_idx (mech.species_index['O3'])")
+    resolved_vol_n_substeps = volinorg_n_substeps
+    if aero_active and resolved_vol_n_substeps is None and not isinstance(dt_sec, jax.core.Tracer):
+        dt_val = float(np.max(np.asarray(dt_sec)))
+        resolved_vol_n_substeps = max(
+            1, int(math.ceil(max(dt_val, 0.0) / float(volinorg_dt_substep_max)))
+        )
+
+    state_dtype = _resolve_precision_dtype(precision)
+    state = cast_state3d_for_precision(state, precision)
+
+    dt_f64 = jnp.asarray(dt_sec, dtype=jnp.float64)
+    dt_arr = jnp.asarray(dt_sec, dtype=state_dtype)
+    rhoj0 = jnp.asarray(met.rhoj, dtype=state_dtype)
+    u_arr = jnp.asarray(met.u, dtype=state_dtype)
+    v_arr = jnp.asarray(met.v, dtype=state_dtype)
+    need_rho = state.aero is not None or cldproc_active
+    rho_f64 = _get_airdens_3d(met, dtype=jnp.float64) if need_rho else None
+    rho = jnp.asarray(rho_f64, dtype=state_dtype) if rho_f64 is not None else None
+
+    k11bar, k22bar, dt_cfl = _compute_hdiff_coeffs_from_winds(
+        u_arr, v_arr, rhoj0, grid.dx1, grid.dx2, msfd2=grid.msfd2
+    )
+
+    trans_kwargs = dict(
+        hdiff_bc=hdiff_bc,
+        hadv_max_substeps=hadv_max_substeps,
+        hadv_n_substeps=hadv_n_substeps,
+        hdiff_max_substeps=hdiff_max_substeps,
+        hdiff_n_substeps=hdiff_n_substeps,
+        zadv_epsf=zadv_epsf,
+        zadv_max_vel_iter=zadv_max_vel_iter,
+        zadv_max_cfl_iter=zadv_max_cfl_iter,
+        zadv_zero_top_flux=zadv_zero_top_flux,
+    )
+    chem_aero_kwargs = dict(
+        ros3_config=ros3_config,
+        sparse_pattern=sparse_pattern,
+        chem_chunk_size=chem_chunk_size,
+        chem_checkpoint_chunks=chem_checkpoint_chunks,
+        checkpoint_operators=checkpoint_operators,
+        phot_active=phot_active,
+        phot_table=phot_table,
+        optics_table=optics_table,
+        o3_idx=o3_idx,
+        no2_idx=no2_idx,
+        phot_chunk_y=phot_chunk_y,
+        phot_checkpoint_chunks=phot_checkpoint_chunks,
+        cldproc_active=cldproc_active,
+        aq_table=aq_table,
+        cld_chunk_y=cld_chunk_y,
+        cld_checkpoint_chunks=cld_checkpoint_chunks,
+        cld_res_batch_size=cld_res_batch_size,
+        cld_conv_batch_size=cld_conv_batch_size,
+        acm_max_substeps=acm_max_substeps,
+        aqchem_max_substeps=aqchem_max_substeps,
+        aqchem_smooth_ph=aqchem_smooth_ph,
+        cld_check_convergence=cld_check_convergence,
+        aero_active=aero_active,
+        aero_map=aero_map,
+        aero_chunk_z=aero_chunk_z,
+        aero_checkpoint_chunks=aero_checkpoint_chunks,
+        volinorg_dt_substep_max=volinorg_dt_substep_max,
+        volinorg_n_substeps=resolved_vol_n_substeps,
+        aero_fastcoag=aero_fastcoag,
+        aero_coag_moments=aero_coag_moments,
+        aero_do_modemerge=aero_do_modemerge,
+        aero_minchk=aero_minchk,
+        cmaq_m8_compat=cmaq_m8_compat,
+        volinorg_stop_grad_coarse_rev=volinorg_stop_grad_coarse_rev,
+        pvo3_active=pvo3_active,
+        phot_cloud_optics_active=(
+            phot_active and bool(enable_phot_cloud_optics) and (met.cloud_met is not None)
+        ),
+        phot_use_acm_cloud=bool(phot_use_acm_cloud),
+    )
+
+    def _run_vdiff(st_in, m_in, dt_in):
+        return vdiff_3d_step(
+            st_in,
+            m_in,
+            dt_in,
+            max_substeps=vdiff_max_substeps,
+            n_substeps=vdiff_n_substeps,
+            dd_conv=dd_conv,
+            dens1=dens1,
+            aero_table=aero_map.aero_table if aero_map is not None else None,
+            nh3_nr_idx=aero_map.nr_index.get("NH3", 0) if aero_map is not None else 0,
+            enable_grav_setl=enable_grav_setl,
+            grav_setl_max_substeps=grav_setl_max_substeps,
+            grav_setl_n_substeps=grav_setl_n_substeps,
+            aero_minchk=aero_minchk,
+            enable_sfc_hono=enable_sfc_hono,
+            no2_idx=no2_idx,
+            hono_idx=hono_idx,
+            hno3_idx=hno3_idx,
+            sfc_hono_purb=grid.purb,
+        )
+
+    def _run_trans_fwd(c_in, nr_in, a_in, xy_in, rj_in, r_in, u_in, v_in, k11_in, k22_in, dtc_in, m_in, g_in, dt_in):
+        return _transport_forward_block(
+            c_in, nr_in, a_in, xy_in, rj_in, r_in, u_in, v_in, k11_in, k22_in, dtc_in,
+            m_in, g_in, dt_in, **trans_kwargs,
+        )
+
+    def _run_trans_mir(c_in, nr_in, a_in, xy_in, rj_in, r_in, u_in, v_in, k11_in, k22_in, dtc_in, m_in, g_in, dt_in):
+        return _transport_mirrored_block(
+            c_in, nr_in, a_in, xy_in, rj_in, r_in, u_in, v_in, k11_in, k22_in, dtc_in,
+            m_in, g_in, dt_in, **trans_kwargs,
+        )
+
+    if checkpoint_operators:
+        _run_vdiff = jax.checkpoint(_run_vdiff)
+        _run_trans_fwd = jax.checkpoint(_run_trans_fwd)
+        _run_trans_mir = jax.checkpoint(_run_trans_mir)
+
+    if splitting == "strang":
+        half_dt = jnp.asarray(0.5, dtype=state_dtype) * dt_arr
+
+        # 1. Pre-chemistry VDIFF(dt/2)
+        state_v1 = _run_vdiff(state, met, half_dt)
+
+        # 2. Pre-chemistry coupled transport (dt/2)
+        conc_pre, nr_pre, aero_pre, rhoj_mid, xy1 = _run_trans_fwd(
+            state_v1.conc,
+            state_v1.nr_conc,
+            state_v1.aero,
+            state_v1.xy_first,
+            rhoj0,
+            rho,
+            u_arr,
+            v_arr,
+            k11bar,
+            k22bar,
+            dt_cfl,
+            met,
+            grid,
+            half_dt,
+        )
+
+        # 3. Full-step [PHOT ->] [CLDPROC ->] [KHETERO ->] CHEM(dt) [-> HETCHEM_UPDATE_AERO -> AERO(dt)]
+        (
+            conc_chem,
+            nr_chem,
+            aero_chem,
+            wdep_inc,
+            nr_wdep_inc,
+            aero_wdep_inc,
+            hp_wdep_inc,
+        ) = _chem_and_aero_block(
+            rtab,
+            ktab,
+            conc_pre,
+            nr_pre,
+            aero_pre,
+            met,
+            grid,
+            rho_f64,
+            dt_f64,
+            **chem_aero_kwargs,
+        )
+        wdep_fin, nr_wdep_fin, aero_wdep_fin, hp_wdep_fin = _accum_wdep(
+            state_v1, wdep_inc, nr_wdep_inc, aero_wdep_inc, hp_wdep_inc
+        )
+
+        # 4. Post-chemistry mirrored transport (dt/2)
+        conc_post, nr_post, aero_post, xy2 = _run_trans_mir(
+            conc_chem,
+            nr_chem,
+            aero_chem,
+            xy1,
+            rhoj_mid,
+            rho,
+            u_arr,
+            v_arr,
+            k11bar,
+            k22bar,
+            dt_cfl,
+            met,
+            grid,
+            half_dt,
+        )
+
+        # 5. Post-chemistry VDIFF(dt/2)
+        return _run_vdiff(
+            State3D(
+                conc=conc_post,
+                ddep=state_v1.ddep,
+                xy_first=xy2,
+                aero=aero_post,
+                nr_conc=nr_post,
+                aero_ddep=state_v1.aero_ddep,
+                nr_ddep=state_v1.nr_ddep,
+                wdep=wdep_fin,
+                nr_wdep=nr_wdep_fin,
+                aero_wdep=aero_wdep_fin,
+                hp_wdep=hp_wdep_fin,
+                abflux_state=state_v1.abflux_state,
+            ),
+            met,
+            half_dt,
+        )
+
+    # Sequential CMAQ v6.0 sciproc.F order:
+    # VDIFF(dt) -> COUPLE -> HADV(dt) -> ZADV(dt) -> HDIFF(dt) -> DECOUPLE -> [PHOT -> CLDPROC -> KHETERO] -> CHEM(dt) -> [AERO(dt)]
+    state_v = _run_vdiff(state, met, dt_arr)
+    conc_trans, nr_trans, aero_trans, _, xy1 = _run_trans_fwd(
+        state_v.conc,
+        state_v.nr_conc,
+        state_v.aero,
+        state_v.xy_first,
+        rhoj0,
+        rho,
+        u_arr,
+        v_arr,
+        k11bar,
+        k22bar,
+        dt_cfl,
+        met,
+        grid,
+        dt_arr,
+    )
+    (
+        conc_fin,
+        nr_fin,
+        aero_fin,
+        wdep_inc,
+        nr_wdep_inc,
+        aero_wdep_inc,
+        hp_wdep_inc,
+    ) = _chem_and_aero_block(
+        rtab,
+        ktab,
+        conc_trans,
+        nr_trans,
+        aero_trans,
+        met,
+        grid,
+        rho_f64,
+        dt_f64,
+        **chem_aero_kwargs,
+    )
+    wdep_fin, nr_wdep_fin, aero_wdep_fin, hp_wdep_fin = _accum_wdep(
+        state_v, wdep_inc, nr_wdep_inc, aero_wdep_inc, hp_wdep_inc
+    )
+    return State3D(
+        conc=conc_fin,
+        ddep=state_v.ddep,
+        xy_first=xy1,
+        aero=aero_fin,
+        nr_conc=nr_fin,
+        aero_ddep=state_v.aero_ddep,
+        nr_ddep=state_v.nr_ddep,
+        wdep=wdep_fin,
+        nr_wdep=nr_wdep_fin,
+        aero_wdep=aero_wdep_fin,
+        hp_wdep=hp_wdep_fin,
+        abflux_state=state_v.abflux_state,
+    )
+
+
+def run_3d_trajectory(
+    rtab: RateTable,
+    ktab: KineticsTable,
+    state0: State3D,
+    met_seq: Met3D,
+    grid: Grid3D,
+    dt_sec: float | jax.Array,
+    *,
+    splitting: SplittingScheme = "sequential",
+    ros3_config: ROS3Config = ROS3Config(),
+    sparse_pattern: SparseLUPattern | None = None,
+    chem_chunk_size: int | None = None,
+    chem_checkpoint_chunks: bool = False,
+    checkpoint_operators: bool = False,
+    hdiff_bc: BoundaryCondition = "zero_flux",
+    vdiff_max_substeps: int = 1024,
+    vdiff_n_substeps: int | None = None,
+    hadv_max_substeps: int = 256,
+    hadv_n_substeps: int | jax.Array | None = None,
+    hdiff_max_substeps: int = 1024,
+    hdiff_n_substeps: int | None = None,
+    zadv_epsf: float = 1.0e-3,
+    zadv_max_vel_iter: int = 50,
+    zadv_max_cfl_iter: int = 30,
+    zadv_zero_top_flux: bool = True,
+    dd_conv: jax.Array | None = None,
+    dens1: jax.Array | float | None = None,
+    aero_map: AeroMechMap | None = None,
+    enable_aero: bool | None = None,
+    aero_chunk_z: int | None = None,
+    aero_checkpoint_chunks: bool = False,
+    volinorg_dt_substep_max: float = AERO_DYN_TSTEP,
+    volinorg_n_substeps: int | None = None,
+    aero_fastcoag: bool = True,
+    aero_coag_moments: int = 2,
+    aero_do_modemerge: bool = True,
+    aero_minchk: bool = True,
+    cmaq_m8_compat: bool = False,
+    volinorg_stop_grad_coarse_rev: bool = False,
+    phot_table: PhotTable | None = None,
+    optics_table: OpticsTable | None = None,
+    o3_idx: int | None = None,
+    no2_idx: int | None = None,
+    enable_inline_phot: bool | None = None,
+    enable_phot_cloud_optics: bool = False,
+    phot_use_acm_cloud: bool = True,
+    phot_chunk_y: int | None = None,
+    phot_checkpoint_chunks: bool = False,
+    aq_table: AqDataTable | None = None,
+    enable_cldproc: bool | None = None,
+    cld_chunk_y: int | None = None,
+    cld_checkpoint_chunks: bool = False,
+    cld_res_batch_size: int | None = None,
+    cld_conv_batch_size: int | None = None,
+    acm_max_substeps: int = 128,
+    aqchem_max_substeps: int = 256,
+    aqchem_smooth_ph: bool = False,
+    cld_check_convergence: bool = True,
+    enable_grav_setl: bool = False,
+    grav_setl_max_substeps: int = 11,
+    grav_setl_n_substeps: int | None = None,
+    enable_pvo3: bool = False,
+    enable_sfc_hono: bool = False,
+    hono_idx: int | None = None,
+    hno3_idx: int | None = None,
+    precision: PrecisionMode = "fp64",
+) -> State3D:
+    """Integrate a 3D CMAQ trajectory (gas-only or coupled gas + aerosol) via checkpointed `jax.lax.scan`.
+
+    Each synchronization step is wrapped in `@jax.checkpoint` so reverse-mode
+    differentiation (`jax.grad`) rematerializes internal transport, ROS3, and
+    AERO states per sync step instead of retaining all intermediate activations.
+
+    Args:
+        rtab: Compiled `RateTable` for the chemical mechanism.
+        ktab: Compiled `KineticsTable` for the chemical mechanism.
+        state0: Initial prognostic `State3D` (`conc: (nz, ny, nx, n_spc) [ppmV]`,
+            optional `aero: AeroState`, optional `nr_conc: (nz, ny, nx, n_nr) [ppmV]`).
+        met_seq: Time-stacked `Met3D` PyTree with leading axis `n_steps` on all
+            non-`None` array leaves.
+        grid: Static `Grid3D` (`dx1 [m]`, `dx2 [m]`, `x3face`, optional `msfd2`).
+        dt_sec: Constant synchronization time step, shape `()` `[s]`.
+        splitting: Operator-splitting scheme (`"sequential"` default or `"strang"`).
+        ros3_config: `ROS3Config` tolerances and step bounds for chemistry.
+        sparse_pattern: Optional `SparseLUPattern` (e.g., `model.sparse_lu`).
+        hdiff_bc: Lateral boundary condition for `HDIFF` (`"zero_flux"` or `"cmaq_dirichlet"`).
+        vdiff_max_substeps: Bounded substep budget for adaptive `VDIFF`.
+        vdiff_n_substeps: Optional static substep override for `VDIFF`.
+        hadv_max_substeps: Bounded substep budget for adaptive `HADV`.
+        hadv_n_substeps: Optional static `int` or `(nz,)` substep override for `HADV`.
+        hdiff_max_substeps: Bounded substep budget for adaptive `HDIFF`.
+        hdiff_n_substeps: Optional static substep override for `HDIFF`.
+        zadv_epsf: Relative flux tolerance in `VPPM` velocity adjustment.
+        zadv_max_vel_iter: Maximum `VPPM` velocity-adjustment iterations.
+        zadv_max_cfl_iter: Maximum per-column vertical CFL subcycling iterations.
+        zadv_zero_top_flux: Enforce exact zero top mass flux in `ZADV`.
+        dd_conv: Optional CMAQ dry-deposition conversion factor, shape `(n_spc,)`
+            `[kg ha^-1 / (ppmV * m * kg m^-3)]`.
+        dens1: Optional layer-1 air mass density `[kg m^-3]`, either scalar `()`,
+            time-invariant 2D `(ny, nx)`, or per-step 3D `(n_steps, ny, nx)`.
+        aero_map: Optional compiled `AeroMechMap` enabling `KHETERO` and `AERO`.
+        enable_aero: Optional explicit aerosol physics toggle.
+        aero_chunk_z: Optional vertical chunk size for memory-safe `jax.lax.scan`.
+        aero_checkpoint_chunks: If `True`, checkpoint vertical chunks inside `AERO`.
+        volinorg_dt_substep_max: Maximum coarse-mode `VOLINORG` sub-step `[s]`.
+        volinorg_n_substeps: Optional static `VOLINORG` sub-step count (auto-computed
+            before `@jax.checkpoint` / `scan` when `dt_sec` is concrete).
+        aero_fastcoag: Use `GETCOAGS` (`True`) or Gauss-Hermite (`False`).
+        aero_coag_moments: Number of coagulating moments (`2` or `3`).
+        aero_do_modemerge: Enable mode merging (`True`).
+        aero_minchk: Enforce CMAQ minimum concentration floors in `KHETERO`/`AERO`.
+
+    Returns:
+        `State3D` trajectory including `state0` at index `0`, with leading axis
+        `n_steps + 1` on every non-`None` leaf.
+    """
+    if splitting not in ("strang", "sequential"):
+        raise ValueError(
+            f"Unsupported splitting={splitting!r}; expected 'strang' or 'sequential'."
+        )
+
+    aero_active = _resolve_aero_active(state0, aero_map, enable_aero)
+    cldproc_active = _resolve_cldproc_active(met_seq, aq_table, enable_cldproc)
+
+    # Resolve static VOLINORG sub-step count outside @jax.checkpoint / scan.
+    # Inspect dt_sec before jnp.asarray so concrete Python/NumPy floats stay static inside jax.jit.
+    resolved_vol_n_substeps = volinorg_n_substeps
+    if aero_active and resolved_vol_n_substeps is None:
+        if isinstance(dt_sec, jax.core.Tracer):
+            raise ValueError(
+                "volinorg_n_substeps must be passed as a static int when dt_sec is a JAX tracer"
+            )
+        dt_val = float(np.max(np.asarray(dt_sec)))
+        resolved_vol_n_substeps = max(
+            1, int(math.ceil(max(dt_val, 0.0) / float(volinorg_dt_substep_max)))
+        )
+
+    state_dtype = _resolve_precision_dtype(precision)
+    state_init = _normalize_state3d(state0, init_wdep=cldproc_active, state_dtype=state_dtype)
+
+    dens1_is_seq = (
+        dens1 is not None and jnp.asarray(dens1, dtype=jnp.float64).ndim == 3
+    )
+
+    step_kwargs = dict(
+        splitting=splitting,
+        ros3_config=ros3_config,
+        sparse_pattern=sparse_pattern,
+        chem_chunk_size=chem_chunk_size,
+        chem_checkpoint_chunks=chem_checkpoint_chunks,
+        checkpoint_operators=checkpoint_operators,
+        hdiff_bc=hdiff_bc,
+        vdiff_max_substeps=vdiff_max_substeps,
+        vdiff_n_substeps=vdiff_n_substeps,
+        hadv_max_substeps=hadv_max_substeps,
+        hadv_n_substeps=hadv_n_substeps,
+        hdiff_max_substeps=hdiff_max_substeps,
+        hdiff_n_substeps=hdiff_n_substeps,
+        zadv_epsf=zadv_epsf,
+        zadv_max_vel_iter=zadv_max_vel_iter,
+        zadv_max_cfl_iter=zadv_max_cfl_iter,
+        zadv_zero_top_flux=zadv_zero_top_flux,
+        dd_conv=dd_conv,
+        aero_map=aero_map,
+        enable_aero=enable_aero,
+        aero_chunk_z=aero_chunk_z,
+        aero_checkpoint_chunks=aero_checkpoint_chunks,
+        volinorg_dt_substep_max=volinorg_dt_substep_max,
+        volinorg_n_substeps=resolved_vol_n_substeps,
+        aero_fastcoag=aero_fastcoag,
+        aero_coag_moments=aero_coag_moments,
+        aero_do_modemerge=aero_do_modemerge,
+        aero_minchk=aero_minchk,
+        cmaq_m8_compat=cmaq_m8_compat,
+        volinorg_stop_grad_coarse_rev=volinorg_stop_grad_coarse_rev,
+        phot_table=phot_table,
+        optics_table=optics_table,
+        o3_idx=o3_idx,
+        no2_idx=no2_idx,
+        enable_inline_phot=enable_inline_phot,
+        enable_phot_cloud_optics=enable_phot_cloud_optics,
+        phot_use_acm_cloud=phot_use_acm_cloud,
+        phot_chunk_y=phot_chunk_y,
+        phot_checkpoint_chunks=phot_checkpoint_chunks,
+        aq_table=aq_table,
+        enable_cldproc=enable_cldproc,
+        cld_chunk_y=cld_chunk_y,
+        cld_checkpoint_chunks=cld_checkpoint_chunks,
+        cld_res_batch_size=cld_res_batch_size,
+        cld_conv_batch_size=cld_conv_batch_size,
+        acm_max_substeps=acm_max_substeps,
+        aqchem_max_substeps=aqchem_max_substeps,
+        aqchem_smooth_ph=aqchem_smooth_ph,
+        cld_check_convergence=cld_check_convergence,
+        enable_grav_setl=enable_grav_setl,
+        grav_setl_max_substeps=grav_setl_max_substeps,
+        grav_setl_n_substeps=grav_setl_n_substeps,
+        enable_pvo3=enable_pvo3,
+        enable_sfc_hono=enable_sfc_hono,
+        hono_idx=hono_idx,
+        hno3_idx=hno3_idx,
+        precision=precision,
+    )
+
+    if dens1_is_seq:
+        dens1_seq = jnp.asarray(dens1, dtype=jnp.float64)
+
+        @jax.checkpoint
+        def _scan_step(
+            carry: State3D,
+            step_in: tuple[Met3D, jax.Array],
+        ) -> tuple[State3D, State3D]:
+            met_t, dens1_t = step_in
+            next_state = step_3d(
+                rtab,
+                ktab,
+                carry,
+                met_t,
+                grid,
+                dt_sec,
+                dens1=dens1_t,
+                **step_kwargs,
+            )
+            return next_state, next_state
+
+        _, hist = jax.lax.scan(_scan_step, state_init, (met_seq, dens1_seq))
+    else:
+        @jax.checkpoint
+        def _scan_step(
+            carry: State3D,
+            met_t: Met3D,
+        ) -> tuple[State3D, State3D]:
+            next_state = step_3d(
+                rtab,
+                ktab,
+                carry,
+                met_t,
+                grid,
+                dt_sec,
+                dens1=dens1,
+                **step_kwargs,
+            )
+            return next_state, next_state
+
+        _, hist = jax.lax.scan(_scan_step, state_init, met_seq)
+
+    return jax.tree_util.tree_map(
+        lambda init_leaf, hist_leaf: jnp.concatenate(
+            [init_leaf[None, ...], hist_leaf], axis=0
+        ),
+        state_init,
+        hist,
+    )
+
+
+@partial(
+    jax.tree_util.register_dataclass,
+    data_fields=[
+        "state_end",
+        "aconc",
+        "nr_aconc",
+        "aero_aconc",
+        "ddep_hour",
+        "nr_ddep_hour",
+        "aero_ddep_hour",
+        "wdep_hour",
+        "nr_wdep_hour",
+        "aero_wdep_hour",
+        "hp_wdep_hour",
+        "nh3_bidi_emis_hour",
+        "nh3_bidi_emis_ag_hour",
+        "nh3_bidi_emis_bio_hour",
+    ],
+    meta_fields=[],
+)
+@dataclass(frozen=True)
+class HourlyStepOutput:
+    """Output PyTree of one streaming hour from :func:`run_3d_hour`.
+
+    Holds only the end-of-hour prognostic state, step-averaged hourly `ACONC`,
+    hourly `DRYDEP` increments, and optional hourly `WETDEP` increments (no
+    stacked intermediate sync steps).
+
+    Attributes:
+        state_end: End-of-hour prognostic `State3D` (cumulative `ddep` and `wdep` preserved).
+        aconc: Hourly-averaged gas mixing ratios, shape `(nz, ny, nx, n_spc)` `[ppmV]`.
+        nr_aconc: Optional hourly-averaged `NR` gas mixing ratios, shape
+            `(nz, ny, nx, n_nr)` `[ppmV]`.
+        aero_aconc: Optional hourly-averaged 3D `AeroState`
+            (`[ug m^-3, # m^-3, m^2 m^-3]`), ready for offline `compute_aelmo`.
+        ddep_hour: Hourly gas dry-deposition increment (`state_end.ddep - state0.ddep`),
+            shape `(ny, nx, n_spc)` `[ppmV * m]` or `[kg ha^-1]`.
+        nr_ddep_hour: Optional hourly `NR` dry-deposition increment, shape
+            `(ny, nx, n_nr)` `[ppmV * m]`.
+        aero_ddep_hour: Optional hourly aerosol dry-deposition increment `AeroState`
+            (`[ug m^-2, # m^-2, m^2 m^-2]`).
+        wdep_hour: Optional hourly gas wet-deposition increment, shape
+            `(ny, nx, n_spc)` `[kg ha^-1]`.
+        nr_wdep_hour: Optional hourly `NR` wet-deposition increment, shape
+            `(ny, nx, n_nr)` `[kg ha^-1]`.
+        aero_wdep_hour: Optional hourly aerosol wet-deposition increment `AeroState`
+            (`[kg ha^-1, # ha^-1, m^2 ha^-1]`).
+        hp_wdep_hour: Optional hourly `H+` wet-deposition increment, shape
+            `(ny, nx)` `[mm mol L^-1]`.
+    """
+
+    state_end: State3D
+    aconc: jax.Array
+    nr_aconc: jax.Array | None
+    aero_aconc: AeroState | None
+    ddep_hour: jax.Array
+    nr_ddep_hour: jax.Array | None
+    aero_ddep_hour: AeroState | None
+    wdep_hour: jax.Array | None = None
+    nr_wdep_hour: jax.Array | None = None
+    aero_wdep_hour: AeroState | None = None
+    hp_wdep_hour: jax.Array | None = None
+    nh3_bidi_emis_hour: jax.Array | None = None
+    nh3_bidi_emis_ag_hour: jax.Array | None = None
+    nh3_bidi_emis_bio_hour: jax.Array | None = None
+
+
+@dataclass(frozen=True)
+class HourlyAdjointResult:
+    """Outputs of host-offloaded multi-hour reverse adjoint :func:`run_hourly_adjoint`."""
+
+    loss: jax.Array
+    state0_grad: State3D
+    hour_grads: list[Any]
+    state_final: State3D
+    outputs: list[HourlyStepOutput] | None = None
+
+
+@dataclass(frozen=True)
+class HourlyHVPResult:
+    """Outputs of host-offloaded multi-hour 2nd-order HVP :func:`run_hourly_hvp`."""
+
+    loss: jax.Array
+    loss_dot: jax.Array
+    state0_grad: State3D
+    hour_grads: list[Any]
+    state0_hvp: State3D
+    hour_hvps: list[Any]
+    state_final: State3D
+    state_final_dot: State3D
+    outputs: list[HourlyStepOutput] | None = None
+
+
+def _align_emis_leaf_pair(a: jax.Array, b: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Pad differing-layer 3D/4D emission tensors along axis 0 to ``max(lays_a, lays_b)``."""
+    a_arr = jnp.asarray(a, dtype=jnp.float64)
+    b_arr = jnp.asarray(b, dtype=jnp.float64)
+    if a_arr.shape == b_arr.shape:
+        return a_arr, b_arr
+    if a_arr.ndim == b_arr.ndim - 1:
+        a_arr = a_arr[None, ...]
+    elif b_arr.ndim == a_arr.ndim - 1:
+        b_arr = b_arr[None, ...]
+    if a_arr.ndim != b_arr.ndim or a_arr.shape[1:] != b_arr.shape[1:]:
+        raise ValueError(
+            f"Incompatible emission shapes between met_start {a.shape} and met_end {b.shape}"
+        )
+    max_lays = max(a_arr.shape[0], b_arr.shape[0])
+    if a_arr.shape[0] < max_lays:
+        pad_cfg = [(0, max_lays - a_arr.shape[0])] + [(0, 0)] * (a_arr.ndim - 1)
+        a_arr = jnp.pad(a_arr, pad_cfg)
+    if b_arr.shape[0] < max_lays:
+        pad_cfg = [(0, max_lays - b_arr.shape[0])] + [(0, 0)] * (b_arr.ndim - 1)
+        b_arr = jnp.pad(b_arr, pad_cfg)
+    return a_arr, b_arr
+
+
+def _interp_met_3d(
+    met_start: Met3D,
+    met_end: Met3D | None,
+    weight: jax.Array,
+) -> Met3D:
+    """Interpolate two bounding hourly `Met3D` PyTrees at fractional `weight in [0, 1]`.
+
+    Continuous floating-point leaves are linearly interpolated
+    `(1 - weight) * a + weight * b`; discrete integer/boolean leaves (`convct`,
+    `lcbl`, `lsunlight`) use nearest-hour selection `where(weight < 0.5, a, b)`.
+    Differing multi-layer emission depths (`emis`, `nr_emis`, `aero_emis`) are
+    cleanly zero-padded along axis 0 to `max(lays_start, lays_end)`.
+    """
+    if met_end is None:
+        return met_start
+
+    w = jnp.asarray(weight, dtype=jnp.float64)
+
+    # Align emission layer depths if met_start and met_end differ in desid_lays
+    emis_s, emis_e = _align_emis_leaf_pair(met_start.emis, met_end.emis)
+    nr_s, nr_e = (
+        _align_emis_leaf_pair(met_start.nr_emis, met_end.nr_emis)
+        if (met_start.nr_emis is not None and met_end.nr_emis is not None)
+        else (met_start.nr_emis, met_end.nr_emis)
+    )
+    if met_start.aero_emis is not None and met_end.aero_emis is not None:
+        am_s, am_e = _align_emis_leaf_pair(met_start.aero_emis.mass, met_end.aero_emis.mass)
+        an_s, an_e = _align_emis_leaf_pair(met_start.aero_emis.num, met_end.aero_emis.num)
+        as_s, as_e = _align_emis_leaf_pair(met_start.aero_emis.srf, met_end.aero_emis.srf)
+        ae_s = AeroState(mass=am_s, num=an_s, srf=as_s)
+        ae_e = AeroState(mass=am_e, num=an_e, srf=as_e)
+    else:
+        ae_s, ae_e = met_start.aero_emis, met_end.aero_emis
+
+    ms_aligned = replace(met_start, emis=emis_s, nr_emis=nr_s, aero_emis=ae_s)
+    me_aligned = replace(met_end, emis=emis_e, nr_emis=nr_e, aero_emis=ae_e)
+
+    def _interp_leaf(a: jax.Array, b: jax.Array) -> jax.Array:
+        a_arr = jnp.asarray(a)
+        b_arr = jnp.asarray(b)
+        if jnp.issubdtype(a_arr.dtype, jnp.floating):
+            return (1.0 - w) * a_arr + w * b_arr
+        return jnp.where(w < 0.5, a_arr, b_arr)
+
+    met_interp = jax.tree_util.tree_map(_interp_leaf, ms_aligned, me_aligned)
+    # Match CMAQ rescld.F L469 / convcld_acm.F L921: MCIP accumulated precipitation
+    # (RN, RC) is NOT linearly interpolated — hold constant at end-of-hour met_end.
+    if met_start.cloud_met is not None and met_end.cloud_met is not None and met_interp.cloud_met is not None:
+        met_interp = replace(
+            met_interp,
+            cloud_met=replace(
+                met_interp.cloud_met,
+                rn=jnp.asarray(met_end.cloud_met.rn, dtype=jnp.float64),
+                rc=jnp.asarray(met_end.cloud_met.rc, dtype=jnp.float64),
+                lwmask=jnp.asarray(met_start.cloud_met.lwmask, dtype=jnp.float64),
+                metstep_hr=jnp.asarray(met_end.cloud_met.metstep_hr, dtype=jnp.float64),
+            ),
+        )
+    if (
+        met_start.stage_aero_met is not None
+        and met_end.stage_aero_met is not None
+        and met_interp.stage_aero_met is not None
+    ):
+        sam_updates: dict[str, jax.Array] = {}
+        if met_end.stage_aero_met.rn is not None:
+            sam_updates["rn"] = jnp.asarray(met_end.stage_aero_met.rn, dtype=jnp.float64)
+        if met_end.stage_aero_met.rc is not None:
+            sam_updates["rc"] = jnp.asarray(met_end.stage_aero_met.rc, dtype=jnp.float64)
+        if sam_updates:
+            met_interp = replace(
+                met_interp,
+                stage_aero_met=replace(met_interp.stage_aero_met, **sam_updates),
+            )
+    if (
+        met_start.stage_bidi_met is not None
+        and met_end.stage_bidi_met is not None
+        and met_interp.stage_bidi_met is not None
+    ):
+        sbm_s = met_start.stage_bidi_met
+        met_interp = replace(
+            met_interp,
+            stage_bidi_met=replace(
+                met_interp.stage_bidi_met,
+                lwmask=jnp.asarray(sbm_s.lwmask, dtype=jnp.float64),
+                wsat=jnp.asarray(sbm_s.wsat, dtype=jnp.float64),
+                wwlt=jnp.asarray(sbm_s.wwlt, dtype=jnp.float64),
+                wres=jnp.asarray(sbm_s.wres, dtype=jnp.float64),
+                bslp=jnp.asarray(sbm_s.bslp, dtype=jnp.float64),
+                mhp1=jnp.asarray(sbm_s.mhp1, dtype=jnp.float64),
+                mhp2=jnp.asarray(sbm_s.mhp2, dtype=jnp.float64),
+                bds1=jnp.asarray(sbm_s.bds1, dtype=jnp.float64),
+                bds2=jnp.asarray(sbm_s.bds2, dtype=jnp.float64),
+                knit1=jnp.asarray(sbm_s.knit1, dtype=jnp.float64),
+                knit2=jnp.asarray(sbm_s.knit2, dtype=jnp.float64),
+                frac_ag=jnp.asarray(sbm_s.frac_ag, dtype=jnp.float64),
+                frac_ir=jnp.asarray(sbm_s.frac_ir, dtype=jnp.float64),
+                c_gam=jnp.asarray(sbm_s.c_gam, dtype=jnp.float64),
+                delta_gamma1_day=jnp.asarray(sbm_s.delta_gamma1_day, dtype=jnp.float64),
+                delta_gamma2_day=jnp.asarray(sbm_s.delta_gamma2_day, dtype=jnp.float64),
+                apply_daily_fert=jnp.asarray(sbm_s.apply_daily_fert, dtype=jnp.bool_),
+            ),
+        )
+    if met_start.pvo3_lat is not None:
+        met_interp = replace(
+            met_interp, pvo3_lat=jnp.asarray(met_start.pvo3_lat, dtype=jnp.float64)
+        )
+    if met_start.pvo3_gc is not None:
+        met_interp = replace(
+            met_interp, pvo3_gc=jnp.asarray(met_start.pvo3_gc, dtype=jnp.float64)
+        )
+    return met_interp
+
+
+def _normalize_state3d(
+    state0: State3D,
+    *,
+    init_wdep: bool = False,
+    state_dtype: Any | None = None,
+) -> State3D:
+    """Cast all `State3D` leaves to canonical dtypes and zero-initialize optional `ddep`/`wdep`.
+
+    When ``state_dtype`` is ``None``, Tier-1 prognostic fields (``conc``,
+    ``nr_conc``, ``aero``) preserve ``state0.conc.dtype`` (if floating, else
+    ``float64``) so mixed-precision ``float32`` states pass cleanly through
+    :func:`run_hourly_adjoint` and :func:`run_hourly_hvp`. Tier-3 deposition
+    accumulators and ``abflux_state`` are always ``float64``.
+    """
+    conc_raw = jnp.asarray(state0.conc)
+    if state_dtype is None:
+        t1_dtype = conc_raw.dtype if jnp.issubdtype(conc_raw.dtype, jnp.floating) else jnp.float64
+    else:
+        t1_dtype = state_dtype
+    conc0 = jnp.asarray(conc_raw, dtype=t1_dtype)
+    _, ny, nx, n_spc = conc0.shape
+    aero0 = None
+    aero_ddep0 = None
+    aero_wdep0 = None
+    if state0.aero is not None:
+        aero0 = AeroState(
+            mass=jnp.asarray(state0.aero.mass, dtype=t1_dtype),
+            num=jnp.asarray(state0.aero.num, dtype=t1_dtype),
+            srf=jnp.asarray(state0.aero.srf, dtype=t1_dtype),
+        )
+        n_aerospc = aero0.mass.shape[3]
+        if state0.aero_ddep is not None:
+            aero_ddep0 = AeroState(
+                mass=jnp.asarray(state0.aero_ddep.mass, dtype=jnp.float64),
+                num=jnp.asarray(state0.aero_ddep.num, dtype=jnp.float64),
+                srf=jnp.asarray(state0.aero_ddep.srf, dtype=jnp.float64),
+            )
+        else:
+            aero_ddep0 = AeroState(
+                mass=jnp.zeros((ny, nx, n_aerospc, N_MODE), dtype=jnp.float64),
+                num=jnp.zeros((ny, nx, N_MODE), dtype=jnp.float64),
+                srf=jnp.zeros((ny, nx, N_MODE), dtype=jnp.float64),
+            )
+        if state0.aero_wdep is not None:
+            aero_wdep0 = AeroState(
+                mass=jnp.asarray(state0.aero_wdep.mass, dtype=jnp.float64),
+                num=jnp.asarray(state0.aero_wdep.num, dtype=jnp.float64),
+                srf=jnp.asarray(state0.aero_wdep.srf, dtype=jnp.float64),
+            )
+        elif init_wdep:
+            aero_wdep0 = AeroState(
+                mass=jnp.zeros((ny, nx, n_aerospc, N_MODE), dtype=jnp.float64),
+                num=jnp.zeros((ny, nx, N_MODE), dtype=jnp.float64),
+                srf=jnp.zeros((ny, nx, N_MODE), dtype=jnp.float64),
+            )
+
+    nr0 = None
+    nr_ddep0 = None
+    nr_wdep0 = None
+    if state0.nr_conc is not None:
+        nr0 = jnp.asarray(state0.nr_conc, dtype=t1_dtype)
+        if state0.nr_ddep is not None:
+            nr_ddep0 = jnp.asarray(state0.nr_ddep, dtype=jnp.float64)
+        else:
+            nr_ddep0 = jnp.zeros((ny, nx, nr0.shape[3]), dtype=jnp.float64)
+        if state0.nr_wdep is not None:
+            nr_wdep0 = jnp.asarray(state0.nr_wdep, dtype=jnp.float64)
+        elif init_wdep:
+            nr_wdep0 = jnp.zeros((ny, nx, nr0.shape[3]), dtype=jnp.float64)
+
+    wdep0 = (
+        jnp.asarray(state0.wdep, dtype=jnp.float64)
+        if state0.wdep is not None
+        else (jnp.zeros((ny, nx, n_spc), dtype=jnp.float64) if init_wdep else None)
+    )
+    hp_wdep0 = (
+        jnp.asarray(state0.hp_wdep, dtype=jnp.float64)
+        if state0.hp_wdep is not None
+        else (jnp.zeros((ny, nx), dtype=jnp.float64) if init_wdep else None)
+    )
+    abflux0 = (
+        AbfluxState(
+            gamma1=jnp.asarray(state0.abflux_state.gamma1, dtype=jnp.float64),
+            gamma2=jnp.asarray(state0.abflux_state.gamma2, dtype=jnp.float64),
+            nh3_bidi_emis=jnp.asarray(state0.abflux_state.nh3_bidi_emis, dtype=jnp.float64),
+            nh3_bidi_emis_ag=jnp.asarray(state0.abflux_state.nh3_bidi_emis_ag, dtype=jnp.float64),
+            nh3_bidi_emis_bio=jnp.asarray(state0.abflux_state.nh3_bidi_emis_bio, dtype=jnp.float64),
+        )
+        if state0.abflux_state is not None
+        else None
+    )
+
+    return State3D(
+        conc=conc0,
+        ddep=jnp.asarray(state0.ddep, dtype=jnp.float64),
+        xy_first=jnp.asarray(state0.xy_first, dtype=jnp.bool_),
+        aero=aero0,
+        nr_conc=nr0,
+        aero_ddep=aero_ddep0,
+        nr_ddep=nr_ddep0,
+        wdep=wdep0,
+        nr_wdep=nr_wdep0,
+        aero_wdep=aero_wdep0,
+        hp_wdep=hp_wdep0,
+        abflux_state=abflux0,
+    )
+
+
+def run_3d_hour(
+    rtab: RateTable,
+    ktab: KineticsTable,
+    state0: State3D,
+    met_start: Met3D,
+    grid: Grid3D,
+    *,
+    met_end: Met3D | None = None,
+    n_steps: int = 12,
+    dt_sec: float | jax.Array = 300.0,
+    interp_midpoint: bool = True,
+    splitting: SplittingScheme = "sequential",
+    ros3_config: ROS3Config = ROS3Config(),
+    sparse_pattern: SparseLUPattern | None = None,
+    chem_chunk_size: int | None = None,
+    chem_checkpoint_chunks: bool = False,
+    checkpoint_operators: bool = False,
+    hdiff_bc: BoundaryCondition = "zero_flux",
+    vdiff_max_substeps: int = 1024,
+    vdiff_n_substeps: int | None = None,
+    hadv_max_substeps: int = 256,
+    hadv_n_substeps: int | jax.Array | None = None,
+    hdiff_max_substeps: int = 1024,
+    hdiff_n_substeps: int | None = None,
+    zadv_epsf: float = 1.0e-3,
+    zadv_max_vel_iter: int = 50,
+    zadv_max_cfl_iter: int = 30,
+    zadv_zero_top_flux: bool = True,
+    dd_conv: jax.Array | None = None,
+    dens1: jax.Array | float | None = None,
+    aero_map: AeroMechMap | None = None,
+    enable_aero: bool | None = None,
+    aero_chunk_z: int | None = None,
+    aero_checkpoint_chunks: bool = False,
+    volinorg_dt_substep_max: float = AERO_DYN_TSTEP,
+    volinorg_n_substeps: int | None = None,
+    aero_fastcoag: bool = True,
+    aero_coag_moments: int = 2,
+    aero_do_modemerge: bool = True,
+    aero_minchk: bool = True,
+    cmaq_m8_compat: bool = False,
+    volinorg_stop_grad_coarse_rev: bool = False,
+    phot_table: PhotTable | None = None,
+    optics_table: OpticsTable | None = None,
+    o3_idx: int | None = None,
+    no2_idx: int | None = None,
+    enable_inline_phot: bool | None = None,
+    enable_phot_cloud_optics: bool = False,
+    phot_use_acm_cloud: bool = True,
+    phot_chunk_y: int | None = None,
+    phot_checkpoint_chunks: bool = False,
+    aq_table: AqDataTable | None = None,
+    enable_cldproc: bool | None = None,
+    cld_chunk_y: int | None = None,
+    cld_checkpoint_chunks: bool = False,
+    cld_res_batch_size: int | None = None,
+    cld_conv_batch_size: int | None = None,
+    acm_max_substeps: int = 128,
+    aqchem_max_substeps: int = 256,
+    aqchem_smooth_ph: bool = False,
+    cld_check_convergence: bool = True,
+    enable_grav_setl: bool = False,
+    grav_setl_max_substeps: int = 11,
+    grav_setl_n_substeps: int | None = None,
+    enable_pvo3: bool = False,
+    enable_sfc_hono: bool = False,
+    hono_idx: int | None = None,
+    hno3_idx: int | None = None,
+    precision: PrecisionMode = "fp64",
+) -> HourlyStepOutput:
+    """Stream one hour (`n_steps` sync steps of `dt_sec`) without stacking history in VRAM.
+
+    Each synchronization step is wrapped in `@jax.checkpoint` inside a
+    `jax.lax.scan` that accumulates running hourly averages (`aconc`,
+    `nr_aconc`, `aero_aconc`) and returns only the end-of-hour `State3D`,
+    hourly-averaged `ACONC`, and hourly `DRYDEP` increments (`ddep_hour`,
+    `nr_ddep_hour`, `aero_ddep_hour`).
+
+    Args:
+        rtab: Compiled `RateTable` for the chemical mechanism.
+        ktab: Compiled `KineticsTable` for the chemical mechanism.
+        state0: Start-of-hour `State3D` (`conc: (nz, ny, nx, n_spc) [ppmV]`,
+            optional `nr_conc: (nz, ny, nx, n_nr) [ppmV]`, optional
+            `aero: AeroState [ug m^-3, # m^-3, m^2 m^-3]`).
+        met_start: Start-of-hour `Met3D`.
+        grid: Static `Grid3D`.
+        met_end: Optional end-of-hour `Met3D`. When provided, continuous fields
+            are linearly interpolated across the `n_steps` sub-steps of the hour.
+        n_steps: Static number of sync steps per hour (default `12` for `300 s`).
+        dt_sec: Synchronization time step per sub-step, shape `()` `[s]` (default `300.0`).
+        interp_midpoint: If `True` (default), evaluate linear `met_start -> met_end`
+            interpolation at step midpoints `(k + 0.5) / n_steps`; if `False`,
+            at left endpoints `k / n_steps`.
+        splitting: `"sequential"` (CMAQ `sciproc.F`) or `"strang"`.
+        ros3_config: `ROS3Config` tolerances and step bounds.
+        sparse_pattern: Optional Markowitz `SparseLUPattern`.
+        chem_chunk_size: Optional flattened cell chunk size for `chem_3d_step`.
+        chem_checkpoint_chunks: If `True`, checkpoint scanned chemistry chunks.
+        checkpoint_operators: If `True`, wrap `VDIFF`, transport, `KHETERO`,
+            `CHEM`, and `AERO` individually in `jax.checkpoint` per step.
+        hdiff_bc: Lateral BC for `HDIFF`.
+        vdiff_max_substeps: Bounded substep budget for `VDIFF`.
+        vdiff_n_substeps: Optional static substep count for `VDIFF`.
+        hadv_max_substeps: Bounded substep budget for `HADV`.
+        hadv_n_substeps: Optional static substep count for `HADV`.
+        hdiff_max_substeps: Bounded substep budget for `HDIFF`.
+        hdiff_n_substeps: Optional static substep count for `HDIFF`.
+        zadv_epsf: Relative flux tolerance in `VPPM`.
+        zadv_max_vel_iter: Maximum `VPPM` velocity iterations.
+        zadv_max_cfl_iter: Maximum vertical CFL subcycling iterations.
+        zadv_zero_top_flux: Enforce exact zero top flux in `ZADV`.
+        dd_conv: Optional gas dry-deposition conversion `(n_spc,)` `[kg ha^-1 / ...]`.
+        dens1: Optional layer-1 air density `[kg m^-3]`, scalar `()` or 2D `(ny, nx)`.
+        aero_map: Optional compiled `AeroMechMap`.
+        enable_aero: Optional aerosol physics toggle.
+        aero_chunk_z: Optional vertical chunk size for `KHETERO` and `AERO`.
+        aero_checkpoint_chunks: If `True`, checkpoint vertical chunks inside `AERO`.
+        volinorg_dt_substep_max: Maximum coarse-mode `VOLINORG` sub-step `[s]`.
+        volinorg_n_substeps: Optional static `VOLINORG` sub-step count.
+        aero_fastcoag: Use `GETCOAGS` (`True`) or Gauss-Hermite (`False`).
+        aero_coag_moments: Number of coagulating moments (`2` or `3`).
+        aero_do_modemerge: Enable mode merging (`True`).
+        aero_minchk: Enforce CMAQ minimum concentration floors in `KHETERO`/`AERO`.
+
+    Returns:
+        :class:`HourlyStepOutput` containing `state_end` (with cumulative
+        `ddep`/`wdep` matching `State3D` conventions), hourly-averaged
+        `aconc` / `nr_aconc` / `aero_aconc`, hourly dry-deposition increments
+        `ddep_hour` / `nr_ddep_hour` / `aero_ddep_hour`, and (when `CLDPROC` is
+        active) hourly wet-deposition increments `wdep_hour` / `nr_wdep_hour` /
+        `aero_wdep_hour` / `hp_wdep_hour`.
+    """
+    n_steps_int = int(n_steps)
+    if n_steps_int < 1:
+        raise ValueError(f"n_steps must be >= 1, got {n_steps}")
+    if splitting not in ("strang", "sequential"):
+        raise ValueError(
+            f"Unsupported splitting={splitting!r}; expected 'strang' or 'sequential'."
+        )
+
+    aero_active = _resolve_aero_active(state0, aero_map, enable_aero)
+    cldproc_active = _resolve_cldproc_active(met_start, aq_table, enable_cldproc)
+    resolved_vol_n_substeps = volinorg_n_substeps
+    if aero_active and resolved_vol_n_substeps is None:
+        if isinstance(dt_sec, jax.core.Tracer):
+            raise ValueError(
+                "volinorg_n_substeps must be passed as a static int when dt_sec is a JAX tracer"
+            )
+        dt_val = float(np.max(np.asarray(dt_sec)))
+        resolved_vol_n_substeps = max(
+            1, int(math.ceil(max(dt_val, 0.0) / float(volinorg_dt_substep_max)))
+        )
+
+    state_dtype = _resolve_precision_dtype(precision)
+    state_init = _normalize_state3d(state0, init_wdep=cldproc_active, state_dtype=state_dtype)
+    abflux_active = (
+        state_init.nr_conc is not None
+        and state_init.abflux_state is not None
+        and met_start.stage_bidi_met is not None
+        and met_start.stage_aero_met is not None
+    )
+    if abflux_active:
+        assert state_init.abflux_state is not None and met_start.stage_bidi_met is not None
+        state_init = replace(
+            state_init,
+            abflux_state=apply_daily_abflux_fert(
+                state_init.abflux_state, met_start.stage_bidi_met
+            ),
+        )
+
+    step_kwargs = dict(
+        splitting=splitting,
+        ros3_config=ros3_config,
+        sparse_pattern=sparse_pattern,
+        chem_chunk_size=chem_chunk_size,
+        chem_checkpoint_chunks=chem_checkpoint_chunks,
+        checkpoint_operators=checkpoint_operators,
+        hdiff_bc=hdiff_bc,
+        vdiff_max_substeps=vdiff_max_substeps,
+        vdiff_n_substeps=vdiff_n_substeps,
+        hadv_max_substeps=hadv_max_substeps,
+        hadv_n_substeps=hadv_n_substeps,
+        hdiff_max_substeps=hdiff_max_substeps,
+        hdiff_n_substeps=hdiff_n_substeps,
+        zadv_epsf=zadv_epsf,
+        zadv_max_vel_iter=zadv_max_vel_iter,
+        zadv_max_cfl_iter=zadv_max_cfl_iter,
+        zadv_zero_top_flux=zadv_zero_top_flux,
+        dd_conv=dd_conv,
+        dens1=dens1,
+        aero_map=aero_map,
+        enable_aero=enable_aero,
+        aero_chunk_z=aero_chunk_z,
+        aero_checkpoint_chunks=aero_checkpoint_chunks,
+        volinorg_dt_substep_max=volinorg_dt_substep_max,
+        volinorg_n_substeps=resolved_vol_n_substeps,
+        aero_fastcoag=aero_fastcoag,
+        aero_coag_moments=aero_coag_moments,
+        aero_do_modemerge=aero_do_modemerge,
+        aero_minchk=aero_minchk,
+        cmaq_m8_compat=cmaq_m8_compat,
+        volinorg_stop_grad_coarse_rev=volinorg_stop_grad_coarse_rev,
+        phot_table=phot_table,
+        optics_table=optics_table,
+        o3_idx=o3_idx,
+        no2_idx=no2_idx,
+        enable_inline_phot=enable_inline_phot,
+        enable_phot_cloud_optics=enable_phot_cloud_optics,
+        phot_use_acm_cloud=phot_use_acm_cloud,
+        phot_chunk_y=phot_chunk_y,
+        phot_checkpoint_chunks=phot_checkpoint_chunks,
+        aq_table=aq_table,
+        enable_cldproc=enable_cldproc,
+        cld_chunk_y=cld_chunk_y,
+        cld_checkpoint_chunks=cld_checkpoint_chunks,
+        cld_res_batch_size=cld_res_batch_size,
+        cld_conv_batch_size=cld_conv_batch_size,
+        acm_max_substeps=acm_max_substeps,
+        aqchem_max_substeps=aqchem_max_substeps,
+        aqchem_smooth_ph=aqchem_smooth_ph,
+        cld_check_convergence=cld_check_convergence,
+        enable_grav_setl=enable_grav_setl,
+        grav_setl_max_substeps=grav_setl_max_substeps,
+        grav_setl_n_substeps=grav_setl_n_substeps,
+        enable_pvo3=enable_pvo3,
+        enable_sfc_hono=enable_sfc_hono,
+        hono_idx=hono_idx,
+        hno3_idx=hno3_idx,
+        precision=precision,
+    )
+
+    offset = 0.5 if interp_midpoint else 0.0
+    weights = (jnp.arange(n_steps_int, dtype=jnp.float64) + offset) / float(n_steps_int)
+
+    conc_sum0 = jnp.zeros_like(state_init.conc)
+    nr_sum0 = jnp.zeros_like(state_init.nr_conc) if state_init.nr_conc is not None else None
+    aero_sum0 = (
+        jax.tree_util.tree_map(jnp.zeros_like, state_init.aero)
+        if state_init.aero is not None
+        else None
+    )
+
+    @jax.checkpoint
+    def _scan_step(carry, w_k):
+        st_cur, c_sum, nr_sum, a_sum = carry
+        met_k = _interp_met_3d(met_start, met_end, w_k)
+        st_next = step_3d(
+            rtab,
+            ktab,
+            st_cur,
+            met_k,
+            grid,
+            dt_sec,
+            **step_kwargs,
+        )
+        c_sum_n = c_sum + st_next.conc
+        nr_sum_n = nr_sum + st_next.nr_conc if (nr_sum is not None and st_next.nr_conc is not None) else None
+        a_sum_n = (
+            jax.tree_util.tree_map(lambda acc, val: acc + val, a_sum, st_next.aero)
+            if (a_sum is not None and st_next.aero is not None)
+            else None
+        )
+        return (st_next, c_sum_n, nr_sum_n, a_sum_n), None
+
+    (state_end, conc_sum, nr_sum, aero_sum), _ = jax.lax.scan(
+        _scan_step,
+        (state_init, conc_sum0, nr_sum0, aero_sum0),
+        weights,
+    )
+
+    inv_n = jnp.asarray(1.0 / float(n_steps_int), dtype=state_init.conc.dtype)
+    aconc = conc_sum * inv_n
+    nr_aconc = nr_sum * inv_n if nr_sum is not None else None
+    aero_aconc = (
+        jax.tree_util.tree_map(lambda a: a * inv_n, aero_sum)
+        if aero_sum is not None
+        else None
+    )
+
+    ddep_hour = state_end.ddep - state_init.ddep
+    nr_ddep_hour = (
+        state_end.nr_ddep - state_init.nr_ddep
+        if (state_end.nr_ddep is not None and state_init.nr_ddep is not None)
+        else None
+    )
+    aero_ddep_hour = (
+        jax.tree_util.tree_map(lambda end_a, init_a: end_a - init_a, state_end.aero_ddep, state_init.aero_ddep)
+        if (state_end.aero_ddep is not None and state_init.aero_ddep is not None)
+        else None
+    )
+
+    wdep_hour = (
+        state_end.wdep - state_init.wdep
+        if (state_end.wdep is not None and state_init.wdep is not None)
+        else None
+    )
+    nr_wdep_hour = (
+        state_end.nr_wdep - state_init.nr_wdep
+        if (state_end.nr_wdep is not None and state_init.nr_wdep is not None)
+        else None
+    )
+    aero_wdep_hour = (
+        jax.tree_util.tree_map(lambda end_a, init_a: end_a - init_a, state_end.aero_wdep, state_init.aero_wdep)
+        if (state_end.aero_wdep is not None and state_init.aero_wdep is not None)
+        else None
+    )
+    hp_wdep_hour = (
+        state_end.hp_wdep - state_init.hp_wdep
+        if (state_end.hp_wdep is not None and state_init.hp_wdep is not None)
+        else None
+    )
+    nh3_bidi_emis_hour = (
+        state_end.abflux_state.nh3_bidi_emis - state_init.abflux_state.nh3_bidi_emis
+        if (abflux_active and state_end.abflux_state is not None and state_init.abflux_state is not None)
+        else None
+    )
+    nh3_bidi_emis_ag_hour = (
+        state_end.abflux_state.nh3_bidi_emis_ag - state_init.abflux_state.nh3_bidi_emis_ag
+        if (abflux_active and state_end.abflux_state is not None and state_init.abflux_state is not None)
+        else None
+    )
+    nh3_bidi_emis_bio_hour = (
+        state_end.abflux_state.nh3_bidi_emis_bio - state_init.abflux_state.nh3_bidi_emis_bio
+        if (abflux_active and state_end.abflux_state is not None and state_init.abflux_state is not None)
+        else None
+    )
+
+    return HourlyStepOutput(
+        state_end=state_end,
+        aconc=aconc,
+        nr_aconc=nr_aconc,
+        aero_aconc=aero_aconc,
+        ddep_hour=ddep_hour,
+        nr_ddep_hour=nr_ddep_hour,
+        aero_ddep_hour=aero_ddep_hour,
+        wdep_hour=wdep_hour,
+        nr_wdep_hour=nr_wdep_hour,
+        aero_wdep_hour=aero_wdep_hour,
+        hp_wdep_hour=hp_wdep_hour,
+        nh3_bidi_emis_hour=nh3_bidi_emis_hour,
+        nh3_bidi_emis_ag_hour=nh3_bidi_emis_ag_hour,
+        nh3_bidi_emis_bio_hour=nh3_bidi_emis_bio_hour,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Host-offloaded multi-hour reverse adjoint & 2nd-order HVP helpers
+# ---------------------------------------------------------------------------
+def _float_vdot(a: Any, b: Any) -> jax.Array:
+    """Inner product strictly over floating-point PyTree leaves (promoted to Tier-3 ``float64``)."""
+    terms = [
+        jnp.sum(jnp.asarray(x, dtype=jnp.float64) * jnp.asarray(y, dtype=jnp.float64))
+        for x, y in zip(jax.tree_util.tree_leaves(a), jax.tree_util.tree_leaves(b))
+        if jnp.issubdtype(jnp.asarray(x).dtype, jnp.floating)
+    ]
+    if not terms:
+        return jnp.asarray(0.0, dtype=jnp.float64)
+    return sum(terms[1:], terms[0])
+
+
+def _replace_float0_with_zeros(ref_tree: Any, grad_tree: Any) -> Any:
+    """Replace `jax.dtypes.float0` leaves in a gradient/tangent PyTree with typed zeros."""
+    def _leaf(ref, g):
+        ref_arr = jnp.asarray(ref)
+        if getattr(g, "dtype", None) == jax.dtypes.float0:
+            return jnp.zeros(ref_arr.shape, dtype=ref_arr.dtype)
+        return jnp.asarray(g, dtype=ref_arr.dtype)
+
+    return jax.tree_util.tree_map(_leaf, ref_tree, grad_tree)
+
+
+def _sanitize_tangent_tree(primal_tree: Any, tangent_tree: Any) -> Any:
+    """Convert a tangent PyTree so non-floating leaves carry `jax.dtypes.float0` for `jvp`."""
+    def _leaf(p, t):
+        p_arr = jnp.asarray(p)
+        if jnp.issubdtype(p_arr.dtype, jnp.floating):
+            return jnp.asarray(t, dtype=p_arr.dtype)
+        return np.zeros(p_arr.shape, dtype=jax.dtypes.float0)
+
+    return jax.tree_util.tree_map(_leaf, primal_tree, tangent_tree)
+
+
+def _zeros_like_tree(tree: Any) -> Any:
+    """Return a PyTree of typed zeros matching `tree`."""
+    return jax.tree_util.tree_map(lambda x: jnp.zeros_like(jnp.asarray(x)), tree)
+
+
+def _to_host_tree(tree: Any) -> Any:
+    """Move all array leaves of a PyTree to host CPU NumPy arrays."""
+    def _leaf(x):
+        if getattr(x, "dtype", None) == jax.dtypes.float0:
+            return np.zeros(x.shape, dtype=jax.dtypes.float0)
+        return np.asarray(jax.device_get(x))
+
+    return jax.tree_util.tree_map(_leaf, tree)
+
+
+def _from_host_tree(tree: Any) -> Any:
+    """Move host NumPy PyTree leaves back onto the active JAX device."""
+    def _leaf(x):
+        if getattr(x, "dtype", None) == jax.dtypes.float0:
+            return np.zeros(x.shape, dtype=jax.dtypes.float0)
+        return jnp.asarray(x)
+
+    return jax.tree_util.tree_map(_leaf, tree)
+
+
+def _fetch_hour_item(source: Sequence[Any] | Callable[[int], Any], hour_idx: int) -> Any:
+    return source(hour_idx) if callable(source) else source[hour_idx]
+
+
+def _tree_has_cloud_met(obj: Any) -> bool:
+    """Return ``True`` if ``obj`` is or contains a :class:`Met3D` with ``cloud_met is not None``."""
+    if isinstance(obj, Met3D):
+        return obj.cloud_met is not None
+    if isinstance(obj, (tuple, list)):
+        return any(_tree_has_cloud_met(x) for x in obj)
+    if isinstance(obj, dict):
+        return any(_tree_has_cloud_met(v) for v in obj.values())
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Unified atomic disk checkpoint helpers (float64 State3D & generic PyTrees)
+# ---------------------------------------------------------------------------
+def _atomic_save_npz(path: str | Path, **arrays: np.ndarray) -> Path:
+    """Atomically write an uncompressed ``.npz`` archive via temp file + ``os.replace``."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=out_path.parent,
+            prefix=f".{out_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            np.savez(tf, **arrays)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_path, out_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return out_path
+
+
+def _atomic_write_json(path: str | Path, payload: Mapping[str, Any]) -> Path:
+    """Atomically write a JSON metadata mapping via temp file + ``os.replace``."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=out_path.parent,
+            prefix=f".{out_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            json.dump(dict(payload), tf, indent=2, sort_keys=True)
+            tf.write("\n")
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_path, out_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return out_path
+
+
+def _as_host_f64(x: Any) -> np.ndarray:
+    """Convert a JAX/NumPy leaf (or ``float0``) to a host ``float64`` NumPy array."""
+    if getattr(x, "dtype", None) == jax.dtypes.float0:
+        return np.zeros(x.shape, dtype=np.float64)
+    return np.asarray(jax.device_get(x), dtype=np.float64)
+
+
+def _as_host_float(x: Any) -> np.ndarray:
+    """Convert a JAX/NumPy leaf to host NumPy preserving ``float32`` vs ``float64``."""
+    if getattr(x, "dtype", None) == jax.dtypes.float0:
+        return np.zeros(x.shape, dtype=np.float64)
+    arr = np.asarray(jax.device_get(x))
+    if arr.dtype == np.float32:
+        return arr
+    return np.asarray(arr, dtype=np.float64)
+
+
+def _as_host_bool(x: Any) -> np.ndarray:
+    """Convert a JAX/NumPy leaf (or ``float0``) to a host ``bool_`` NumPy array."""
+    if getattr(x, "dtype", None) == jax.dtypes.float0:
+        return np.zeros(x.shape, dtype=np.bool_)
+    return np.asarray(jax.device_get(x), dtype=np.bool_)
+
+
+def _save_state3d_npz_atomic(
+    path: str | Path,
+    state: State3D,
+    *,
+    extra: Mapping[str, Any] | None = None,
+) -> Path:
+    """Atomically save a :class:`State3D` to ``.npz`` (preserving Tier-1 ``float32``/``float64`` and Tier-3 ``float64``)."""
+    payload: dict[str, np.ndarray] = {
+        "conc": _as_host_float(state.conc),
+        "ddep": _as_host_f64(state.ddep),
+        "xy_first": _as_host_bool(state.xy_first),
+    }
+    if state.aero is not None:
+        payload["aero_mass"] = _as_host_float(state.aero.mass)
+        payload["aero_num"] = _as_host_float(state.aero.num)
+        payload["aero_srf"] = _as_host_float(state.aero.srf)
+    if state.nr_conc is not None:
+        payload["nr_conc"] = _as_host_float(state.nr_conc)
+    if state.aero_ddep is not None:
+        payload["aero_ddep_mass"] = _as_host_f64(state.aero_ddep.mass)
+        payload["aero_ddep_num"] = _as_host_f64(state.aero_ddep.num)
+        payload["aero_ddep_srf"] = _as_host_f64(state.aero_ddep.srf)
+    if state.nr_ddep is not None:
+        payload["nr_ddep"] = _as_host_f64(state.nr_ddep)
+    if state.wdep is not None:
+        payload["wdep"] = _as_host_f64(state.wdep)
+    if state.nr_wdep is not None:
+        payload["nr_wdep"] = _as_host_f64(state.nr_wdep)
+    if state.aero_wdep is not None:
+        payload["aero_wdep_mass"] = _as_host_f64(state.aero_wdep.mass)
+        payload["aero_wdep_num"] = _as_host_f64(state.aero_wdep.num)
+        payload["aero_wdep_srf"] = _as_host_f64(state.aero_wdep.srf)
+    if state.hp_wdep is not None:
+        payload["hp_wdep"] = _as_host_f64(state.hp_wdep)
+    if state.abflux_state is not None:
+        payload["abflux_gamma1"] = _as_host_f64(state.abflux_state.gamma1)
+        payload["abflux_gamma2"] = _as_host_f64(state.abflux_state.gamma2)
+        payload["abflux_nh3_bidi_emis"] = _as_host_f64(state.abflux_state.nh3_bidi_emis)
+        payload["abflux_nh3_bidi_emis_ag"] = _as_host_f64(state.abflux_state.nh3_bidi_emis_ag)
+        payload["abflux_nh3_bidi_emis_bio"] = _as_host_f64(state.abflux_state.nh3_bidi_emis_bio)
+    if extra:
+        for k, v in extra.items():
+            payload[k] = _as_host_f64(v)
+    return _atomic_save_npz(path, **payload)
+
+
+def _load_state3d_with_extras_npz(
+    path: str | Path,
+    *,
+    to_device: bool = True,
+    extra_keys: Sequence[str] = (),
+) -> tuple[State3D, dict[str, np.ndarray]]:
+    """Load a :class:`State3D` (preserving saved Tier-1 ``float32``/``float64`` and Tier-3 ``float64``) and extras from ``.npz``."""
+    conv_f64 = (lambda a: jnp.asarray(a, dtype=jnp.float64)) if to_device else (lambda a: np.asarray(a, dtype=np.float64))
+    conv_t1 = (
+        (lambda a: jnp.asarray(a, dtype=jnp.float32 if np.asarray(a).dtype == np.float32 else jnp.float64))
+        if to_device
+        else (lambda a: np.asarray(a, dtype=np.float32 if np.asarray(a).dtype == np.float32 else np.float64))
+    )
+    conv_bool = (lambda a: jnp.asarray(a, dtype=jnp.bool_)) if to_device else (lambda a: np.asarray(a, dtype=np.bool_))
+
+    with np.load(Path(path)) as data:
+        aero = (
+            AeroState(
+                mass=conv_t1(data["aero_mass"]),
+                num=conv_t1(data["aero_num"]),
+                srf=conv_t1(data["aero_srf"]),
+            )
+            if "aero_mass" in data
+            else None
+        )
+        aero_ddep = (
+            AeroState(
+                mass=conv_f64(data["aero_ddep_mass"]),
+                num=conv_f64(data["aero_ddep_num"]),
+                srf=conv_f64(data["aero_ddep_srf"]),
+            )
+            if "aero_ddep_mass" in data
+            else None
+        )
+        aero_wdep = (
+            AeroState(
+                mass=conv_f64(data["aero_wdep_mass"]),
+                num=conv_f64(data["aero_wdep_num"]),
+                srf=conv_f64(data["aero_wdep_srf"]),
+            )
+            if "aero_wdep_mass" in data
+            else None
+        )
+        abflux_state = (
+            AbfluxState(
+                gamma1=conv_f64(data["abflux_gamma1"]),
+                gamma2=conv_f64(data["abflux_gamma2"]),
+                nh3_bidi_emis=conv_f64(data["abflux_nh3_bidi_emis"]),
+                nh3_bidi_emis_ag=conv_f64(data["abflux_nh3_bidi_emis_ag"]),
+                nh3_bidi_emis_bio=conv_f64(data["abflux_nh3_bidi_emis_bio"]),
+            )
+            if "abflux_gamma1" in data
+            else None
+        )
+        state = State3D(
+            conc=conv_t1(data["conc"]),
+            ddep=conv_f64(data["ddep"]),
+            xy_first=conv_bool(data["xy_first"]),
+            aero=aero,
+            nr_conc=conv_t1(data["nr_conc"]) if "nr_conc" in data else None,
+            aero_ddep=aero_ddep,
+            nr_ddep=conv_f64(data["nr_ddep"]) if "nr_ddep" in data else None,
+            wdep=conv_f64(data["wdep"]) if "wdep" in data else None,
+            nr_wdep=conv_f64(data["nr_wdep"]) if "nr_wdep" in data else None,
+            aero_wdep=aero_wdep,
+            hp_wdep=conv_f64(data["hp_wdep"]) if "hp_wdep" in data else None,
+            abflux_state=abflux_state,
+        )
+        extras = {
+            k: np.asarray(data[k], dtype=np.float64)
+            for k in extra_keys
+            if k in data
+        }
+    return state, extras
+
+
+def _load_state3d_npz(path: str | Path, *, to_device: bool = True) -> State3D:
+    """Load a full ``float64`` :class:`State3D` (preserving all optional leaves) from ``.npz``."""
+    state, _ = _load_state3d_with_extras_npz(path, to_device=to_device)
+    return state
+
+
+def _save_pytree_npz_atomic(
+    path: str | Path,
+    tree: Any,
+    *,
+    extra: Mapping[str, Any] | None = None,
+) -> Path:
+    """Atomically save a JAX/NumPy array or PyTree of arrays to ``.npz``."""
+    leaves = jax.tree_util.tree_leaves(tree)
+    payload: dict[str, np.ndarray] = {
+        "n_leaves": np.asarray(len(leaves), dtype=np.int64),
+    }
+    for i, leaf in enumerate(leaves):
+        if getattr(leaf, "dtype", None) == jax.dtypes.float0:
+            arr = np.zeros(leaf.shape, dtype=np.bool_)
+        else:
+            arr = np.asarray(jax.device_get(leaf))
+            if np.issubdtype(arr.dtype, np.floating):
+                arr = np.asarray(arr, dtype=np.float64)
+        payload[f"leaf_{i:04d}"] = arr
+    if extra:
+        for k, v in extra.items():
+            payload[k] = _as_host_f64(v)
+    return _atomic_save_npz(path, **payload)
+
+
+def _load_pytree_with_extras_npz(
+    path: str | Path,
+    template_tree: Any,
+    *,
+    to_device: bool = False,
+    extra_keys: Sequence[str] = (),
+) -> tuple[Any, dict[str, np.ndarray]]:
+    """Load a PyTree saved by :func:`_save_pytree_npz_atomic` matching ``template_tree``."""
+    ref_leaves, treedef = jax.tree_util.tree_flatten(template_tree)
+    with np.load(Path(path)) as data:
+        n_leaves = int(data["n_leaves"])
+        if n_leaves != len(ref_leaves):
+            raise ValueError(
+                f"Checkpoint PyTree leaf count mismatch in {path}: "
+                f"saved {n_leaves} != expected {len(ref_leaves)}."
+            )
+        loaded_leaves = []
+        for i in range(n_leaves):
+            arr = np.asarray(data[f"leaf_{i:04d}"])
+            loaded_leaves.append(jnp.asarray(arr) if to_device else arr)
+        extras = {
+            k: np.asarray(data[k], dtype=np.float64)
+            for k in extra_keys
+            if k in data
+        }
+    return jax.tree_util.tree_unflatten(treedef, loaded_leaves), extras
+
+
+def _validate_checkpoint_meta(
+    meta_path: Path,
+    expected_meta: Mapping[str, Any] | None,
+    *,
+    n_hours: int,
+    allow_mismatch: bool = False,
+    label: str = "checkpoint",
+    ignore_keys: Sequence[str] = (),
+) -> None:
+    """Validate ``checkpoint_meta.json`` against ``expected_meta`` and ``n_hours``."""
+    if not meta_path.is_file():
+        return
+    existing = json.loads(meta_path.read_text(encoding="utf-8"))
+    if not isinstance(existing, dict):
+        raise ValueError(f"Invalid checkpoint metadata format in {meta_path}: expected JSON object.")
+
+    mismatches: list[str] = []
+    if "n_hours" in existing and int(existing["n_hours"]) != int(n_hours):
+        mismatches.append(f"n_hours: checkpoint={existing['n_hours']!r} != current={n_hours!r}")
+
+    ignored = set(ignore_keys)
+    if expected_meta:
+        for key, cur_val in expected_meta.items():
+            if key == "n_hours" or key in ignored:
+                continue
+            if key in existing and existing[key] != cur_val:
+                mismatches.append(f"{key}: checkpoint={existing[key]!r} != current={cur_val!r}")
+
+    if mismatches:
+        msg = (
+            f"Checkpoint metadata mismatch in {meta_path} ({label}): "
+            + "; ".join(mismatches)
+        )
+        if allow_mismatch:
+            warnings.warn(msg, UserWarning, stacklevel=3)
+        else:
+            raise ValueError(msg)
+
+
+def _cleanup_stale_checkpoint_files(
+    ckpt_dir: Path,
+    *,
+    include_forward: bool,
+) -> None:
+    """Remove stale checkpoint ``.npz`` files before starting a fresh (non-resumed) run."""
+    patterns = [
+        "rev_state_bar_h*.npz",
+        "rev_state_bar_dot_h*.npz",
+        "rev_grad_h*.npz",
+        "rev_hvp_h*.npz",
+    ]
+    if include_forward:
+        patterns.extend(["fwd_state_h*.npz", "fwd_state_dot_h*.npz"])
+    for pat in patterns:
+        for p in ckpt_dir.glob(pat):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
+def run_hourly_adjoint(
+    hour_step_fn: Callable[..., HourlyStepOutput],
+    state0: State3D,
+    hour_inputs: Sequence[Any] | Callable[[int], Any],
+    n_hours: int,
+    *,
+    hour_static: Sequence[Any] | Callable[[int], Any] | None = None,
+    hour_loss_fn: Callable[[HourlyStepOutput, Any], jax.Array] | None = None,
+    hour_loss_aux: Sequence[Any] | Callable[[int], Any] | None = None,
+    terminal_loss_fn: Callable[[State3D], jax.Array] | None = None,
+    jit_hour: bool = True,
+    offload_to_host: bool = True,
+    keep_outputs: bool = False,
+    init_wdep: bool | None = None,
+    checkpoint_dir: str | Path | None = None,
+    reuse_forward_dir: str | Path | None = None,
+    reverse_checkpoint_every: int = 1,
+    resume: bool = False,
+    checkpoint_meta: Mapping[str, Any] | None = None,
+    allow_checkpoint_mismatch: bool = False,
+) -> HourlyAdjointResult:
+    """Compute exact multi-hour reverse adjoint gradients with host-CPU or disk checkpointing.
+
+    Streams `n_hours` forward one hour at a time—staging hourly boundary `State3D`
+    snapshots in host CPU RAM (default) or atomically to `checkpoint_dir` on disk—and
+    then sweeps `h = n_hours - 1 .. 0` calling the JIT-compiled single-hour reverse
+    pullback so GPU VRAM stays constant at 1 hour regardless of total horizon length.
+
+    Args:
+        hour_step_fn: Callable `(state_h: State3D, hour_input_h) -> HourlyStepOutput`
+            (when `hour_static is None`) or
+            `(state_h: State3D, hour_input_h, static_h) -> HourlyStepOutput`
+            (when `hour_static` is provided).
+        state0: Initial 3D prognostic state `State3D`.
+        hour_inputs: Sequence of length `n_hours` or loader callable `h -> inp_h`
+            supplying each hour's differentiable control PyTree (e.g., emissions
+            or emission scale factors).
+        n_hours: Number of hours `>= 1` to integrate.
+        hour_static: Optional sequence or loader callable `h -> static_h`
+            supplying non-differentiated per-hour data (e.g., full `Met3D` from
+            `HourlyBundleLoader.load_hour`). Separating static meteorology from
+            differentiable controls avoids wasting VRAM/RAM on unused cotangents.
+        hour_loss_fn: Optional per-hour scalar loss `(out_h: HourlyStepOutput, aux_h) -> ()`.
+        hour_loss_aux: Optional per-hour auxiliary data (sequence or `h -> aux_h`).
+            Defaults to scalar `jnp.int32(h)` so JIT compiles once across all hours.
+        terminal_loss_fn: Optional terminal scalar loss `(state_final: State3D) -> ()`.
+        jit_hour: If `True` (default), JIT-compile the forward and backward single-hour
+            kernels once and reuse across all `n_hours`.
+        offload_to_host: If `True` (default), offload hourly `State3D` checkpoints and
+            returned `hour_grads` to host CPU RAM.
+        keep_outputs: If `True`, retain host-offloaded `HourlyStepOutput` for each hour
+            (ignored and returned as `None` when the forward sweep is skipped via
+            `reuse_forward_dir` or `resume=True`).
+        init_wdep: Optional explicit wet-deposition initialization override (`True`/`False`).
+        checkpoint_dir: Optional directory for atomic `float64` disk checkpointing of
+            hourly boundary states (`fwd_state_h{h:04d}.npz`, `h = 0..n_hours`),
+            per-hour gradients (`rev_grad_h{h:04d}.npz`), and reverse carry states
+            (`rev_state_bar_h{h:04d}.npz` with `loss_accum`).
+        reuse_forward_dir: Optional directory containing precomputed
+            `fwd_state_h0000.npz .. fwd_state_h{n_hours:04d}.npz` (and optional
+            `checkpoint_meta.json`). When set, skips the forward sweep completely and
+            computes exact per-hour `loss_h` during the reverse sweep at zero extra cost.
+        reverse_checkpoint_every: Write reverse carry checkpoints every `K >= 1` reverse
+            hours (and always at `h = 0`) when `checkpoint_dir` is set (default `1`).
+        resume: If `True` (requires `checkpoint_dir`), resume forward and/or reverse
+            sweeps from existing atomic checkpoints in `checkpoint_dir`.
+        checkpoint_meta: Optional metadata mapping written to `checkpoint_meta.json` on
+            creation and validated on `reuse_forward_dir` / `resume=True`.
+        allow_checkpoint_mismatch: If `True`, warn instead of raising `ValueError` when
+            `checkpoint_meta.json` mismatches current settings.
+
+    Returns:
+        :class:`HourlyAdjointResult` with `loss`, `state0_grad`, `hour_grads` (ordered
+        `0 .. n_hours - 1`), `state_final`, and optional `outputs`.
+    """
+    n_h = int(n_hours)
+    if n_h < 1:
+        raise ValueError(f"n_hours must be >= 1, got {n_hours}")
+    if hour_loss_fn is None and terminal_loss_fn is None:
+        raise ValueError("Provide at least one of `hour_loss_fn` or `terminal_loss_fn`.")
+    rev_ckpt_every = int(reverse_checkpoint_every)
+    if rev_ckpt_every < 1:
+        raise ValueError(f"reverse_checkpoint_every must be >= 1, got {reverse_checkpoint_every}")
+
+    ckpt_path = Path(checkpoint_dir) if checkpoint_dir is not None else None
+    reuse_path = Path(reuse_forward_dir) if reuse_forward_dir is not None else None
+    if resume and ckpt_path is None:
+        raise ValueError("resume=True requires checkpoint_dir to be provided.")
+
+    has_static = hour_static is not None
+
+    def _call_hour(s_in: State3D, u_in: Any, static_in: Any) -> HourlyStepOutput:
+        return hour_step_fn(s_in, u_in, static_in) if has_static else hour_step_fn(s_in, u_in)
+
+    def _fwd_hour(
+        s_in: State3D, u_in: Any, static_in: Any, aux_in: Any
+    ) -> tuple[HourlyStepOutput, jax.Array]:
+        out = _call_hour(s_in, u_in, static_in)
+        lh = (
+            jnp.asarray(hour_loss_fn(out, aux_in), dtype=jnp.float64)
+            if hour_loss_fn is not None
+            else jnp.asarray(0.0, dtype=jnp.float64)
+        )
+        return out, lh
+
+    def _bwd_hour(
+        s_in: State3D, u_in: Any, static_in: Any, aux_in: Any, sb_out: State3D
+    ) -> tuple[State3D, Any, jax.Array]:
+        def _aug_loss(s: State3D, u: Any) -> tuple[jax.Array, jax.Array]:
+            out = _call_hour(s, u, static_in)
+            lh = (
+                jnp.asarray(hour_loss_fn(out, aux_in), dtype=jnp.float64)
+                if hour_loss_fn is not None
+                else jnp.asarray(0.0, dtype=jnp.float64)
+            )
+            return lh + _float_vdot(out.state_end, sb_out), lh
+
+        (_, lh_val), (s_bar, u_bar) = jax.value_and_grad(
+            _aug_loss, argnums=(0, 1), has_aux=True, allow_int=True
+        )(s_in, u_in)
+        return (
+            _replace_float0_with_zeros(s_in, s_bar),
+            _replace_float0_with_zeros(u_in, u_bar),
+            lh_val,
+        )
+
+    fwd_exec = jax.jit(_fwd_hour) if jit_hour else _fwd_hour
+    bwd_exec = jax.jit(_bwd_hour) if jit_hour else _bwd_hour
+
+    # Validate / initialize checkpoint metadata
+    meta_payload = dict(checkpoint_meta or {})
+    meta_payload["n_hours"] = n_h
+    if reuse_path is not None:
+        _validate_checkpoint_meta(
+            reuse_path / "checkpoint_meta.json",
+            meta_payload,
+            n_hours=n_h,
+            allow_mismatch=allow_checkpoint_mismatch,
+            label="reuse_forward_dir",
+            ignore_keys=("volinorg_stop_grad_coarse_rev",),
+        )
+        missing_fwd = [
+            str(reuse_path / f"fwd_state_h{h:04d}.npz")
+            for h in range(n_h + 1)
+            if not (reuse_path / f"fwd_state_h{h:04d}.npz").is_file()
+        ]
+        if missing_fwd:
+            raise FileNotFoundError(
+                f"reuse_forward_dir={reuse_path} is missing {len(missing_fwd)} forward "
+                f"checkpoint(s), e.g. {missing_fwd[0]}."
+            )
+
+    if ckpt_path is not None:
+        ckpt_path.mkdir(parents=True, exist_ok=True)
+        ckpt_meta_file = ckpt_path / "checkpoint_meta.json"
+        if resume and ckpt_meta_file.is_file():
+            _validate_checkpoint_meta(
+                ckpt_meta_file,
+                meta_payload,
+                n_hours=n_h,
+                allow_mismatch=allow_checkpoint_mismatch,
+                label="checkpoint_dir",
+            )
+        else:
+            if not resume:
+                _cleanup_stale_checkpoint_files(
+                    ckpt_path, include_forward=(reuse_path is None)
+                )
+            _atomic_write_json(ckpt_meta_file, meta_payload)
+
+    fwd_read_dir: Path | None = reuse_path if reuse_path is not None else ckpt_path
+    use_disk_fwd = fwd_read_dir is not None
+
+    # 1. Forward sweep (in-memory, streamed to disk, resumed on disk, or skipped via reuse_forward_dir)
+    saved_states: list[Any] = []
+    outputs: list[HourlyStepOutput] | None = [] if (keep_outputs and reuse_path is None) else None
+    fwd_ran_full = False
+    fwd_total_loss = jnp.asarray(0.0, dtype=jnp.float64)
+
+    if reuse_path is not None:
+        # Skip forward completely: load state_final from fwd_state_h{n_h:04d}.npz
+        state_final = _load_state3d_npz(reuse_path / f"fwd_state_h{n_h:04d}.npz", to_device=True)
+    elif ckpt_path is not None:
+        # Determine how many contiguous forward checkpoints already exist when resuming
+        fwd_start_h = 0
+        if resume:
+            while fwd_start_h <= n_h and (ckpt_path / f"fwd_state_h{fwd_start_h:04d}.npz").is_file():
+                fwd_start_h += 1
+            # fwd_start_h is now the count of existing states 0..k-1; last completed state index is fwd_start_h - 1
+            if fwd_start_h == n_h + 1:
+                state_final = _load_state3d_npz(
+                    ckpt_path / f"fwd_state_h{n_h:04d}.npz", to_device=True
+                )
+                outputs = None
+            else:
+                if fwd_start_h > 0:
+                    start_idx = fwd_start_h - 1
+                    state_cur = _load_state3d_npz(
+                        ckpt_path / f"fwd_state_h{start_idx:04d}.npz", to_device=True
+                    )
+                    outputs = None
+                else:
+                    start_idx = 0
+                    state_cur = _normalize_state3d(state0, init_wdep=(init_wdep is True))
+                for h in range(start_idx, n_h):
+                    inp_h = _fetch_hour_item(hour_inputs, h)
+                    static_h = _fetch_hour_item(hour_static, h) if has_static else None
+                    if (
+                        h == 0
+                        and init_wdep is None
+                        and state_cur.wdep is None
+                        and _tree_has_cloud_met(static_h)
+                    ):
+                        state_cur = _normalize_state3d(state_cur, init_wdep=True)
+                    if h == 0 and not (ckpt_path / "fwd_state_h0000.npz").is_file():
+                        _save_state3d_npz_atomic(ckpt_path / "fwd_state_h0000.npz", state_cur)
+                    aux_h = (
+                        _fetch_hour_item(hour_loss_aux, h)
+                        if hour_loss_aux is not None
+                        else jnp.asarray(h, dtype=jnp.int32)
+                    )
+                    out_h, loss_h = fwd_exec(state_cur, inp_h, static_h, aux_h)
+                    if start_idx == 0:
+                        fwd_total_loss = fwd_total_loss + loss_h
+                    state_cur = out_h.state_end
+                    _save_state3d_npz_atomic(
+                        ckpt_path / f"fwd_state_h{h + 1:04d}.npz", state_cur
+                    )
+                    if outputs is not None:
+                        outputs.append(_to_host_tree(out_h) if offload_to_host else out_h)
+                state_final = state_cur
+                fwd_ran_full = start_idx == 0
+        else:
+            state_cur = _normalize_state3d(state0, init_wdep=(init_wdep is True))
+            for h in range(n_h):
+                inp_h = _fetch_hour_item(hour_inputs, h)
+                static_h = _fetch_hour_item(hour_static, h) if has_static else None
+                if (
+                    h == 0
+                    and init_wdep is None
+                    and state_cur.wdep is None
+                    and _tree_has_cloud_met(static_h)
+                ):
+                    state_cur = _normalize_state3d(state_cur, init_wdep=True)
+                if h == 0:
+                    _save_state3d_npz_atomic(ckpt_path / "fwd_state_h0000.npz", state_cur)
+                aux_h = (
+                    _fetch_hour_item(hour_loss_aux, h)
+                    if hour_loss_aux is not None
+                    else jnp.asarray(h, dtype=jnp.int32)
+                )
+                out_h, loss_h = fwd_exec(state_cur, inp_h, static_h, aux_h)
+                fwd_total_loss = fwd_total_loss + loss_h
+                state_cur = out_h.state_end
+                _save_state3d_npz_atomic(ckpt_path / f"fwd_state_h{h + 1:04d}.npz", state_cur)
+                if outputs is not None:
+                    outputs.append(_to_host_tree(out_h) if offload_to_host else out_h)
+            state_final = state_cur
+            fwd_ran_full = True
+    else:
+        state_cur = _normalize_state3d(state0, init_wdep=(init_wdep is True))
+        for h in range(n_h):
+            inp_h = _fetch_hour_item(hour_inputs, h)
+            static_h = _fetch_hour_item(hour_static, h) if has_static else None
+            if h == 0 and init_wdep is None and state_cur.wdep is None and _tree_has_cloud_met(static_h):
+                # Auto-initialize zero wetdep before hour 0 so state_cur keeps a
+                # constant PyTree structure across hours 0..n_h-1 (single JIT compile).
+                state_cur = _normalize_state3d(state_cur, init_wdep=True)
+            saved_states.append(_to_host_tree(state_cur) if offload_to_host else state_cur)
+            aux_h = (
+                _fetch_hour_item(hour_loss_aux, h)
+                if hour_loss_aux is not None
+                else jnp.asarray(h, dtype=jnp.int32)
+            )
+            out_h, loss_h = fwd_exec(state_cur, inp_h, static_h, aux_h)
+            fwd_total_loss = fwd_total_loss + loss_h
+            state_cur = out_h.state_end
+            if outputs is not None:
+                outputs.append(_to_host_tree(out_h) if offload_to_host else out_h)
+        state_final = state_cur
+        fwd_ran_full = True
+
+    # 2. Terminal boundary cotangent (or resume from saved reverse checkpoint)
+    hour_grads: list[Any] = [None] * n_h
+    hour_losses: list[jax.Array | None] = [None] * n_h
+    rev_start_h = n_h - 1
+    resumed_rev = False
+
+    if resume and ckpt_path is not None:
+        # Find earliest completed reverse hour h in 0..n_h-1 with valid carry + all grads h..n_h-1
+        resumed_h: int | None = None
+        for cand_h in range(n_h):
+            bar_file = ckpt_path / f"rev_state_bar_h{cand_h:04d}.npz"
+            if bar_file.is_file() and all(
+                (ckpt_path / f"rev_grad_h{j:04d}.npz").is_file() for j in range(cand_h, n_h)
+            ):
+                resumed_h = cand_h
+                break
+
+        if resumed_h is not None:
+            state_bar, bar_extras = _load_state3d_with_extras_npz(
+                ckpt_path / f"rev_state_bar_h{resumed_h:04d}.npz",
+                to_device=True,
+                extra_keys=("loss_accum", "term_loss"),
+            )
+            loss_accum = jnp.asarray(
+                bar_extras.get("loss_accum", np.asarray(0.0, dtype=np.float64)),
+                dtype=jnp.float64,
+            )
+            val_term = jnp.asarray(
+                bar_extras.get("term_loss", np.asarray(0.0, dtype=np.float64)),
+                dtype=jnp.float64,
+            )
+            for j in range(resumed_h, n_h):
+                template_u = _fetch_hour_item(hour_inputs, j)
+                g_j, g_extras = _load_pytree_with_extras_npz(
+                    ckpt_path / f"rev_grad_h{j:04d}.npz",
+                    template_u,
+                    to_device=(not offload_to_host),
+                    extra_keys=("loss_h",),
+                )
+                hour_grads[j] = g_j
+                if "loss_h" in g_extras:
+                    hour_losses[j] = jnp.asarray(g_extras["loss_h"], dtype=jnp.float64)
+            rev_start_h = resumed_h - 1
+            resumed_rev = True
+
+    if not resumed_rev:
+        if terminal_loss_fn is not None:
+            val_term_raw, state_bar_raw = jax.value_and_grad(terminal_loss_fn, allow_int=True)(
+                state_final
+            )
+            val_term = jnp.asarray(val_term_raw, dtype=jnp.float64)
+            state_bar = _replace_float0_with_zeros(state_final, state_bar_raw)
+        else:
+            val_term = jnp.asarray(0.0, dtype=jnp.float64)
+            state_bar = _zeros_like_tree(state_final)
+        loss_accum = val_term
+
+    # 3. Reverse sweep h = rev_start_h .. 0
+    pending_rev_hours: list[int] = []
+    for h in range(rev_start_h, -1, -1):
+        if use_disk_fwd:
+            assert fwd_read_dir is not None
+            s_h = _load_state3d_npz(fwd_read_dir / f"fwd_state_h{h:04d}.npz", to_device=True)
+        else:
+            s_h = _from_host_tree(saved_states[h]) if offload_to_host else saved_states[h]
+        inp_h = _fetch_hour_item(hour_inputs, h)
+        static_h = _fetch_hour_item(hour_static, h) if has_static else None
+        aux_h = (
+            _fetch_hour_item(hour_loss_aux, h)
+            if hour_loss_aux is not None
+            else jnp.asarray(h, dtype=jnp.int32)
+        )
+        state_bar, u_bar_h, lh_val = bwd_exec(s_h, inp_h, static_h, aux_h, state_bar)
+        hour_grads[h] = _to_host_tree(u_bar_h) if offload_to_host else u_bar_h
+        hour_losses[h] = lh_val
+        loss_accum = loss_accum + lh_val
+
+        if ckpt_path is not None:
+            pending_rev_hours.append(h)
+            rev_done = n_h - h
+            if (rev_done % rev_ckpt_every == 0) or (h == 0):
+                for j in pending_rev_hours:
+                    _save_pytree_npz_atomic(
+                        ckpt_path / f"rev_grad_h{j:04d}.npz",
+                        hour_grads[j],
+                        extra={"loss_h": hour_losses[j]},
+                    )
+                pending_rev_hours.clear()
+                _save_state3d_npz_atomic(
+                    ckpt_path / f"rev_state_bar_h{h:04d}.npz",
+                    state_bar,
+                    extra={"loss_accum": loss_accum, "term_loss": val_term},
+                )
+
+    if fwd_ran_full and not resumed_rev:
+        total_loss = fwd_total_loss + val_term
+    elif all(lh is not None for lh in hour_losses):
+        total_loss = jnp.asarray(0.0, dtype=jnp.float64)
+        for lh in hour_losses:
+            assert lh is not None
+            total_loss = total_loss + lh
+        total_loss = total_loss + val_term
+    else:
+        total_loss = loss_accum
+
+    return HourlyAdjointResult(
+        loss=total_loss,
+        state0_grad=state_bar,
+        hour_grads=hour_grads,
+        state_final=state_final,
+        outputs=outputs,
+    )
+
+
+def run_hourly_hvp(
+    hour_step_fn: Callable[..., HourlyStepOutput],
+    state0: State3D,
+    state0_dot: State3D,
+    hour_inputs: Sequence[Any] | Callable[[int], Any],
+    hour_input_dots: Sequence[Any] | Callable[[int], Any],
+    n_hours: int,
+    *,
+    hour_static: Sequence[Any] | Callable[[int], Any] | None = None,
+    hour_loss_fn: Callable[[HourlyStepOutput, Any], jax.Array] | None = None,
+    hour_loss_aux: Sequence[Any] | Callable[[int], Any] | None = None,
+    terminal_loss_fn: Callable[[State3D], jax.Array] | None = None,
+    jit_hour: bool = True,
+    offload_to_host: bool = True,
+    keep_outputs: bool = False,
+    init_wdep: bool | None = None,
+    checkpoint_dir: str | Path | None = None,
+    reverse_checkpoint_every: int = 1,
+    resume: bool = False,
+    checkpoint_meta: Mapping[str, Any] | None = None,
+    allow_checkpoint_mismatch: bool = False,
+) -> HourlyHVPResult:
+    """Compute exact multi-hour 2nd-order HVP (`jvp(grad)`) with host-CPU or disk checkpointing.
+
+    Mirrors :func:`run_hourly_adjoint` using forward-over-reverse AD:
+    1. Forward pass streams `jax.jvp(hour_step_fn)` one hour at a time, staging
+       `(state_h, state_dot_h)` on host CPU RAM (default) or atomically to
+       `checkpoint_dir` (`fwd_state_h{h:04d}.npz` + `fwd_state_dot_h{h:04d}.npz`).
+    2. Reverse pass sweeps `h = n_hours - 1 .. 0`, applying `jax.jvp` to the
+       single-hour reverse pullback to accumulate both exact 1st-order gradients
+       and exact 2nd-order Hessian-vector products with constant 1-hour GPU VRAM.
+
+    Note: Because the HVP forward tangent trajectory depends on `(state0_dot,
+    hour_input_dots)`, primal-only forward checkpoints cannot be reused; resume
+    operates only within an HVP run's own `checkpoint_dir`.
+
+    Args:
+        hour_step_fn: Callable `(state_h: State3D, hour_input_h) -> HourlyStepOutput`
+            (when `hour_static is None`) or
+            `(state_h: State3D, hour_input_h, static_h) -> HourlyStepOutput`
+            (when `hour_static` is provided).
+        state0: Initial 3D prognostic state `State3D`.
+        state0_dot: Initial state tangent direction matching `state0` PyTree structure.
+        hour_inputs: Sequence or callable `h -> inp_h` supplying each hour's primal controls.
+        hour_input_dots: Sequence or callable `h -> inp_dot_h` supplying each hour's tangent.
+        n_hours: Number of hours `>= 1` to integrate.
+        hour_static: Optional sequence or loader callable `h -> static_h` supplying
+            non-differentiated per-hour data (e.g., `Met3D`).
+        hour_loss_fn: Optional per-hour scalar loss `(out_h: HourlyStepOutput, aux_h) -> ()`.
+        hour_loss_aux: Optional per-hour auxiliary data (sequence or `h -> aux_h`).
+        terminal_loss_fn: Optional terminal scalar loss `(state_final: State3D) -> ()`.
+        jit_hour: If `True` (default), JIT-compile the forward-JVP and backward-HVP
+            single-hour kernels once and reuse across all `n_hours`.
+        offload_to_host: If `True` (default), offload hourly `(state_h, state_dot_h)`
+            checkpoints and returned per-hour gradients/HVPs to host CPU RAM.
+        keep_outputs: If `True`, retain host-offloaded `HourlyStepOutput` for each hour
+            (returned as `None` when the forward sweep is resumed/skipped).
+        init_wdep: Optional explicit wet-deposition initialization override (`True`/`False`).
+        checkpoint_dir: Optional directory for atomic `float64` disk checkpointing of
+            forward `(fwd_state_h*.npz, fwd_state_dot_h*.npz)` and reverse
+            `(rev_grad_h*.npz, rev_hvp_h*.npz, rev_state_bar_h*.npz, rev_state_bar_dot_h*.npz)`.
+        reverse_checkpoint_every: Write reverse carry checkpoints every `K >= 1` reverse
+            hours (and always at `h = 0`) when `checkpoint_dir` is set (default `1`).
+        resume: If `True` (requires `checkpoint_dir`), resume forward and/or reverse
+            sweeps from existing atomic checkpoints in `checkpoint_dir`.
+        checkpoint_meta: Optional metadata mapping written to `checkpoint_meta.json` on
+            creation and validated on `resume=True`.
+        allow_checkpoint_mismatch: If `True`, warn instead of raising `ValueError` when
+            `checkpoint_meta.json` mismatches current settings.
+
+    Returns:
+        :class:`HourlyHVPResult` containing `loss`, `loss_dot`, `state0_grad`,
+        `hour_grads`, `state0_hvp`, `hour_hvps`, `state_final`, `state_final_dot`,
+        and optional `outputs`.
+    """
+    n_h = int(n_hours)
+    if n_h < 1:
+        raise ValueError(f"n_hours must be >= 1, got {n_hours}")
+    if hour_loss_fn is None and terminal_loss_fn is None:
+        raise ValueError("Provide at least one of `hour_loss_fn` or `terminal_loss_fn`.")
+    rev_ckpt_every = int(reverse_checkpoint_every)
+    if rev_ckpt_every < 1:
+        raise ValueError(f"reverse_checkpoint_every must be >= 1, got {reverse_checkpoint_every}")
+
+    ckpt_path = Path(checkpoint_dir) if checkpoint_dir is not None else None
+    if resume and ckpt_path is None:
+        raise ValueError("resume=True requires checkpoint_dir to be provided.")
+
+    has_static = hour_static is not None
+
+    def _call_hour(s_in: State3D, u_in: Any, static_in: Any) -> HourlyStepOutput:
+        return hour_step_fn(s_in, u_in, static_in) if has_static else hour_step_fn(s_in, u_in)
+
+    def _fwd_hour_jvp(
+        s_in: State3D,
+        u_in: Any,
+        static_in: Any,
+        aux_in: Any,
+        s_dot_in: State3D,
+        u_dot_in: Any,
+    ):
+        def _fwd(s: State3D, u: Any) -> tuple[HourlyStepOutput, jax.Array]:
+            out = _call_hour(s, u, static_in)
+            lh = (
+                jnp.asarray(hour_loss_fn(out, aux_in), dtype=jnp.float64)
+                if hour_loss_fn is not None
+                else jnp.asarray(0.0, dtype=jnp.float64)
+            )
+            return out, lh
+
+        (out_h, loss_h), (out_dot_h, loss_dot_h) = jax.jvp(
+            _fwd,
+            (s_in, u_in),
+            (_sanitize_tangent_tree(s_in, s_dot_in), _sanitize_tangent_tree(u_in, u_dot_in)),
+        )
+        s_next_dot = _replace_float0_with_zeros(out_h.state_end, out_dot_h.state_end)
+        return out_h, loss_h, s_next_dot, loss_dot_h
+
+    def _bwd_hour_hvp(
+        s_in: State3D,
+        u_in: Any,
+        static_in: Any,
+        aux_in: Any,
+        sb_out: State3D,
+        s_dot_in: State3D,
+        u_dot_in: Any,
+        sb_dot_out: State3D,
+    ):
+        def _bwd(s: State3D, u: Any, sb: State3D) -> tuple[State3D, Any, jax.Array]:
+            def _aug_loss(s_a: State3D, u_a: Any) -> tuple[jax.Array, jax.Array]:
+                out = _call_hour(s_a, u_a, static_in)
+                lh = (
+                    jnp.asarray(hour_loss_fn(out, aux_in), dtype=jnp.float64)
+                    if hour_loss_fn is not None
+                    else jnp.asarray(0.0, dtype=jnp.float64)
+                )
+                return lh + _float_vdot(out.state_end, sb), lh
+
+            (_, lh_val), (s_bar, u_bar) = jax.value_and_grad(
+                _aug_loss, argnums=(0, 1), has_aux=True, allow_int=True
+            )(s, u)
+            return (
+                _replace_float0_with_zeros(s, s_bar),
+                _replace_float0_with_zeros(u, u_bar),
+                lh_val,
+            )
+
+        (s_bar, u_bar, lh_val), (s_hvp_raw, u_hvp_raw, lh_dot_val) = jax.jvp(
+            _bwd,
+            (s_in, u_in, sb_out),
+            (
+                _sanitize_tangent_tree(s_in, s_dot_in),
+                _sanitize_tangent_tree(u_in, u_dot_in),
+                _sanitize_tangent_tree(sb_out, sb_dot_out),
+            ),
+        )
+        return (
+            s_bar,
+            u_bar,
+            _replace_float0_with_zeros(s_in, s_hvp_raw),
+            _replace_float0_with_zeros(u_in, u_hvp_raw),
+            lh_val,
+            lh_dot_val,
+        )
+
+    fwd_jvp_exec = jax.jit(_fwd_hour_jvp) if jit_hour else _fwd_hour_jvp
+    bwd_hvp_exec = jax.jit(_bwd_hour_hvp) if jit_hour else _bwd_hour_hvp
+
+    # Validate / initialize checkpoint metadata
+    meta_payload = dict(checkpoint_meta or {})
+    meta_payload["n_hours"] = n_h
+    if ckpt_path is not None:
+        ckpt_path.mkdir(parents=True, exist_ok=True)
+        ckpt_meta_file = ckpt_path / "checkpoint_meta.json"
+        if resume and ckpt_meta_file.is_file():
+            _validate_checkpoint_meta(
+                ckpt_meta_file,
+                meta_payload,
+                n_hours=n_h,
+                allow_mismatch=allow_checkpoint_mismatch,
+                label="checkpoint_dir",
+            )
+        else:
+            if not resume:
+                _cleanup_stale_checkpoint_files(ckpt_path, include_forward=True)
+            _atomic_write_json(ckpt_meta_file, meta_payload)
+
+    # 1. Forward tangent sweep (host RAM or disk checkpoints)
+    saved_states: list[Any] = []
+    saved_state_dots: list[Any] = []
+    outputs: list[HourlyStepOutput] | None = [] if keep_outputs else None
+    fwd_total_loss = jnp.asarray(0.0, dtype=jnp.float64)
+    fwd_total_loss_dot = jnp.asarray(0.0, dtype=jnp.float64)
+    fwd_ran_full = False
+
+    if ckpt_path is not None:
+        fwd_existing = 0
+        if resume:
+            while (
+                fwd_existing <= n_h
+                and (ckpt_path / f"fwd_state_h{fwd_existing:04d}.npz").is_file()
+                and (ckpt_path / f"fwd_state_dot_h{fwd_existing:04d}.npz").is_file()
+            ):
+                fwd_existing += 1
+
+        if resume and fwd_existing == n_h + 1:
+            state_final = _load_state3d_npz(
+                ckpt_path / f"fwd_state_h{n_h:04d}.npz", to_device=True
+            )
+            state_final_dot = _load_state3d_npz(
+                ckpt_path / f"fwd_state_dot_h{n_h:04d}.npz", to_device=True
+            )
+            outputs = None
+        else:
+            if resume and fwd_existing > 0:
+                start_idx = fwd_existing - 1
+                state_cur = _load_state3d_npz(
+                    ckpt_path / f"fwd_state_h{start_idx:04d}.npz", to_device=True
+                )
+                state_dot_cur = _load_state3d_npz(
+                    ckpt_path / f"fwd_state_dot_h{start_idx:04d}.npz", to_device=True
+                )
+                outputs = None
+            else:
+                start_idx = 0
+                state_cur = _normalize_state3d(state0, init_wdep=(init_wdep is True))
+                state_dot_cur = _replace_float0_with_zeros(
+                    state_cur, _normalize_state3d(state0_dot, init_wdep=(init_wdep is True))
+                )
+
+            for h in range(start_idx, n_h):
+                inp_h = _fetch_hour_item(hour_inputs, h)
+                inp_dot_h = _fetch_hour_item(hour_input_dots, h)
+                static_h = _fetch_hour_item(hour_static, h) if has_static else None
+                if (
+                    h == 0
+                    and init_wdep is None
+                    and state_cur.wdep is None
+                    and _tree_has_cloud_met(static_h)
+                ):
+                    state_cur = _normalize_state3d(state_cur, init_wdep=True)
+                    state_dot_cur = _replace_float0_with_zeros(
+                        state_cur, _normalize_state3d(state_dot_cur, init_wdep=True)
+                    )
+                if h == 0 and (
+                    not (ckpt_path / "fwd_state_h0000.npz").is_file()
+                    or not (ckpt_path / "fwd_state_dot_h0000.npz").is_file()
+                ):
+                    _save_state3d_npz_atomic(ckpt_path / "fwd_state_h0000.npz", state_cur)
+                    _save_state3d_npz_atomic(ckpt_path / "fwd_state_dot_h0000.npz", state_dot_cur)
+                aux_h = (
+                    _fetch_hour_item(hour_loss_aux, h)
+                    if hour_loss_aux is not None
+                    else jnp.asarray(h, dtype=jnp.int32)
+                )
+                out_h, loss_h, state_dot_cur, loss_dot_h = fwd_jvp_exec(
+                    state_cur, inp_h, static_h, aux_h, state_dot_cur, inp_dot_h
+                )
+                if start_idx == 0:
+                    fwd_total_loss = fwd_total_loss + loss_h
+                    fwd_total_loss_dot = fwd_total_loss_dot + loss_dot_h
+                state_cur = out_h.state_end
+                _save_state3d_npz_atomic(ckpt_path / f"fwd_state_h{h + 1:04d}.npz", state_cur)
+                _save_state3d_npz_atomic(
+                    ckpt_path / f"fwd_state_dot_h{h + 1:04d}.npz", state_dot_cur
+                )
+                if outputs is not None:
+                    outputs.append(_to_host_tree(out_h) if offload_to_host else out_h)
+            state_final = state_cur
+            state_final_dot = state_dot_cur
+            fwd_ran_full = start_idx == 0
+    else:
+        state_cur = _normalize_state3d(state0, init_wdep=(init_wdep is True))
+        state_dot_cur = _replace_float0_with_zeros(
+            state_cur, _normalize_state3d(state0_dot, init_wdep=(init_wdep is True))
+        )
+        for h in range(n_h):
+            inp_h = _fetch_hour_item(hour_inputs, h)
+            inp_dot_h = _fetch_hour_item(hour_input_dots, h)
+            static_h = _fetch_hour_item(hour_static, h) if has_static else None
+            if h == 0 and init_wdep is None and state_cur.wdep is None and _tree_has_cloud_met(static_h):
+                # Auto-initialize zero wetdep on primal & tangent before hour 0 (single JIT compile).
+                state_cur = _normalize_state3d(state_cur, init_wdep=True)
+                state_dot_cur = _replace_float0_with_zeros(
+                    state_cur, _normalize_state3d(state_dot_cur, init_wdep=True)
+                )
+            saved_states.append(_to_host_tree(state_cur) if offload_to_host else state_cur)
+            saved_state_dots.append(_to_host_tree(state_dot_cur) if offload_to_host else state_dot_cur)
+            aux_h = (
+                _fetch_hour_item(hour_loss_aux, h)
+                if hour_loss_aux is not None
+                else jnp.asarray(h, dtype=jnp.int32)
+            )
+            out_h, loss_h, state_dot_cur, loss_dot_h = fwd_jvp_exec(
+                state_cur, inp_h, static_h, aux_h, state_dot_cur, inp_dot_h
+            )
+            fwd_total_loss = fwd_total_loss + loss_h
+            fwd_total_loss_dot = fwd_total_loss_dot + loss_dot_h
+            state_cur = out_h.state_end
+            if outputs is not None:
+                outputs.append(_to_host_tree(out_h) if offload_to_host else out_h)
+        state_final = state_cur
+        state_final_dot = state_dot_cur
+        fwd_ran_full = True
+
+    # 2. Terminal boundary cotangent + tangent cotangent (or resume from reverse checkpoint)
+    hour_grads: list[Any] = [None] * n_h
+    hour_hvps: list[Any] = [None] * n_h
+    hour_losses: list[jax.Array | None] = [None] * n_h
+    hour_loss_dots: list[jax.Array | None] = [None] * n_h
+    rev_start_h = n_h - 1
+    resumed_rev = False
+
+    if resume and ckpt_path is not None:
+        resumed_h: int | None = None
+        for cand_h in range(n_h):
+            bar_file = ckpt_path / f"rev_state_bar_h{cand_h:04d}.npz"
+            bar_dot_file = ckpt_path / f"rev_state_bar_dot_h{cand_h:04d}.npz"
+            if (
+                bar_file.is_file()
+                and bar_dot_file.is_file()
+                and all(
+                    (ckpt_path / f"rev_grad_h{j:04d}.npz").is_file()
+                    and (ckpt_path / f"rev_hvp_h{j:04d}.npz").is_file()
+                    for j in range(cand_h, n_h)
+                )
+            ):
+                resumed_h = cand_h
+                break
+
+        if resumed_h is not None:
+            state_bar, bar_extras = _load_state3d_with_extras_npz(
+                ckpt_path / f"rev_state_bar_h{resumed_h:04d}.npz",
+                to_device=True,
+                extra_keys=("loss_accum", "term_loss"),
+            )
+            state_bar_dot, bar_dot_extras = _load_state3d_with_extras_npz(
+                ckpt_path / f"rev_state_bar_dot_h{resumed_h:04d}.npz",
+                to_device=True,
+                extra_keys=("loss_dot_accum", "term_loss_dot"),
+            )
+            loss_accum = jnp.asarray(
+                bar_extras.get("loss_accum", np.asarray(0.0, dtype=np.float64)),
+                dtype=jnp.float64,
+            )
+            val_term = jnp.asarray(
+                bar_extras.get("term_loss", np.asarray(0.0, dtype=np.float64)),
+                dtype=jnp.float64,
+            )
+            loss_dot_accum = jnp.asarray(
+                bar_dot_extras.get("loss_dot_accum", np.asarray(0.0, dtype=np.float64)),
+                dtype=jnp.float64,
+            )
+            val_term_dot = jnp.asarray(
+                bar_dot_extras.get("term_loss_dot", np.asarray(0.0, dtype=np.float64)),
+                dtype=jnp.float64,
+            )
+            for j in range(resumed_h, n_h):
+                template_u = _fetch_hour_item(hour_inputs, j)
+                g_j, g_extras = _load_pytree_with_extras_npz(
+                    ckpt_path / f"rev_grad_h{j:04d}.npz",
+                    template_u,
+                    to_device=(not offload_to_host),
+                    extra_keys=("loss_h",),
+                )
+                hvp_j, hvp_extras = _load_pytree_with_extras_npz(
+                    ckpt_path / f"rev_hvp_h{j:04d}.npz",
+                    template_u,
+                    to_device=(not offload_to_host),
+                    extra_keys=("loss_dot_h",),
+                )
+                hour_grads[j] = g_j
+                hour_hvps[j] = hvp_j
+                if "loss_h" in g_extras:
+                    hour_losses[j] = jnp.asarray(g_extras["loss_h"], dtype=jnp.float64)
+                if "loss_dot_h" in hvp_extras:
+                    hour_loss_dots[j] = jnp.asarray(hvp_extras["loss_dot_h"], dtype=jnp.float64)
+            rev_start_h = resumed_h - 1
+            resumed_rev = True
+
+    if not resumed_rev:
+        if terminal_loss_fn is not None:
+            def _term_vg(st: State3D) -> tuple[jax.Array, State3D]:
+                v, g = jax.value_and_grad(terminal_loss_fn, allow_int=True)(st)
+                return jnp.asarray(v, dtype=jnp.float64), _replace_float0_with_zeros(st, g)
+
+            (val_term, state_bar), (val_term_dot, state_bar_dot_raw) = jax.jvp(
+                _term_vg,
+                (state_final,),
+                (_sanitize_tangent_tree(state_final, state_final_dot),),
+            )
+            val_term = jnp.asarray(val_term, dtype=jnp.float64)
+            val_term_dot = jnp.asarray(val_term_dot, dtype=jnp.float64)
+            state_bar_dot = _replace_float0_with_zeros(state_final, state_bar_dot_raw)
+        else:
+            val_term = jnp.asarray(0.0, dtype=jnp.float64)
+            val_term_dot = jnp.asarray(0.0, dtype=jnp.float64)
+            state_bar = _zeros_like_tree(state_final)
+            state_bar_dot = _zeros_like_tree(state_final)
+        loss_accum = val_term
+        loss_dot_accum = val_term_dot
+
+    # 3. Reverse HVP sweep h = rev_start_h .. 0
+    pending_rev_hours: list[int] = []
+    for h in range(rev_start_h, -1, -1):
+        if ckpt_path is not None:
+            s_h = _load_state3d_npz(ckpt_path / f"fwd_state_h{h:04d}.npz", to_device=True)
+            s_dot_h = _load_state3d_npz(ckpt_path / f"fwd_state_dot_h{h:04d}.npz", to_device=True)
+        else:
+            s_h = _from_host_tree(saved_states[h]) if offload_to_host else saved_states[h]
+            s_dot_h = _from_host_tree(saved_state_dots[h]) if offload_to_host else saved_state_dots[h]
+        inp_h = _fetch_hour_item(hour_inputs, h)
+        inp_dot_h = _fetch_hour_item(hour_input_dots, h)
+        static_h = _fetch_hour_item(hour_static, h) if has_static else None
+        aux_h = (
+            _fetch_hour_item(hour_loss_aux, h)
+            if hour_loss_aux is not None
+            else jnp.asarray(h, dtype=jnp.int32)
+        )
+        state_bar, u_bar_h, state_bar_dot, u_hvp_h, lh_val, lh_dot_val = bwd_hvp_exec(
+            s_h, inp_h, static_h, aux_h, state_bar, s_dot_h, inp_dot_h, state_bar_dot
+        )
+        hour_grads[h] = _to_host_tree(u_bar_h) if offload_to_host else u_bar_h
+        hour_hvps[h] = _to_host_tree(u_hvp_h) if offload_to_host else u_hvp_h
+        hour_losses[h] = lh_val
+        hour_loss_dots[h] = lh_dot_val
+        loss_accum = loss_accum + lh_val
+        loss_dot_accum = loss_dot_accum + lh_dot_val
+
+        if ckpt_path is not None:
+            pending_rev_hours.append(h)
+            rev_done = n_h - h
+            if (rev_done % rev_ckpt_every == 0) or (h == 0):
+                for j in pending_rev_hours:
+                    _save_pytree_npz_atomic(
+                        ckpt_path / f"rev_grad_h{j:04d}.npz",
+                        hour_grads[j],
+                        extra={"loss_h": hour_losses[j]},
+                    )
+                    _save_pytree_npz_atomic(
+                        ckpt_path / f"rev_hvp_h{j:04d}.npz",
+                        hour_hvps[j],
+                        extra={"loss_dot_h": hour_loss_dots[j]},
+                    )
+                pending_rev_hours.clear()
+                _save_state3d_npz_atomic(
+                    ckpt_path / f"rev_state_bar_h{h:04d}.npz",
+                    state_bar,
+                    extra={"loss_accum": loss_accum, "term_loss": val_term},
+                )
+                _save_state3d_npz_atomic(
+                    ckpt_path / f"rev_state_bar_dot_h{h:04d}.npz",
+                    state_bar_dot,
+                    extra={"loss_dot_accum": loss_dot_accum, "term_loss_dot": val_term_dot},
+                )
+
+    if fwd_ran_full and not resumed_rev:
+        total_loss = fwd_total_loss + val_term
+        total_loss_dot = fwd_total_loss_dot + val_term_dot
+    else:
+        if all(lh is not None for lh in hour_losses):
+            total_loss = jnp.asarray(0.0, dtype=jnp.float64)
+            for lh in hour_losses:
+                assert lh is not None
+                total_loss = total_loss + lh
+            total_loss = total_loss + val_term
+        else:
+            total_loss = loss_accum
+        if all(ld is not None for ld in hour_loss_dots):
+            total_loss_dot = jnp.asarray(0.0, dtype=jnp.float64)
+            for ld in hour_loss_dots:
+                assert ld is not None
+                total_loss_dot = total_loss_dot + ld
+            total_loss_dot = total_loss_dot + val_term_dot
+        else:
+            total_loss_dot = loss_dot_accum
+
+    return HourlyHVPResult(
+        loss=total_loss,
+        loss_dot=total_loss_dot,
+        state0_grad=state_bar,
+        hour_grads=hour_grads,
+        state0_hvp=state_bar_dot,
+        hour_hvps=hour_hvps,
+        state_final=state_final,
+        state_final_dot=state_final_dot,
+        outputs=outputs,
+    )

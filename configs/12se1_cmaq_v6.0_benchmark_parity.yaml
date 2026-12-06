@@ -1,0 +1,126 @@
+# =============================================================================
+# CMAQ-JAX Unified Case Configuration — EPA CMAQ v6.0 12SE1 48-Hour Benchmark
+# =============================================================================
+# Pass this single file to any stage script (both .yaml and .json are supported):
+#
+#   1. Preprocess (CPU): python scripts/preprocess_12se1.py --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
+#   2. Simulate   (GPU): python scripts/run_12se1_gpu.py    --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
+#   3. Evaluate   (CPU): python scripts/evaluate_12se1.py   --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
+#   4. Verify AD  (GPU): python scripts/verify_12se1_sensitivities.py --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
+#
+# Any CLI flag overrides the value in this file (defaults < config < CLI).
+# Each stage writes `<output_dir>/resolved_config.json` for reproducibility.
+# =============================================================================
+
+# Shared paths/dates automatically inherited by stages that accept those keys
+shared:
+  bundle_dir: ./data/bundle_12se1_48h
+  cache_dir: ./outputs/xla_cache
+  dates: ["2022-07-01", "2022-07-02"]
+
+# -----------------------------------------------------------------------------
+# Stage 1: Offline CPU Preprocessing (EPA I/O API NetCDF -> hourly .npz bundle)
+# -----------------------------------------------------------------------------
+preprocess:
+  input_dir: ./data/12se1_raw/CMAQv6.0_2022_12SE1_Benchmark_2day_Input
+  output_dir: ./data/bundle_12se1_48h
+  mech: cb6r5_ae7_aq                 # cb6r5_ae7_aq | cracmm2 | cracmm3
+  compress: false                    # true = smaller disk, slower load
+
+  # Dry deposition & NH3 bidirectional exchange (CMAQ run_cctm.csh equivalents)
+  deposition:
+    depv_scheme: stage               # "stage" (CMAQ v6.0 STAGE + Emerson 2020) or "m3dry"
+    online_aero_depv: true           # Online Emerson (2020) aerosol Vd from live layer-0 AeroState
+    enable_abflux: true              # CTM_ABFLUX=Y (STAGE EPIC NH3 bidirectional exchange)
+    no_bidi_fert_nh3: false          # CTM_BIDI_FERT_NH3=Y (false => subtract DESID NH3_FERT)
+
+  # Inline emission & upper-boundary modules (false = enabled; true = disable)
+  emissions:
+    disable_beis4: false             # CTM_BIOGEMIS_BE=Y (BEIS4 BVOCs)
+    disable_soil_no: false           # BEIS4 soil NO (hrno.F)
+    disable_pt3d: false              # CTM_PT3DEMIS=Y (elevated point/fire plumes)
+    pt3d_ipvert: 0                   # 0 = Turner default (12SE1 benchmark), 1 = Gillani
+    disable_ssemis: false            # Sea-spray aerosol emissions (SSEMIS.F)
+    disable_ltng: false              # CTM_LTNG_NO=Y (lightning NO)
+    enable_wbdust: true              # CTM_WB_DUST=Y (windblown dust)
+    disable_brown_veg: false         # CTM_BROWN_VEG=Y (PV/NPV scaling in WBDUST)
+    enable_pvo3: true                # CTM_PVO3=Y (upper-tropospheric PV O3 scaling)
+    disable_cldproc: false           # Pack CloudMet3D fields for inline CLDPROC & PHOT_CLD
+
+# -----------------------------------------------------------------------------
+# Stage 2: 3D Forward or Sensitivity Execution (NVIDIA GPU or CPU)
+# -----------------------------------------------------------------------------
+run:
+  output_dir: ./outputs/fwd_48h
+  mode: forward                      # forward | ddm | adjoint | hddm | hvp
+  precision: fp64                    # fp64 (default) | mixed (recommended for 24 GB GPUs)
+  start_hour: 0
+  hours: 48
+  dt_sec: 300.0                      # Fixed synchronization time step [s]
+  steps_per_hour: 12                 # 12 x 300 s = 1 hour
+  restart_every: 24                  # Write float64 restart_hour_XXXX.npz every N hours
+  resume_from: null                  # Set to restart_hour_0024.npz to resume an HPC job
+
+  # Physics toggles (CMAQ run_cctm.csh equivalents)
+  physics:
+    disable_aero: false              # AERO7 modal aerosols + ISORROPIA II + ORGAER
+    disable_grav_setl: false         # CTM_GRAV_SETL=Y
+    disable_pvo3: false              # CTM_PVO3=Y (if present in bundle)
+    disable_cldproc: false           # ACM_AE7 resolved + convective clouds & AQCHEM
+    disable_phot_cloud_optics: false # PHOT QR/QS/QG cloud optics + CAL_CFRAC_3D
+    disable_phot_acm_cloud: false    # USE_ACM_CLOUD=Y (2-pass subgrid convective attenuation)
+    disable_online_aero_depv: false  # Online STAGE Emerson (2020) aerosol Vd
+    disable_abflux: false            # CTM_ABFLUX=Y (if present in bundle)
+    enable_sfc_hono: true            # CTM_SFC_HONO=Y (coupled surface 2 NO2 -> HONO + HNO3)
+    cmaq_m8_compat: true             # Opt-in CMAQ v6.0 ISORROPIA CALCM8 marine NaNO3/NaCl clamp
+
+  # Gas solver & bounded substep budgets
+  solver:
+    rtol: 1.0e-3                     # ROS3 relative tolerance
+    atol: 1.0e-7                     # ROS3 absolute tolerance (1e-9 for tightest parity)
+    ros3_max_steps: 32               # Bounded ROS3 substep budget (increase to 128 if needed)
+    aqchem_max_substeps: 256         # Bounded AQCHEM I20C substep budget
+    vdiff_max_substeps: 64
+    hadv_max_substeps: 16
+    hdiff_max_substeps: 32
+    grav_setl_max_substeps: 11
+
+  # GPU memory & chunking profile
+  #   H100 NVL / 80GB   (fwd, fp64):  chem_chunk_size=16384, aero_chunk_z=35, phot/cld_chunk_y=80 (~11.3 GB VRAM, ~28 s/hr)
+  #   A100 40-80GB      (fwd, fp64):  chem_chunk_size=16384, aero_chunk_z=5,  phot/cld_chunk_y=40 (~10.3 GB VRAM)
+  #   A100/H100 80GB    (adj, fp64):  chem_chunk_size=2048,  aero_chunk_z=1,  phot/cld_chunk_y=16 (keep checkpointing on)
+  #   L4 24GB           (fwd, mixed): chem_chunk_size=1024,  aero_chunk_z=5,  phot/cld_chunk_y=16 (~8.8 GB VRAM, ~132 s/hr)
+  chunking:
+    chem_chunk_size: 16384
+    aero_chunk_z: 5
+    phot_chunk_y: 40
+    cld_chunk_y: 40
+    no_prefetch: false
+    no_checkpoint_chunks: true
+    no_checkpoint_operators: true
+
+# -----------------------------------------------------------------------------
+# Stage 3: Evaluation Against Official EPA CMAQ v6.0 NetCDF Reference (CPU)
+# -----------------------------------------------------------------------------
+evaluate:
+  jax_dir: ./outputs/fwd_48h
+  ref_dir: ./data/12se1_ref_output/CMAQv6.0_2022_12SE1_Benchmark_2day/output_CCTM_v6_gcc_Bench_2022_12SE1_cb6r5_ae7_aq
+  output_dir: ./outputs/eval_48h
+  no_plots: false
+
+# -----------------------------------------------------------------------------
+# Stage 4: 1st/2nd-Order AD Self-Consistency & Taylor Verification (GPU)
+# -----------------------------------------------------------------------------
+verify:
+  output_dir: ./outputs/verify_ad_2h
+  start_hour: 16
+  hours: 2
+  enable_sfc_hono: true
+  cmaq_m8_compat: true
+  chem_chunk_size: 2048
+  aero_chunk_z: 1
+  objective: o3_pm25                 # o3 | pm25 | o3_pm25
+  ctrl_species: ["NO", "NO2", "SO2", "NH3"]
+  fd_eps: 1.0e-4
+  skip_second_order: false
+  taylor_deltas: [-0.2, -0.5]

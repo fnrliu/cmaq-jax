@@ -1,0 +1,974 @@
+"""Step 2 verification: A100 memory chunking, batched VOLINORG, hourly streaming, and host-offloaded adjoint/HVP.
+
+Verifies:
+  1. `chem_3d_step` chunked `jax.lax.scan` (both exact divisor and non-divisor tail
+     edge-padding with `checkpoint_chunks=True`) matches unchunked execution to machine
+     precision across forward, `jax.grad`, `jax.jvp`, and `jvp(grad)` with zero NaNs.
+  2. Hoisted batched `volinorg_step` (`_volinorg_batch` dispatching to batched
+     ISORROPIA II `_packed_rescue_batch`) matches single-cell `_volinorg_single`
+     across forward, `jax.grad`, `jax.jvp`, and `jvp(grad)`.
+  3. `step_3d(..., checkpoint_operators=True, chem_chunk_size=..., aero_chunk_z=...)`
+     matches unchunked uncheckpointed `step_3d` in forward and `jax.grad`.
+  4. `run_3d_hour` matches explicit `run_3d_trajectory` for `state_end`, exact
+     step-averaged `ACONC`, exact hourly `DRYDEP` increments (`ddep_hour`,
+     `nr_ddep_hour`, `aero_ddep_hour`), and linear sub-hourly `met_start -> met_end`
+     interpolation.
+  5. Host-offloaded `run_hourly_adjoint` matches monolithic `jax.grad` over a
+     multi-hour coupled 3D trajectory (with both per-hour `ACONC` loss and terminal
+     `PM2.5` + `O3` loss) to `< 1e-11`.
+  6. Host-offloaded `run_hourly_hvp` matches monolithic `jax.jvp(jax.grad(...))` over
+     a multi-hour coupled 3D trajectory for `loss`, `loss_dot`, `state0_grad`,
+     `hour_grads`, `state0_hvp`, and `hour_hvps` to `< 1e-10`.
+  7. `aelmo.save_aconc_and_aelmo_npz` persists `aero_ddep` and `nr_ddep` cleanly.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from functools import partial
+import math
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from cmaq_jax.aelmo import compute_aelmo, save_aconc_and_aelmo_npz
+from cmaq_jax.aero import build_aero_mech_map, compute_pm25
+from cmaq_jax.aero_data import CONMIN, AeroState
+from cmaq_jax.box import CB6r5Model
+from cmaq_jax.driver_3d import (
+    Grid3D,
+    HourlyStepOutput,
+    Met3D,
+    State3D,
+    chem_3d_step,
+    run_3d_hour,
+    run_3d_trajectory,
+    run_hourly_adjoint,
+    run_hourly_hvp,
+    step_3d,
+    vdiff_3d_step,
+)
+from cmaq_jax.grav_setl import grav_setl_3d_step
+from cmaq_jax.hadv import hadv_coupled_step
+from cmaq_jax.hdiff import hdiff_coupled_step
+from cmaq_jax.photolysis import midday_photolysis_rates
+from cmaq_jax.solvers.ros3 import ROS3Config
+from cmaq_jax.vdiff import air_density_kg_m3
+from cmaq_jax.volinorg import VolInorgGas, _volinorg_single, volinorg_step
+from cmaq_jax.zadv import zadv_coupled_step
+
+
+@pytest.fixture(scope="module")
+def model() -> CB6r5Model:
+    return CB6r5Model.from_def()
+
+
+@pytest.fixture(scope="module")
+def aero_map(model: CB6r5Model):
+    return build_aero_mech_map(model.mech)
+
+
+def _make_small_3d_problem(
+    model: CB6r5Model,
+    aero_map,
+    *,
+    nz: int = 3,
+    ny: int = 3,
+    nx: int = 3,
+) -> tuple[State3D, Met3D, Grid3D]:
+    n_spc = model.mech.n_species
+    spc = model.mech.species_index
+    a_tab = aero_map.aero_table
+    nr_idx = aero_map.nr_index
+
+    dzh = np.geomspace(80.0, 320.0, nz).astype(np.float64)
+    zf_1d = np.cumsum(dzh)
+    zh_1d = 0.5 * (np.concatenate([[0.0], zf_1d[:-1]]) + zf_1d)
+    x3face = 1.0 - np.concatenate([[0.0], zf_1d]) / zf_1d[-1]
+
+    yy = np.linspace(0.0, 1.0, ny, dtype=np.float64)[None, :, None]
+    xx = np.linspace(0.0, 1.0, nx, dtype=np.float64)[None, None, :]
+    zz = np.linspace(1.0, 0.7, nz, dtype=np.float64)[:, None, None]
+    plume = zz * (0.85 + 0.35 * xx + 0.25 * yy)
+
+    zf = np.broadcast_to(zf_1d[:, None, None], (nz, ny, nx)).copy()
+    zh = np.broadcast_to(zh_1d[:, None, None], (nz, ny, nx)).copy()
+    temp = np.broadcast_to(
+        (296.0 - 0.005 * zh_1d)[:, None, None] + 1.2 * xx + 0.4 * yy, (nz, ny, nx)
+    ).copy()
+    pres = np.broadcast_to(np.exp(-zh_1d / 8500.0)[:, None, None], (nz, ny, nx)).copy()
+    h2o = np.broadcast_to((1.6e4 * np.exp(-zh_1d / 3000.0))[:, None, None], (nz, ny, nx)) * (
+        0.95 + 0.1 * yy
+    )
+    rho = np.asarray(air_density_kg_m3(temp, pres, h2o), dtype=np.float64)
+    rhoj = rho * zf_1d[-1]
+
+    u = np.zeros((nz, ny, nx + 1), dtype=np.float64)
+    u[:, :, 1:-1] = 2.0
+    v = np.zeros((nz, ny + 1, nx), dtype=np.float64)
+    v[:, 1:-1, :] = 1.5
+
+    kz_1d = np.linspace(8.0, 2.0, nz, dtype=np.float64)
+    kz_1d[-1] = 0.0
+    kz = np.broadcast_to(kz_1d[:, None, None], (nz, ny, nx)).copy()
+
+    rj_1d = np.asarray(midday_photolysis_rates(model.mech), dtype=np.float64)
+    rj = np.broadcast_to(rj_1d[None, None, None, :], (nz, ny, nx, len(model.mech.photab))).copy()
+
+    conc = np.full((nz, ny, nx, n_spc), 1.0e-12, dtype=np.float64)
+    for k, val in {
+        "O3": 0.045,
+        "NO": 0.010,
+        "NO2": 0.020,
+        "SO2": 0.004,
+        "HNO3": 0.002,
+        "HCL": 0.001,
+        "ISOP": 0.002,
+        "TERP": 0.001,
+        "FORM": 0.004,
+        "CO": 0.30,
+    }.items():
+        conc[..., spc[k]] = val * plume
+
+    nr_conc = np.full((nz, ny, nx, aero_map.n_nr), 1.0e-6, dtype=np.float64)
+    nr_conc[..., nr_idx["NH3"]] = 0.005 * plume
+
+    aero0_cell = AeroState.from_modal_params(
+        a_tab,
+        {
+            "ASO4I": 0.3,
+            "ASO4J": 4.2,
+            "ASO4K": 0.2,
+            "ANH4I": 0.1,
+            "ANH4J": 1.8,
+            "ANO3I": 0.1,
+            "ANO3J": 2.4,
+            "ANO3K": 0.35,
+            "ACLI": 0.02,
+            "ACLJ": 0.12,
+            "ACLK": 0.4,
+            "ANAJ": 0.1,
+            "ASEACAT": 0.6,
+            "ASOIL": 0.7,
+            "APOCJ": 1.5,
+            "AECJ": 0.5,
+            "AH2OI": 0.25,
+            "AH2OJ": 3.5,
+            "AH2OK": 1.0,
+        },
+        floor=CONMIN,
+    )
+    aero0 = AeroState(
+        mass=jnp.asarray(np.asarray(aero0_cell.mass)[None, None, None, :, :] * plume[..., None, None]),
+        num=jnp.asarray(np.asarray(aero0_cell.num)[None, None, None, :] * plume[..., None]),
+        srf=jnp.asarray(np.asarray(aero0_cell.srf)[None, None, None, :] * plume[..., None]),
+    )
+
+    state0 = State3D.from_conc(jnp.asarray(conc), aero=aero0, nr_conc=jnp.asarray(nr_conc))
+    grid = Grid3D(dx1=12000.0, dx2=12000.0, x3face=jnp.asarray(x3face))
+
+    emis = np.zeros((ny, nx, n_spc), dtype=np.float64)
+    emis[:, :, spc["NO"]] = 4.0e-6 * plume[0]
+    emis[:, :, spc["SO2"]] = 2.0e-6 * plume[0]
+    nr_emis = np.zeros((ny, nx, aero_map.n_nr), dtype=np.float64)
+    nr_emis[:, :, nr_idx["NH3"]] = 3.0e-6 * plume[0]
+    aero_vd = AeroState.zeros(a_tab, (ny, nx), floor=1.5e-3)
+    aero_emis = AeroState.zeros(a_tab, (ny, nx), floor=0.0)
+    aero_emis = AeroState(
+        mass=aero_emis.mass.at[:, :, a_tab.aso4_idx, 1].set(1.0e-3 * plume[0]),
+        num=aero_emis.num,
+        srf=aero_emis.srf,
+    )
+
+    met = Met3D(
+        rhoj=jnp.asarray(rhoj),
+        u=jnp.asarray(u),
+        v=jnp.asarray(v),
+        bcon=None,
+        zf=jnp.asarray(zf),
+        zh=jnp.asarray(zh),
+        kz=jnp.asarray(kz),
+        pbl=jnp.full((ny, nx), float(zf_1d[min(nz - 2, 1)]), dtype=jnp.float64),
+        hol=jnp.full((ny, nx), -1.0, dtype=jnp.float64),
+        convct=jnp.zeros((ny, nx), dtype=jnp.bool_),
+        lcbl=jnp.full((ny, nx), min(nz - 1, 2), dtype=jnp.int32),
+        temp=jnp.asarray(temp),
+        pres=jnp.asarray(pres),
+        h2o=jnp.asarray(h2o),
+        rj=jnp.asarray(rj),
+        het=jnp.zeros((nz, ny, nx, len(model.mech.hetero)), dtype=jnp.float64),
+        seawater=jnp.full((nz, ny, nx), 0.1, dtype=jnp.float64),
+        lsunlight=jnp.ones((nz, ny, nx), dtype=jnp.bool_),
+        vd=jnp.full((ny, nx, n_spc), 2.0e-3, dtype=jnp.float64),
+        emis=jnp.asarray(emis),
+        airdens=jnp.asarray(rho),
+        aero_vd=aero_vd,
+        aero_emis=aero_emis,
+        nr_vd=jnp.full((ny, nx, aero_map.n_nr), 1.0e-3, dtype=jnp.float64),
+        nr_emis=jnp.asarray(nr_emis),
+    )
+    return state0, met, grid
+
+
+def test_chem_3d_chunked_parity_forward_grad_jvp_hvp(model: CB6r5Model, aero_map):
+    """Chunked `chem_3d_step` (divisor=9 & non-divisor=10 edge-padded) matches unchunked in all AD modes."""
+    state0, met, _ = _make_small_3d_problem(model, aero_map, nz=3, ny=3, nx=3)
+    o3_idx = model.mech.species_index["O3"]
+    cfg = ROS3Config(rtol=1.0e-4, atol=1.0e-9, max_steps=64)
+
+    def unchunked(c):
+        return jnp.sum(
+            chem_3d_step(
+                model.rtab, model.ktab, c, met, 300.0,
+                config=cfg, sparse_pattern=model.sparse_lu,
+                chunk_size=None,
+            )[..., o3_idx]
+        )
+
+    c0 = state0.conc
+    v = jnp.ones_like(c0) * 1.0e-4
+
+    y_ref = jax.jit(unchunked)(c0)
+    g_ref = jax.jit(jax.grad(unchunked))(c0)
+    j_ref = jax.jit(lambda x: jax.jvp(unchunked, (x,), (v,))[1])(c0)
+    h_ref = jax.jit(lambda x: jax.jvp(jax.grad(unchunked), (x,), (v,))[1])(c0)
+
+    # 27 % 9 == 0 (exact divisor), 27 % 10 != 0 (non-divisor tail edge-padded!)
+    for chunk_size in (9, 10):
+        def chunked(c, cs=chunk_size):
+            return jnp.sum(
+                chem_3d_step(
+                    model.rtab, model.ktab, c, met, 300.0,
+                    config=cfg, sparse_pattern=model.sparse_lu,
+                    chunk_size=cs, checkpoint_chunks=True,
+                )[..., o3_idx]
+            )
+
+        y_chk = jax.jit(chunked)(c0)
+        np.testing.assert_allclose(float(y_chk), float(y_ref), rtol=1.0e-13, atol=1.0e-15)
+
+        g_chk = jax.jit(jax.grad(chunked))(c0)
+        assert bool(jnp.all(jnp.isfinite(g_chk)))
+        # Stiff CB6r5 radicals (O1D, k ~ 1e9 min^-1) have cond(J) * eps_64 ~ 1e-7 under
+        # XLA FMA/fusion reordering across scan/checkpoint boundaries.
+        np.testing.assert_allclose(np.asarray(g_chk), np.asarray(g_ref), rtol=1.0e-6, atol=1.0e-12)
+
+        j_chk = jax.jit(lambda x: jax.jvp(chunked, (x,), (v,))[1])(c0)
+        assert bool(jnp.isfinite(j_chk))
+        np.testing.assert_allclose(float(j_chk), float(j_ref), rtol=1.0e-10, atol=1.0e-14)
+
+        h_chk = jax.jit(lambda x: jax.jvp(jax.grad(chunked), (x,), (v,))[1])(c0)
+        assert bool(jnp.all(jnp.isfinite(h_chk)))
+        np.testing.assert_allclose(np.asarray(h_chk), np.asarray(h_ref), rtol=1.0e-5, atol=1.0e-10)
+
+
+def test_volinorg_hoisted_batched_isorropia_parity_and_ad(aero_map):
+    """Batched `volinorg_step` (using `_packed_rescue_batch`) matches `_volinorg_single` & AD."""
+    a_tab = aero_map.aero_table
+    n = 4
+    base_st = AeroState.from_modal_params(
+        a_tab,
+        {
+            "ASO4I": 0.3, "ASO4J": 4.5, "ASO4K": 0.25,
+            "ANH4I": 0.1, "ANH4J": 2.0, "ANH4K": 0.02,
+            "ANO3I": 0.1, "ANO3J": 2.8, "ANO3K": 0.40,
+            "ACLI": 0.02, "ACLJ": 0.15, "ACLK": 0.50,
+            "ANAJ": 0.12, "ASEACAT": 0.80, "ASOIL": 0.90,
+            "AH2OI": 0.3, "AH2OJ": 4.0, "AH2OK": 1.2,
+        },
+        floor=CONMIN,
+    )
+    scales = jnp.array([0.7, 1.0, 1.3, 1.6], dtype=jnp.float64)
+    st_b = AeroState(
+        mass=base_st.mass[None, :, :] * scales[:, None, None],
+        num=base_st.num[None, :] * scales[:, None],
+        srf=base_st.srf[None, :] * scales[:, None],
+    )
+    gas_b = VolInorgGas(
+        sulf=jnp.array([0.2, 0.4, 0.6, 0.8]),
+        nh3=jnp.array([2.0, 3.0, 1.5, 4.0]),
+        hno3=jnp.array([1.5, 2.5, 3.0, 2.0]),
+        hcl=jnp.array([0.3, 0.5, 0.4, 0.6]),
+    )
+    temp_b = jnp.array([292.0, 295.0, 298.0, 288.0])
+    pres_b = jnp.full((n,), 101325.0)
+    rh_b = jnp.array([0.623, 0.743, 0.813, 0.553])
+    dt_b = jnp.full((n,), 180.0)
+    so4_b = jnp.array([1e-4, 3e-4, 5e-4, 2e-4])
+
+    # Forward bit-for-bit parity vs single-cell loop
+    out_batch = volinorg_step(a_tab, st_b, gas_b, temp_b, pres_b, rh_b, dt_b, so4_b, n_substeps=2)
+    for i in range(n):
+        st_i = AeroState(mass=st_b.mass[i], num=st_b.num[i], srf=st_b.srf[i])
+        g_i = VolInorgGas(sulf=gas_b.sulf[i], nh3=gas_b.nh3[i], hno3=gas_b.hno3[i], hcl=gas_b.hcl[i])
+        out_i = _volinorg_single(
+            a_tab, st_i, g_i, temp_b[i], pres_b[i], rh_b[i], dt_b[i], so4_b[i],
+            dt_substep_max=90.0, n_substeps=2, minchk=True,
+            gas_mw=(98.0, 17.0, 63.0, 36.5),
+        )
+        np.testing.assert_allclose(np.asarray(out_batch.aero.mass[i]), np.asarray(out_i.aero.mass), rtol=1.0e-12, atol=1.0e-14)
+        np.testing.assert_allclose(float(out_batch.gas.hno3[i]), float(out_i.gas.hno3), rtol=1.0e-12, atol=1.0e-14)
+
+    # Grad, JVP, and HVP parity across batched vs single-cell (compile single-cell once!)
+    def fn_batch(nh3_vec):
+        gb = dataclasses.replace(gas_b, nh3=nh3_vec)
+        r = volinorg_step(a_tab, st_b, gb, temp_b, pres_b, rh_b, dt_b, so4_b, n_substeps=2)
+        return jnp.sum(r.aero.mass[:, a_tab.ano3_idx, 1] + r.aero.mass[:, a_tab.ano3_idx, 2])
+
+    def _fn_cell(nh3_i, st_i, sulf_i, hno3_i, hcl_i, t_i, p_i, rh_i, dt_i, so4_i):
+        g_i = VolInorgGas(sulf=sulf_i, nh3=nh3_i, hno3=hno3_i, hcl=hcl_i)
+        r = _volinorg_single(
+            a_tab, st_i, g_i, t_i, p_i, rh_i, dt_i, so4_i,
+            dt_substep_max=90.0, n_substeps=2, minchk=True,
+            gas_mw=(98.0, 17.0, 63.0, 36.5),
+        )
+        return r.aero.mass[a_tab.ano3_idx, 1] + r.aero.mass[a_tab.ano3_idx, 2]
+
+    _cell_grad = jax.jit(jax.grad(_fn_cell, argnums=0))
+    _cell_jvp = jax.jit(
+        lambda nh3_i, v_i, *rest: jax.jvp(lambda x: _fn_cell(x, *rest), (nh3_i,), (v_i,))[1]
+    )
+    _cell_hvp = jax.jit(
+        lambda nh3_i, v_i, *rest: jax.jvp(
+            jax.grad(lambda x: _fn_cell(x, *rest)), (nh3_i,), (v_i,)
+        )[1]
+    )
+
+    v = jnp.array([0.1, -0.2, 0.15, -0.05])
+    g_ref = np.zeros(n, dtype=np.float64)
+    j_ref = 0.0
+    h_ref = np.zeros(n, dtype=np.float64)
+    for i in range(n):
+        st_i = AeroState(mass=st_b.mass[i], num=st_b.num[i], srf=st_b.srf[i])
+        rest = (st_i, gas_b.sulf[i], gas_b.hno3[i], gas_b.hcl[i], temp_b[i], pres_b[i], rh_b[i], dt_b[i], so4_b[i])
+        g_ref[i] = float(_cell_grad(gas_b.nh3[i], *rest))
+        j_ref += float(_cell_jvp(gas_b.nh3[i], v[i], *rest))
+        h_ref[i] = float(_cell_hvp(gas_b.nh3[i], v[i], *rest))
+
+    np.testing.assert_allclose(
+        np.asarray(jax.jit(jax.grad(fn_batch))(gas_b.nh3)),
+        g_ref,
+        rtol=1.0e-11, atol=1.0e-14,
+    )
+    np.testing.assert_allclose(
+        float(jax.jit(lambda x: jax.jvp(fn_batch, (x,), (v,))[1])(gas_b.nh3)),
+        j_ref,
+        rtol=1.0e-11, atol=1.0e-14,
+    )
+    np.testing.assert_allclose(
+        np.asarray(jax.jit(lambda x: jax.jvp(jax.grad(fn_batch), (x,), (v,))[1])(gas_b.nh3)),
+        h_ref,
+        rtol=1.0e-10, atol=1.0e-13,
+    )
+
+
+def test_run_3d_hour_matches_trajectory_and_saves_full_drydep(model: CB6r5Model, aero_map, tmp_path):
+    """`run_3d_hour` matches `run_3d_trajectory` (state_end, ACONC mean, hourly DRYDEP) & saves all DDEP."""
+    state0, met0, grid = _make_small_3d_problem(model, aero_map, nz=3, ny=2, nx=2)
+    met1 = dataclasses.replace(met0, temp=met0.temp + 2.0, emis=met0.emis * 1.4)
+    n_steps = 3
+    dt_sec = 180.0
+    cfg = ROS3Config(rtol=1.0e-4, atol=1.0e-9, max_steps=64)
+
+    # 1. Exact parity with run_3d_trajectory when met_end is None (constant met over hour)
+    met_seq = jax.tree_util.tree_map(
+        lambda a: jnp.broadcast_to(a[None, ...], (n_steps, *a.shape)), met0
+    )
+    common = dict(
+        splitting="sequential",
+        ros3_config=cfg,
+        sparse_pattern=model.sparse_lu,
+        vdiff_n_substeps=2,
+        hadv_n_substeps=1,
+        hdiff_n_substeps=1,
+        aero_map=aero_map,
+        enable_aero=True,
+        volinorg_n_substeps=2,
+    )
+    traj = run_3d_trajectory(model.rtab, model.ktab, state0, met_seq, grid, dt_sec, **common)
+    hr_out = run_3d_hour(
+        model.rtab,
+        model.ktab,
+        state0,
+        met0,
+        grid,
+        met_end=None,
+        n_steps=n_steps,
+        dt_sec=dt_sec,
+        chem_chunk_size=5,  # non-divisor of 12 cells!
+        chem_checkpoint_chunks=True,
+        checkpoint_operators=True,
+        aero_chunk_z=2,
+        aero_checkpoint_chunks=True,
+        **common,
+    )
+
+    np.testing.assert_allclose(np.asarray(hr_out.state_end.conc), np.asarray(traj.conc[-1]), rtol=1.0e-13, atol=1.0e-15)
+    np.testing.assert_allclose(np.asarray(hr_out.aconc), np.asarray(jnp.mean(traj.conc[1:], axis=0)), rtol=1.0e-13, atol=1.0e-15)
+    np.testing.assert_allclose(np.asarray(hr_out.nr_aconc), np.asarray(jnp.mean(traj.nr_conc[1:], axis=0)), rtol=1.0e-13, atol=1.0e-15)
+    np.testing.assert_allclose(np.asarray(hr_out.aero_aconc.mass), np.asarray(jnp.mean(traj.aero.mass[1:], axis=0)), rtol=1.0e-13, atol=1.0e-15)
+    np.testing.assert_allclose(np.asarray(hr_out.ddep_hour), np.asarray(traj.ddep[-1] - state0.ddep), rtol=1.0e-13, atol=1.0e-15)
+    np.testing.assert_allclose(np.asarray(hr_out.nr_ddep_hour), np.asarray(traj.nr_ddep[-1] - state0.nr_ddep), rtol=1.0e-13, atol=1.0e-15)
+    np.testing.assert_allclose(
+        np.asarray(hr_out.aero_ddep_hour.mass),
+        np.asarray(traj.aero_ddep.mass[-1] - state0.aero_ddep.mass),
+        rtol=1.0e-13, atol=1.0e-15,
+    )
+
+    # 2. Sub-hourly linear interpolation produces distinct finite output & feeds offline AELMO + NPZ
+    hr_interp = run_3d_hour(
+        model.rtab, model.ktab, state0, met0, grid, met_end=met1, n_steps=n_steps, dt_sec=dt_sec, **common
+    )
+    assert bool(jnp.all(jnp.isfinite(hr_interp.aconc)))
+    assert float(jnp.max(jnp.abs(hr_interp.aconc - hr_out.aconc))) > 0.0
+
+    aelmo = compute_aelmo(aero_map.aero_table, hr_interp.aero_aconc)
+    out_npz = save_aconc_and_aelmo_npz(
+        tmp_path / "hour_0000_out.npz",
+        gas_aconc=hr_interp.aconc,
+        aelmo=aelmo,
+        ddep=hr_interp.ddep_hour,
+        nr_ddep=hr_interp.nr_ddep_hour,
+        aero_ddep=hr_interp.aero_ddep_hour,
+        gas_species=model.mech.species,
+    )
+    with np.load(out_npz) as data:
+        assert "gas_aconc" in data and "ddep" in data
+        assert "nr_ddep" in data and "aero_ddep_mass" in data
+        assert "aero_ddep_num" in data and "aero_ddep_srf" in data
+        assert "aelmo_PM25_TOT" in data
+
+
+def test_host_offloaded_hourly_adjoint_and_hvp_match_monolithic(model: CB6r5Model, aero_map):
+    """Multi-hour `run_hourly_adjoint` & `run_hourly_hvp` match monolithic `grad` and `jvp(grad)`."""
+    from cmaq_jax.driver_3d import vdiff_3d_step
+
+    state0, met_base, grid = _make_small_3d_problem(model, aero_map, nz=2, ny=2, nx=2)
+    o3_idx = model.mech.species_index["O3"]
+    no_idx = model.mech.species_index["NO"]
+    so2_idx = model.mech.species_index["SO2"]
+    a_tab = aero_map.aero_table
+    nh3_idx = aero_map.nr_index["NH3"]
+
+    # 1. Exact 3-hour parity of BOTH run_hourly_adjoint and run_hourly_hvp vs monolithic
+    #    grad & jvp(grad) over full State3D (conc + AeroState + nr_conc + ddep + xy_first: bool)
+    #    using real 3D VDIFF + smooth nonlinear gas-aerosol coupling + nonlinear per-hour/terminal losses.
+    n_hours_3 = 3
+    hour_mets_3 = [
+        met_base,
+        dataclasses.replace(met_base, temp=met_base.temp + 1.5, emis=met_base.emis * 1.2),
+        dataclasses.replace(met_base, temp=met_base.temp + 0.5, emis=met_base.emis * 0.85),
+    ]
+    u_list_3 = [
+        jnp.array([1.0, 1.0], dtype=jnp.float64),
+        jnp.array([1.15, 0.90], dtype=jnp.float64),
+        jnp.array([0.85, 1.25], dtype=jnp.float64),
+    ]
+    u_dot_list_3 = [
+        jnp.array([0.25, -0.15], dtype=jnp.float64),
+        jnp.array([-0.10, 0.30], dtype=jnp.float64),
+        jnp.array([0.18, -0.22], dtype=jnp.float64),
+    ]
+    s0_dot = State3D(
+        conc=jnp.zeros_like(state0.conc).at[..., o3_idx].set(1.0e-3),
+        ddep=jnp.zeros_like(state0.ddep),
+        xy_first=state0.xy_first,
+        aero=AeroState(
+            mass=jnp.zeros_like(state0.aero.mass).at[..., a_tab.aso4_idx, 1].set(0.1),
+            num=jnp.zeros_like(state0.aero.num),
+            srf=jnp.zeros_like(state0.aero.srf),
+        ),
+        nr_conc=jnp.zeros_like(state0.nr_conc).at[..., nh3_idx].set(2.0e-4),
+        aero_ddep=jax.tree_util.tree_map(jnp.zeros_like, state0.aero_ddep),
+        nr_ddep=jnp.zeros_like(state0.nr_ddep),
+    )
+
+    def _fast_hour_step(st: State3D, scale: jax.Array, met_h: Met3D) -> HourlyStepOutput:
+        met_s = dataclasses.replace(
+            met_h, emis=met_h.emis * scale[0], nr_emis=met_h.nr_emis * scale[1]
+        )
+
+        @jax.checkpoint
+        def _sub(carry, _):
+            st_c, c_sum, nr_sum, a_sum = carry
+            st_v = vdiff_3d_step(st_c, met_s, 180.0, n_substeps=2)
+            # Smooth nonlinear gas + aerosol coupling (exercises cross-Hessian d^2L/d(gas,aero))
+            o3 = st_v.conc[..., o3_idx]
+            no = st_v.conc[..., no_idx]
+            so2 = st_v.conc[..., so2_idx]
+            nh3 = st_v.nr_conc[..., nh3_idx]
+            d_o3 = -1.5 * o3 * no + 0.02 * so2
+            c_next = st_v.conc.at[..., o3_idx].add(d_o3)
+            d_so4 = 12.0 * so2 * (1.0 + 4.0 * nh3)
+            a_mass = st_v.aero.mass.at[..., a_tab.aso4_idx, 1].add(d_so4)
+            st_n = dataclasses.replace(
+                st_v,
+                conc=c_next,
+                xy_first=~st_v.xy_first,
+                aero=dataclasses.replace(st_v.aero, mass=a_mass),
+            )
+            a_sum_n = jax.tree_util.tree_map(lambda a, b: a + b, a_sum, st_n.aero)
+            return (st_n, c_sum + st_n.conc, nr_sum + st_n.nr_conc, a_sum_n), None
+
+        c0_sum = jnp.zeros_like(st.conc)
+        nr0_sum = jnp.zeros_like(st.nr_conc)
+        a0_sum = jax.tree_util.tree_map(jnp.zeros_like, st.aero)
+        (st_end, c_sum, nr_sum, a_sum), _ = jax.lax.scan(
+            _sub, (st, c0_sum, nr0_sum, a0_sum), None, length=2
+        )
+        return HourlyStepOutput(
+            state_end=st_end,
+            aconc=0.5 * c_sum,
+            nr_aconc=0.5 * nr_sum,
+            aero_aconc=jax.tree_util.tree_map(lambda x: 0.5 * x, a_sum),
+            ddep_hour=st_end.ddep - st.ddep,
+            nr_ddep_hour=st_end.nr_ddep - st.nr_ddep,
+            aero_ddep_hour=jax.tree_util.tree_map(lambda e, s: e - s, st_end.aero_ddep, st.aero_ddep),
+        )
+
+    hw_3 = [jnp.asarray(0.4), jnp.asarray(0.8), jnp.asarray(0.6)]
+
+    def _hour_loss(out: HourlyStepOutput, w_h: jax.Array) -> jax.Array:
+        o3_ppb = jnp.mean(out.aconc[0, :, :, o3_idx]) * 1.0e3
+        pm25 = jnp.mean(compute_pm25(a_tab, out.aero_aconc)[0])
+        return w_h * (0.02 * o3_ppb * o3_ppb + 0.1 * pm25 * pm25)
+
+    def _term_loss(st_end: State3D) -> jax.Array:
+        o3_ppb = jnp.mean(st_end.conc[0, :, :, o3_idx]) * 1.0e3
+        pm25 = jnp.mean(compute_pm25(a_tab, st_end.aero)[0])
+        return 0.5 * o3_ppb + 1.5 * pm25 + 0.05 * pm25 * pm25
+
+    met_stack_3 = jax.tree_util.tree_map(lambda *xs: jnp.stack(xs, axis=0), *hour_mets_3)
+    w_stack_3 = jnp.stack(hw_3, axis=0)
+
+    def _mono_3(s0_conc, s0_aero_mass, s0_nr, u_stack):
+        st0 = dataclasses.replace(
+            state0,
+            conc=s0_conc,
+            aero=dataclasses.replace(state0.aero, mass=s0_aero_mass),
+            nr_conc=s0_nr,
+        )
+
+        def _scan_hr(carry, xs):
+            st_c, loss_c = carry
+            u_h, met_h, w_h = xs
+            out_h = _fast_hour_step(st_c, u_h, met_h)
+            return (out_h.state_end, loss_c + _hour_loss(out_h, w_h)), None
+
+        (st_fin, loss_acc), _ = jax.lax.scan(
+            _scan_hr, (st0, jnp.asarray(0.0, dtype=jnp.float64)), (u_stack, met_stack_3, w_stack_3)
+        )
+        return loss_acc + _term_loss(st_fin)
+
+    primals_3 = (state0.conc, state0.aero.mass, state0.nr_conc, jnp.stack(u_list_3, axis=0))
+    tangents_3 = (s0_dot.conc, s0_dot.aero.mass, s0_dot.nr_conc, jnp.stack(u_dot_list_3, axis=0))
+
+    loss_ref = jax.jit(_mono_3)(*primals_3)
+    _, loss_dot_ref = jax.jit(lambda *p: jax.jvp(_mono_3, p, tangents_3))(*primals_3)
+    grad_ref = jax.jit(jax.grad(_mono_3, argnums=(0, 1, 2, 3)))(*primals_3)
+    _, hvp_ref = jax.jit(
+        lambda *p: jax.jvp(jax.grad(_mono_3, argnums=(0, 1, 2, 3)), p, tangents_3)
+    )(*primals_3)
+
+    adj_3 = run_hourly_adjoint(
+        _fast_hour_step,
+        state0,
+        lambda h: u_list_3[h],
+        n_hours=n_hours_3,
+        hour_static=lambda h: hour_mets_3[h],
+        hour_loss_fn=_hour_loss,
+        hour_loss_aux=hw_3,
+        terminal_loss_fn=_term_loss,
+        jit_hour=True,
+        offload_to_host=True,
+        keep_outputs=True,
+    )
+    assert adj_3.outputs is not None and len(adj_3.outputs) == n_hours_3
+    np.testing.assert_allclose(float(adj_3.loss), float(loss_ref), rtol=1.0e-12, atol=1.0e-14)
+    np.testing.assert_allclose(np.asarray(adj_3.state0_grad.conc), np.asarray(grad_ref[0]), rtol=1.0e-12, atol=1.0e-14)
+    np.testing.assert_allclose(np.asarray(adj_3.state0_grad.aero.mass), np.asarray(grad_ref[1]), rtol=1.0e-12, atol=1.0e-14)
+    np.testing.assert_allclose(np.asarray(adj_3.state0_grad.nr_conc), np.asarray(grad_ref[2]), rtol=1.0e-12, atol=1.0e-14)
+    for h in range(n_hours_3):
+        np.testing.assert_allclose(np.asarray(adj_3.hour_grads[h]), np.asarray(grad_ref[3][h]), rtol=1.0e-12, atol=1.0e-14)
+
+    hvp_3 = run_hourly_hvp(
+        _fast_hour_step,
+        state0,
+        s0_dot,
+        lambda h: u_list_3[h],
+        lambda h: u_dot_list_3[h],
+        n_hours=n_hours_3,
+        hour_static=lambda h: hour_mets_3[h],
+        hour_loss_fn=_hour_loss,
+        hour_loss_aux=hw_3,
+        terminal_loss_fn=_term_loss,
+        jit_hour=True,
+        offload_to_host=True,
+    )
+    np.testing.assert_allclose(float(hvp_3.loss), float(loss_ref), rtol=1.0e-12, atol=1.0e-14)
+    np.testing.assert_allclose(float(hvp_3.loss_dot), float(loss_dot_ref), rtol=1.0e-12, atol=1.0e-14)
+    np.testing.assert_allclose(np.asarray(hvp_3.state0_grad.conc), np.asarray(grad_ref[0]), rtol=1.0e-12, atol=1.0e-14)
+    np.testing.assert_allclose(np.asarray(hvp_3.state0_hvp.conc), np.asarray(hvp_ref[0]), rtol=1.0e-11, atol=1.0e-13)
+    np.testing.assert_allclose(np.asarray(hvp_3.state0_hvp.aero.mass), np.asarray(hvp_ref[1]), rtol=1.0e-11, atol=1.0e-13)
+    np.testing.assert_allclose(np.asarray(hvp_3.state0_hvp.nr_conc), np.asarray(hvp_ref[2]), rtol=1.0e-11, atol=1.0e-13)
+    for h in range(n_hours_3):
+        np.testing.assert_allclose(np.asarray(hvp_3.hour_grads[h]), np.asarray(grad_ref[3][h]), rtol=1.0e-12, atol=1.0e-14)
+        np.testing.assert_allclose(np.asarray(hvp_3.hour_hvps[h]), np.asarray(hvp_ref[3][h]), rtol=1.0e-11, atol=1.0e-13)
+
+    # 2. End-to-end 2-hour full CMAQ 3D (VDIFF+HADV+ZADV+HDIFF+KHETERO+CB6r5 Sparse-LU ROS3+AERO7)
+    #    with checkpoint_operators=True + chem_chunk_size=4 + aero_chunk_z=1 vs monolithic grad!
+    cfg = ROS3Config(rtol=1.0e-4, atol=1.0e-9, max_steps=64)
+    hour_mets_2 = hour_mets_3[:2]
+    u_list_2 = u_list_3[:2]
+    hw_2 = hw_3[:2]
+
+    def _cmaq_hour_step(st: State3D, scale: jax.Array, met_h: Met3D) -> HourlyStepOutput:
+        met_scaled = dataclasses.replace(
+            met_h, emis=met_h.emis * scale[0], nr_emis=met_h.nr_emis * scale[1]
+        )
+        return run_3d_hour(
+            model.rtab,
+            model.ktab,
+            st,
+            met_scaled,
+            grid,
+            n_steps=2,
+            dt_sec=120.0,
+            splitting="sequential",
+            ros3_config=cfg,
+            sparse_pattern=model.sparse_lu,
+            chem_chunk_size=4,
+            chem_checkpoint_chunks=True,
+            checkpoint_operators=True,
+            vdiff_n_substeps=2,
+            hadv_n_substeps=1,
+            hdiff_n_substeps=1,
+            zadv_epsf=1.0e-10,
+            aero_map=aero_map,
+            enable_aero=True,
+            aero_chunk_z=1,
+            aero_checkpoint_chunks=True,
+            volinorg_n_substeps=2,
+        )
+
+    met_stack_2 = jax.tree_util.tree_map(lambda *xs: jnp.stack(xs, axis=0), *hour_mets_2)
+    w_stack_2 = jnp.stack(hw_2, axis=0)
+
+    def _mono_cmaq(u_stack):
+        def _scan_hr(carry, xs):
+            st_c, loss_c = carry
+            u_h, met_h, w_h = xs
+            out_h = _cmaq_hour_step(st_c, u_h, met_h)
+            return (out_h.state_end, loss_c + _hour_loss(out_h, w_h)), None
+
+        (st_fin, loss_acc), _ = jax.lax.scan(
+            _scan_hr, (state0, jnp.asarray(0.0, dtype=jnp.float64)), (u_stack, met_stack_2, w_stack_2)
+        )
+        return loss_acc + _term_loss(st_fin)
+
+    cmaq_val_ref, cmaq_grad_ref = jax.jit(jax.value_and_grad(_mono_cmaq))(jnp.stack(u_list_2, axis=0))
+    adj_cmaq = run_hourly_adjoint(
+        _cmaq_hour_step,
+        state0,
+        lambda h: u_list_2[h],
+        n_hours=2,
+        hour_static=lambda h: hour_mets_2[h],
+        hour_loss_fn=_hour_loss,
+        hour_loss_aux=hw_2,
+        terminal_loss_fn=_term_loss,
+        jit_hour=True,
+        offload_to_host=True,
+    )
+    np.testing.assert_allclose(float(adj_cmaq.loss), float(cmaq_val_ref), rtol=1.0e-12, atol=1.0e-14)
+    np.testing.assert_allclose(np.asarray(adj_cmaq.hour_grads[0]), np.asarray(cmaq_grad_ref[0]), rtol=1.0e-8, atol=1.0e-12)
+    np.testing.assert_allclose(np.asarray(adj_cmaq.hour_grads[1]), np.asarray(cmaq_grad_ref[1]), rtol=1.0e-8, atol=1.0e-12)
+    assert bool(jnp.all(jnp.isfinite(adj_cmaq.state0_grad.conc)))
+    assert bool(jnp.all(jnp.isfinite(adj_cmaq.state0_grad.aero.mass)))
+
+
+def _vjp_residual_gib(fn, diff_args, aux_args=()) -> float:
+    """Measure total reverse-mode VJP residual memory [GiB] using abstract evaluation."""
+    def _vjp_fn(d_args, a_args):
+        out, vjp_f = jax.vjp(lambda *x: fn(*x, *a_args), *d_args)
+        return out, vjp_f
+
+    _, vjp_f = jax.eval_shape(_vjp_fn, diff_args, aux_args)
+    total_bytes = 0
+    for leaf in jax.tree_util.tree_leaves(vjp_f):
+        if hasattr(leaf, "shape") and hasattr(leaf, "dtype"):
+            try:
+                total_bytes += int(math.prod(leaf.shape)) * np.dtype(leaf.dtype).itemsize
+            except Exception:
+                pass
+    return total_bytes / float(1024**3)
+
+
+def _max_nested_jaxpr_tensor_gib(closed_jaxpr) -> float:
+    """Return the largest single intermediate tensor [GiB] across all nested sub-jaxprs."""
+    max_bytes = 0
+
+    def _walk(jpr):
+        nonlocal max_bytes
+        for eqn in jpr.eqns:
+            for v in eqn.outvars:
+                aval = v.aval
+                if hasattr(aval, "shape") and hasattr(aval, "dtype"):
+                    try:
+                        sz = int(math.prod(aval.shape)) * np.dtype(aval.dtype).itemsize
+                    except Exception:
+                        sz = 0
+                    if sz > max_bytes:
+                        max_bytes = sz
+            for val in eqn.params.values():
+                if hasattr(val, "jaxpr") and hasattr(val.jaxpr, "eqns"):
+                    _walk(val.jaxpr)
+                elif isinstance(val, (tuple, list)):
+                    for sub in val:
+                        if hasattr(sub, "jaxpr") and hasattr(sub.jaxpr, "eqns"):
+                            _walk(sub.jaxpr)
+
+    _walk(closed_jaxpr.jaxpr)
+    return max_bytes / float(1024**3)
+
+
+def test_full_12se1_reverse_mode_residual_memory_bounded(model: CB6r5Model, aero_map):
+    """Regression guard: full 12SE1 (35, 80, 100) reverse-mode VJP residuals stay bounded.
+
+    Prevents regressions to uncheckpointed `equinox.internal.while_loop(base=16)` leaf
+    scans or full-3D uncheckpointed transport/VDIFF/GRAV_SETL loops that previously
+    allocated 493.5 GiB (HADV), 213.4 GiB (ZADV), 45.6 GiB (HDIFF), 36.6 GiB (VDIFF),
+    and 17.3 GiB (GRAV_SETL) on A100 GPUs.
+    """
+    nz, ny, nx = 35, 80, 100
+    n_spc = model.mech.n_species
+    n_nr = aero_map.n_nr
+    n_aerospc = aero_map.aero_table.n_aerospc
+    n_photab = len(model.mech.photab)
+    n_het = len(model.mech.hetero)
+    n_tot = n_spc + n_nr + n_aerospc * 3 + 6
+
+    f64 = jnp.float64
+    sds = jax.ShapeDtypeStruct
+
+    aero_a = AeroState(
+        mass=sds((nz, ny, nx, n_aerospc, 3), f64),
+        num=sds((nz, ny, nx, 3), f64),
+        srf=sds((nz, ny, nx, 3), f64),
+    )
+    aero_2d_a = AeroState(
+        mass=sds((ny, nx, n_aerospc, 3), f64),
+        num=sds((ny, nx, 3), f64),
+        srf=sds((ny, nx, 3), f64),
+    )
+    state_a = State3D(
+        conc=sds((nz, ny, nx, n_spc), f64),
+        ddep=sds((ny, nx, n_spc), f64),
+        xy_first=sds((nz,), jnp.bool_),
+        aero=aero_a,
+        nr_conc=sds((nz, ny, nx, n_nr), f64),
+        aero_ddep=aero_2d_a,
+        nr_ddep=sds((ny, nx, n_nr), f64),
+    )
+    met_a = Met3D(
+        rhoj=sds((nz, ny, nx), f64),
+        u=sds((nz, ny, nx + 1), f64),
+        v=sds((nz, ny + 1, nx), f64),
+        bcon=None,
+        zf=sds((nz, ny, nx), f64),
+        zh=sds((nz, ny, nx), f64),
+        kz=sds((nz, ny, nx), f64),
+        pbl=sds((ny, nx), f64),
+        hol=sds((ny, nx), f64),
+        convct=sds((ny, nx), jnp.bool_),
+        lcbl=sds((ny, nx), jnp.int32),
+        temp=sds((nz, ny, nx), f64),
+        pres=sds((nz, ny, nx), f64),
+        h2o=sds((nz, ny, nx), f64),
+        rj=sds((nz, ny, nx, n_photab), f64),
+        het=sds((nz, ny, nx, n_het), f64),
+        seawater=sds((nz, ny, nx), f64),
+        lsunlight=sds((nz, ny, nx), jnp.bool_),
+        vd=sds((ny, nx, n_spc), f64),
+        emis=sds((ny, nx, n_spc), f64),
+        airdens=sds((nz, ny, nx), f64),
+        aero_vd=aero_2d_a,
+        aero_emis=aero_2d_a,
+        nr_vd=sds((ny, nx, n_nr), f64),
+        nr_emis=sds((ny, nx, n_nr), f64),
+    )
+    grid_a = Grid3D(dx1=12000.0, dx2=12000.0, x3face=sds((nz + 1,), f64))
+    q_a = sds((nz, ny, nx, n_tot), f64)
+    rhoj_a = met_a.rhoj
+    k11_a = sds((nz, ny, nx + 1), f64)
+    k22_a = sds((nz, ny + 1, nx), f64)
+    dt_cfl_a = sds((), f64)
+
+    # 1. Per-operator VJP residual bounds at full 12SE1 (35, 80, 100)
+    hadv_adapt_gib = _vjp_residual_gib(
+        lambda q, rj, m, g, xy: hadv_coupled_step(
+            q, rj, m.u, m.v, g.dx1, g.dx2, 300.0, xy_first=xy, max_substeps=16
+        ),
+        (q_a, rhoj_a),
+        (met_a, grid_a, state_a.xy_first),
+    )
+    hadv_static_gib = _vjp_residual_gib(
+        lambda q, rj, m, g, xy: hadv_coupled_step(
+            q, rj, m.u, m.v, g.dx1, g.dx2, 300.0, xy_first=xy, n_substeps=4
+        ),
+        (q_a, rhoj_a),
+        (met_a, grid_a, state_a.xy_first),
+    )
+    zadv_gib = _vjp_residual_gib(
+        lambda q, rj, rj0, g: zadv_coupled_step(
+            q, rj, rj0, 300.0, x3face=g.x3face, max_cfl_iter=30, max_vel_iter=50
+        ),
+        (q_a, rhoj_a),
+        (rhoj_a, grid_a),
+    )
+    # Differentiate HDIFF w.r.t. BOTH (q, rhoj) to match coupled post-ZADV AD
+    hdiff_gib = _vjp_residual_gib(
+        lambda q, rj, k11, k22, dtc, g: hdiff_coupled_step(
+            q, rj, k11, k22, g.dx1, g.dx2, 300.0, dt_cfl=dtc, max_substeps=32
+        ),
+        (q_a, rhoj_a),
+        (k11_a, k22_a, dt_cfl_a, grid_a),
+    )
+    grav_gib = _vjp_residual_gib(
+        lambda a, m: grav_setl_3d_step(
+            aero_map.aero_table, a, m.temp, m.pres, m.zf, 300.0, pres_in_atm=True, max_substeps=11
+        ),
+        (aero_a,),
+        (met_a,),
+    )
+    vdiff_gib = _vjp_residual_gib(
+        lambda s, m: vdiff_3d_step(
+            s,
+            m,
+            300.0,
+            max_substeps=64,
+            aero_table=aero_map.aero_table,
+            enable_grav_setl=True,
+            grav_setl_max_substeps=11,
+        ),
+        (state_a,),
+        (met_a,),
+    )
+
+    assert hadv_adapt_gib < 2.0, f"HADV adaptive VJP residuals too large: {hadv_adapt_gib:.2f} GiB"
+    assert hadv_static_gib < 2.0, f"HADV static VJP residuals too large: {hadv_static_gib:.2f} GiB"
+    assert zadv_gib < 2.0, f"ZADV VJP residuals too large: {zadv_gib:.2f} GiB"
+    assert hdiff_gib < 2.0, f"HDIFF coupled VJP residuals too large: {hdiff_gib:.2f} GiB"
+    assert grav_gib < 1.0, f"GRAV_SETL VJP residuals too large: {grav_gib:.2f} GiB"
+    assert vdiff_gib < 4.0, f"VDIFF+GRAV_SETL VJP residuals too large: {vdiff_gib:.2f} GiB"
+
+    # 2. Full 12-step run_3d_hour outer VJP residual & nested Jaxpr max-tensor bound
+    ros3_cfg = ROS3Config(rtol=1.0e-3, atol=1.0e-9, max_steps=128)
+    o3_idx = model.mech.species_index["O3"]
+
+    def _run_hr(st, m0, m1, g):
+        return run_3d_hour(
+            model.rtab,
+            model.ktab,
+            st,
+            m0,
+            g,
+            met_end=m1,
+            n_steps=12,
+            dt_sec=300.0,
+            ros3_config=ros3_cfg,
+            sparse_pattern=model.sparse_lu,
+            chem_chunk_size=8192,
+            chem_checkpoint_chunks=True,
+            checkpoint_operators=True,
+            vdiff_max_substeps=64,
+            hadv_max_substeps=16,
+            hdiff_max_substeps=32,
+            aero_map=aero_map,
+            enable_aero=True,
+            aero_chunk_z=1,
+            aero_checkpoint_chunks=True,
+            volinorg_n_substeps=4,
+            enable_grav_setl=True,
+            grav_setl_max_substeps=11,
+            enable_cldproc=False,
+        )
+
+    hour_vjp_gib = _vjp_residual_gib(_run_hr, (state_a,), (met_a, met_a, grid_a))
+    assert hour_vjp_gib < 12.0, f"run_3d_hour outer VJP residuals too large: {hour_vjp_gib:.2f} GiB"
+
+    def _bwd_hr(st, m0, m1, g):
+        return jax.grad(lambda s: jnp.sum(_run_hr(s, m0, m1, g).aconc[0, :, :, o3_idx]), allow_int=True)(st)
+
+    max_tensor_gib = _max_nested_jaxpr_tensor_gib(
+        jax.make_jaxpr(_bwd_hr)(state_a, met_a, met_a, grid_a)
+    )
+    assert max_tensor_gib < 5.0, (
+        f"Largest single tensor inside nested bwd_hour Jaxpr is {max_tensor_gib:.2f} GiB (>= 5 GiB)"
+    )
+
+
+def test_checkpointed_transport_and_vdiff_second_order_ad_vs_fd(model: CB6r5Model, aero_map):
+    """Verify exact 1st- and 2nd-order AD (`grad`, `jvp(grad)`) through checkpointed HADV/ZADV/HDIFF/VDIFF."""
+    state0, met, grid = _make_small_3d_problem(model, aero_map, nz=3, ny=3, nx=3)
+    rng = np.random.default_rng(2026)
+
+    # Use strictly positive, smoothly varying tracer fields (avoiding 1e-12 background
+    # species that cross zero / PPM limiter kinks under finite-difference perturbations).
+    zz = np.linspace(1.0, 0.7, 3)[:, None, None, None]
+    yy = np.linspace(0.8, 1.2, 3)[None, :, None, None]
+    xx = np.linspace(0.9, 1.3, 3)[None, None, :, None]
+    sp = np.array([0.5, 0.8, 1.1, 1.4])[None, None, None, :]
+    q0 = jnp.asarray(np.asarray(met.rhoj)[..., None] * zz * yy * xx * sp, dtype=jnp.float64)
+    dq = jnp.asarray(rng.standard_normal(q0.shape) * 1.0e-2, dtype=jnp.float64)
+    rhoj0 = met.rhoj
+    drhoj = jnp.asarray(rng.standard_normal(rhoj0.shape) * 1.0e-1, dtype=jnp.float64)
+
+    def _transport_loss(q_in, rj_in):
+        q1, rj1, _ = hadv_coupled_step(
+            q_in, rj_in, met.u, met.v, grid.dx1, grid.dx2, 300.0,
+            xy_first=state0.xy_first, max_substeps=16,
+        )
+        q2, rj2, _ = zadv_coupled_step(
+            q1, rj1, rj_in, 300.0, x3face=grid.x3face, epsf=1.0e-10, max_cfl_iter=16
+        )
+        k11 = jnp.full_like(met.u, 500.0)
+        k22 = jnp.full_like(met.v, 500.0)
+        q3 = hdiff_coupled_step(
+            q2, rj2, k11, k22, grid.dx1, grid.dx2, 300.0, max_substeps=16
+        )
+        return jnp.sum((q3 / rj2[..., None]) ** 2)
+
+    g_fn = jax.jit(jax.grad(_transport_loss, argnums=(0, 1)))
+    hvp_fn = jax.jit(lambda q, rj: jax.jvp(g_fn, (q, rj), (dq, drhoj))[1])
+    hvp_q, hvp_rj = hvp_fn(q0, rhoj0)
+
+    eps = 1.0e-6
+    gp_q, gp_rj = g_fn(q0 + eps * dq, rhoj0 + eps * drhoj)
+    gm_q, gm_rj = g_fn(q0 - eps * dq, rhoj0 - eps * drhoj)
+    fd_hvp_q = (gp_q - gm_q) / (2.0 * eps)
+    fd_hvp_rj = (gp_rj - gm_rj) / (2.0 * eps)
+
+    assert bool(jnp.all(jnp.isfinite(hvp_q)))
+    assert bool(jnp.all(jnp.isfinite(hvp_rj)))
+    np.testing.assert_allclose(np.asarray(hvp_q), np.asarray(fd_hvp_q), rtol=1.0e-5, atol=1.0e-9)
+    np.testing.assert_allclose(np.asarray(hvp_rj), np.asarray(fd_hvp_rj), rtol=1.0e-5, atol=1.0e-9)
+
+    # VDIFF + GRAV_SETL 2nd-order AD vs centered FD
+    c0 = state0.conc
+    dc = jnp.asarray(rng.standard_normal(c0.shape) * 1.0e-4, dtype=jnp.float64)
+
+    def _vdiff_loss(c_in):
+        st_in = dataclasses.replace(state0, conc=c_in)
+        st_out = vdiff_3d_step(
+            st_in, met, 300.0, max_substeps=16, aero_table=aero_map.aero_table,
+            enable_grav_setl=True, grav_setl_max_substeps=6,
+        )
+        return jnp.sum(st_out.conc ** 2) + 1.0e-4 * jnp.sum(st_out.ddep ** 2)
+
+    gv_fn = jax.jit(jax.grad(_vdiff_loss))
+    hvp_v = jax.jit(lambda c: jax.jvp(gv_fn, (c,), (dc,))[1])(c0)
+    fd_hvp_v = (gv_fn(c0 + eps * dc) - gv_fn(c0 - eps * dc)) / (2.0 * eps)
+    assert bool(jnp.all(jnp.isfinite(hvp_v)))
+    np.testing.assert_allclose(np.asarray(hvp_v), np.asarray(fd_hvp_v), rtol=1.0e-5, atol=1.0e-9)

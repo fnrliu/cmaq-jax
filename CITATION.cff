@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+title: "CMAQ-JAX: Differentiable 3D GPU-Native Atmospheric Chemical Transport Model in JAX"
+message: "If you use CMAQ-JAX in your research, please cite this software."
+type: software
+authors:
+  - family-names: Liu
+    given-names: Jiachen
+    affiliation: Independent Researcher
+version: 1.0.0
+date-released: "2026-12-06"
+license: MIT
+repository-code: "https://github.com/fnrliu/cmaq-jax"
+url: "https://github.com/fnrliu/cmaq-jax"
+abstract: >-
+  CMAQ-JAX (cmaq-jax) is an end-to-end differentiable, GPU-native 3D atmospheric
+  chemical transport model in JAX implementing the core science stack of U.S. EPA
+  CMAQ v6.0 (CB6r5_AE7_AQ, CRACMM2, and CRACMM3) with native 1st-order (DDM,
+  Adjoint) and 2nd-order (HDDM, HVP) automatic differentiation.
+keywords:
+  - atmospheric chemistry
+  - air quality modeling
+  - CMAQ
+  - JAX
+  - automatic differentiation
+  - adjoint
+  - GPU

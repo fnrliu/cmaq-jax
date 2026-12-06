@@ -1,0 +1,45 @@
+# =============================================================================
+# CMAQ-JAX Sensitivity Configuration — Atlanta 5x5 Surface O3 Adjoint Footprint
+# =============================================================================
+# Usage (GPU):
+#   XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py \
+#     --config configs/12se1_atlanta_o3_adjoint.yaml
+#
+# Override mode or chunking from CLI as needed, e.g.:
+#   ... --config configs/12se1_atlanta_o3_adjoint.yaml --chem-chunk-size 1024
+# =============================================================================
+
+run:
+  bundle_dir: ./data/bundle_12se1_48h
+  output_dir: ./outputs/adj_atlanta_o3
+  cache_dir: ./outputs/xla_cache
+  mode: adjoint                      # adjoint | ddm | hddm | hvp
+  start_hour: 15                     # 15 UTC (late morning EDT)
+  hours: 8                           # 15:00..23:00 UTC afternoon O3 window
+  dt_sec: 300.0
+  steps_per_hour: 12
+
+  physics:
+    cmaq_m8_compat: true
+
+  solver:
+    rtol: 1.0e-3
+    atol: 1.0e-7
+    ros3_max_steps: 32
+
+  # Reverse-mode adjoint uses smaller chem_chunk_size to fit comfortably in VRAM
+  chunking:
+    chem_chunk_size: 2048            # Use 1024 on L4 24GB
+    aero_chunk_z: 1
+    phot_chunk_y: 16
+    cld_chunk_y: 16
+
+  # Receptor & control specification
+  sensitivity:
+    objective: o3                    # o3 [ppbV] | pm25 [ug m^-3] | o3_pm25
+    receptor_y: 39                   # Atlanta grid row index iy in [0, ny-1]
+    receptor_x: 30                   # Atlanta grid col index ix in [0, nx-1]
+    receptor_radius: 2               # Half-width 2 -> 5x5 grid box (~60x60 km)
+    objective_hours: "15:23"         # Half-open absolute bundle hours [15, 23)
+    spatial_controls: true           # 2D (ny, nx, n_ctrl) emission footprint
+    ctrl_species: ["NO", "NO2", "ISOP"] # Control emission species

@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Run standalone smoke & core tests
+        run: |
+          pytest \
+            tests/test_mechparse.py \
+            tests/test_config.py \
+            tests/test_sparse_lu.py \
+            tests/test_rates_and_kinetics.py \
+            tests/test_multi_mechanism.py \
+            tests/test_mixed_precision.py \
+            tests/test_sfc_hono.py \
+            tests/test_12se1_cli.py -k "not test_step5_cli_preprocess_and_gpu_runner_all_modes"
+      - name: Run zero-data 0D demo
+        run: python examples/demo_0d_box.py

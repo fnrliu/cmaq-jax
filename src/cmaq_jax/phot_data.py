@@ -1,0 +1,1040 @@
+"""Parsers for CMAQ inline photolysis data tables (`CSQY_DATA` and `PHOT_OPTICS.dat`).
+
+Parses CMAQ v6.0 ASCII photolysis cross-section/quantum-yield tables
+(`CSQY_DATA_<mech>`) and optical-property lookup tables (`PHOT_OPTICS.dat`)
+into immutable JAX PyTrees (`PhotTable` and `OpticsTable`) registered with
+`jax.tree_util.register_dataclass`.
+
+Units follow CMAQ's inline photolysis conventions (`CSQY_DATA.F`, `PHOT_MOD.F`):
+- Wavelengths (`wl_start`, `wl_eff`, `wl_end`): `[nm]`
+- Extraterrestrial solar photon flux (`fext`): `[photons cm^-2 s^-1]`
+- Reference temperatures (`temp_ref`, `temp_o3_strat`): `[K]`
+- Absorption & Rayleigh cross sections (`cs_ref`, `xo3cs`, `srayl`): `[cm^2]`
+- Quantum yields (`qy_ref`): `[dimensionless]`
+- Cloud mass extinction (`cld_beta_lwc`, `liq_ext`, `ice_ext`): `[m^2 g^-1]`
+  (equivalently `[m^-1 / (g m^-3)]`)
+- Cloud droplet radii (`radius_liquid`) and ice effective diameters
+  (`diameter_ice`): `[um]`
+- Asymmetry factors, co-albedos, delta-transmission, refractive indices,
+  and surface albedos: `[dimensionless]`
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import partial
+import gzip
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from ._cmaq_data import resolve_cmaq_file
+from .mechparse.ir import Mechanism
+
+DEFAULT_CSQY_PATH = resolve_cmaq_file("MECHS/cb6r5_ae7_aq/CSQY_DATA_cb6r5_ae7_aq")
+DEFAULT_OPTICS_PATH = resolve_cmaq_file("phot/inline/PHOT_OPTICS.dat")
+_DEFAULT_OMI_RAW = resolve_cmaq_file("phot/inline/omi_cmaq_2005through2024_27x27.dat")
+DEFAULT_OMI_PATH = (
+    _DEFAULT_OMI_RAW
+    if _DEFAULT_OMI_RAW.is_file()
+    else resolve_cmaq_file("phot/inline/omi_cmaq_2005through2024_27x27.dat.gz")
+)
+
+# CMAQ CSQY_DATA.F density/pressure adjustment codes (0..19)
+ADJ_NONE = 0
+ADJ_ACETALDEHYDE = 1
+ADJ_HIGHER_ALDEHYDES = 2
+ADJ_METHYL_VINYL_KETONE = 3
+ADJ_METHYL_ACROLEIN = 4
+ADJ_METHYL_ETHYL_KETONE = 5
+ADJ_METHYL_GLYOXAL_IUPAC04 = 6
+ADJ_ACROLEIN = 7
+ADJ_FORMALDEHYDE_MOLECULAR = 8
+ADJ_ACETONE = 9
+ADJ_KETONE_LEGACY = 10
+ADJ_KETONE_RACM2 = 11
+ADJ_GLYOXAL_RACM2 = 12
+ADJ_METHYL_GLYOXAL_LEGACY = 13
+ADJ_NBUTYRALDEHYDE = 14
+ADJ_BIACETYL = 15
+ADJ_ACETONE_CH3CO = 16
+ADJ_GLYOXAL_IUPAC_2013 = 17
+ADJ_CH3CHO_IUPAC2013 = 18
+ADJ_METHYL_VINYL_KETONE_JPL19 = 19
+
+# Exact Cameron-Smith (2000) acetone parameters for 7-band Fast-JX (CSQY_DATA.F)
+_ACETONE_OP0 = np.array(
+    [
+        [2.982e-20, 1.301e-20, 4.321e-21, 1.038e-21, 5.878e-23, 1.529e-25, 0.0],
+        [3.255e-20, 1.476e-20, 5.179e-21, 1.304e-21, 9.619e-23, 2.671e-25, 0.0],
+    ],
+    dtype=np.float64,
+)
+_ACETONE_YY30 = np.array(
+    [5.651e-20, 1.595e-19, 2.134e-19, 1.262e-19, 1.306e-19, 1.548e-19, 0.0],
+    dtype=np.float64,
+)
+
+# Exact reaction-name -> adjustment-code table from CSQY_DATA.F (DEFINE_CSQY_ADJUST)
+_CSQY_ADJUST_MAP: dict[str, int] = {
+    # ACETALDEHYDE
+    "CCHO_R": ADJ_ACETALDEHYDE,
+    "CCHO_R_SAPRC99": ADJ_ACETALDEHYDE,
+    "CH3CHO_RACM2": ADJ_ACETALDEHYDE,
+    "ALD2_R_IUPAC10": ADJ_ACETALDEHYDE,
+    "ALD2_R_IUPAC13": ADJ_ACETALDEHYDE,
+    # CH3CHO_IUPAC2013
+    "CCHO_R1_MCMv32": ADJ_CH3CHO_IUPAC2013,
+    "CCHO_R2_MCMv32": ADJ_CH3CHO_IUPAC2013,
+    # NBUTYRALDEHYDE
+    "NC3CHO_R_MCMv32": ADJ_NBUTYRALDEHYDE,
+    "NC3CHO_M_MCMv32": ADJ_NBUTYRALDEHYDE,
+    # HIGHER_ALDEHYDES
+    "C2CHO": ADJ_HIGHER_ALDEHYDES,
+    "ALD_RACM2": ADJ_HIGHER_ALDEHYDES,
+    "BALD_RACM2": ADJ_HIGHER_ALDEHYDES,
+    "UALD_RACM2": ADJ_HIGHER_ALDEHYDES,
+    "ALDX_R_IUPAC10": ADJ_HIGHER_ALDEHYDES,
+    "ALDX_R_IUPAC13": ADJ_HIGHER_ALDEHYDES,
+    # METHYL_VINYL_KETONE
+    "MVK_06": ADJ_METHYL_VINYL_KETONE,
+    "MVK_JPL19": ADJ_METHYL_VINYL_KETONE_JPL19,
+    # METHYL_ACROLEIN
+    "MACR_06": ADJ_METHYL_ACROLEIN,
+    "MACR_RACM2": ADJ_METHYL_ACROLEIN,
+    "MACR_MCMv32": ADJ_METHYL_ACROLEIN,
+    # METHYL_ETHYL_KETONE
+    "MEK_06": ADJ_METHYL_ETHYL_KETONE,
+    "MEK_MCMv32": ADJ_METHYL_ETHYL_KETONE,
+    # METHYL_GLYOXAL_IUPAC04
+    "MGLY_06": ADJ_METHYL_GLYOXAL_IUPAC04,
+    "BACL_07": ADJ_METHYL_GLYOXAL_IUPAC04,
+    "MGLY_IUPAC04": ADJ_METHYL_GLYOXAL_IUPAC04,
+    "MGLY_IUPAC10": ADJ_METHYL_GLYOXAL_IUPAC04,
+    # ACROLEIN
+    "ACRO_09": ADJ_ACROLEIN,
+    # BIACETYL
+    "BIACET_MCMv32": ADJ_BIACETYL,
+    # FORMALDEHYDE_MOLECULAR
+    "HCHO_M_MCMv32": ADJ_FORMALDEHYDE_MOLECULAR,
+    "HCHOM_06": ADJ_FORMALDEHYDE_MOLECULAR,
+    "HCHO_M_SAPRC99": ADJ_FORMALDEHYDE_MOLECULAR,
+    "HCHO_MOL_RACM2": ADJ_FORMALDEHYDE_MOLECULAR,
+    "FORM_M_IUPAC10": ADJ_FORMALDEHYDE_MOLECULAR,
+    "FORM_M_IUPAC13": ADJ_FORMALDEHYDE_MOLECULAR,
+    "HCHO_MOL_JPL19": ADJ_FORMALDEHYDE_MOLECULAR,
+    # ACETONE
+    "ACET_06": ADJ_ACETONE,
+    "ACETONE": ADJ_ACETONE,
+    "CH3COCH3_RACM2": ADJ_ACETONE,
+    "ACET_IUPAC10": ADJ_ACETONE,
+    # KETONE_LEGACY
+    "KETONE": ADJ_KETONE_LEGACY,
+    # KETONE_RACM2
+    "KET_RACM2": ADJ_KETONE_RACM2,
+    "KET_JGR19": ADJ_KETONE_RACM2,
+    "HKET_RACM2": ADJ_KETONE_RACM2,
+    "MEK_RACM2": ADJ_KETONE_RACM2,
+    "MEK_JGR19": ADJ_KETONE_RACM2,
+    "MVK_RACM2": ADJ_KETONE_RACM2,
+    # GLYOXAL_RACM2
+    "GLYH2_RACM2": ADJ_GLYOXAL_RACM2,
+    "GLYF_RACM2": ADJ_GLYOXAL_RACM2,
+    "GLYHX_RACM2": ADJ_GLYOXAL_RACM2,
+    "MGLY_RACM2": ADJ_GLYOXAL_RACM2,
+    # GLYOXAL_IUPAC_2013
+    "GLYOX_R_CRI": ADJ_GLYOXAL_IUPAC_2013,
+    "GLY_R_IUPAC10": ADJ_GLYOXAL_IUPAC_2013,
+    "GLY_R_IUPAC13": ADJ_GLYOXAL_IUPAC_2013,
+    "GLYHX_JPL19": ADJ_GLYOXAL_IUPAC_2013,
+    # METHYL_GLYOXAL_LEGACY
+    "MGLY_ADJ": ADJ_METHYL_GLYOXAL_LEGACY,
+    "MGLY_ABS": ADJ_METHYL_GLYOXAL_LEGACY,
+    # ACETONE_CH3CO
+    "ACET_R2_CRI": ADJ_ACETONE_CH3CO,
+    "CH3COCH3A_JPL19": ADJ_ACETONE_CH3CO,
+}
+
+_NO2_NAMES = frozenset({"NO2", "NO2_SAPRC99", "NO2_06", "NO2_RACM2", "NO2_IUPAC10"})
+_O3O3P_NAMES = frozenset(
+    {"O3O3P", "O3O3P_SAPRC99", "O3O3P_06", "O3_O3P_IUPAC04", "O3O3P_NASA06", "O3_O3P_IUPAC10"}
+)
+_O3O1D_NAMES = frozenset(
+    {"O3O1D", "O3O1D_SAPRC99", "O3O1D_06", "O3_O1D_IUPAC04", "O3O1D_NASA06", "O3_O1D_IUPAC10"}
+)
+_FORM_R_NAMES = frozenset(
+    {
+        "HCHOR_06",
+        "HCHO_R_SAPRC99",
+        "HCHO_RAD_RACM2",
+        "FORM_R_IUPAC10",
+        "FORM_R_IUPAC13",
+        "HCHO_R_MCMv32",
+        "HCHO_RAD_JPL19",
+    }
+)
+_ACET_FJX_NAMES = frozenset({"ACETONE", "CH3COCH3_RACM2", "ACET_IUPAC10"})
+
+
+def compute_rayleigh_cross_section(wl_nm: np.ndarray) -> np.ndarray:
+    """Compute Nicolet (1984) molecular Rayleigh scattering cross sections (`GETSRAY`).
+
+    Args:
+        wl_nm: Effective wavelengths, shape `(n_wl,)` `[nm]`.
+
+    Returns:
+        Rayleigh scattering cross sections `srayl`, shape `(n_wl,)` `[cm^2]`.
+    """
+    wmicrn = 1.0e-3 * np.asarray(wl_nm, dtype=np.float64)
+    wmicrn1 = 1.0 / wmicrn
+    xx = np.where(
+        wmicrn <= 0.55,
+        3.6772 + 0.389 * wmicrn + 0.09426 * wmicrn1,
+        4.04,
+    )
+    return 4.02e-28 * (wmicrn1 ** xx)
+
+
+@partial(
+    jax.tree_util.register_dataclass,
+    data_fields=[
+        "wl_start",
+        "wl_eff",
+        "wl_end",
+        "wavenumber",
+        "fext",
+        "srayl",
+        "temp_ref",
+        "cs_ref",
+        "qy_ref",
+        "temp_o3_strat",
+        "xo3cs",
+        "iphi0_mgly",
+        "kmgly",
+        "iphi0_ch3cho",
+        "iphis_ch3cho",
+        "kch3cho",
+        "max_gly_r",
+        "acetone_op0",
+        "acetone_yy30",
+    ],
+    meta_fields=[
+        "mechanism_name",
+        "phot_names",
+        "n_wl",
+        "n_temp",
+        "n_phot",
+        "n_temp_strat",
+        "idx_no2",
+        "idx_o3o3p",
+        "idx_o3o1d",
+        "idx_form_r",
+        "idx_acet",
+        "csqy_adjust",
+    ],
+)
+@dataclass(frozen=True)
+class PhotTable:
+    """Immutable JAX PyTree of CMAQ `CSQY_DATA` cross sections and quantum yields.
+
+    Attributes:
+        mechanism_name: Mechanism identifier from `CSQY_DATA` header.
+        phot_names: Photolysis rate names aligned with `mech.photab`, length `n_phot`.
+        n_wl: Number of inline spectral wavelength bins (`7` in CMAQ Fast-JX).
+        n_temp: Number of reference temperatures for CS/QY (`6` in CMAQ).
+        n_phot: Number of mechanism photolysis rates (`32` for CB6r5).
+        n_temp_strat: Number of stratospheric O3 reference temperatures (`6`).
+        idx_no2: 0-based index of NO2 photolysis rate in `phot_names`.
+        idx_o3o3p: 0-based index of O3 -> O(3P) photolysis rate in `phot_names`.
+        idx_o3o1d: 0-based index of O3 -> O(1D) photolysis rate (`-1` if absent).
+        idx_form_r: 0-based index of radical formaldehyde channel (`-1` if absent).
+        idx_acet: 0-based index of 7-band Cameron-Smith acetone channel (`-1` if absent).
+        csqy_adjust: Tuple of length `n_phot` of CMAQ `CSQY_ADJUST` integer codes.
+        wl_start: Bin start wavelengths, shape `(n_wl,)` `[nm]`.
+        wl_eff: Bin effective wavelengths, shape `(n_wl,)` `[nm]`.
+        wl_end: Bin end wavelengths, shape `(n_wl,)` `[nm]`.
+        wavenumber: Effective wavenumbers `1e7 / wl_eff`, shape `(n_wl,)` `[cm^-1]`.
+        fext: Top-of-atmosphere solar photon flux at 1 AU, shape `(n_wl,)`
+            `[photons cm^-2 s^-1]`.
+        srayl: Nicolet (1984) Rayleigh scattering cross sections, shape `(n_wl,)` `[cm^2]`.
+        temp_ref: Reference temperature grid for CS/QY, shape `(n_temp,)` `[K]`.
+        cs_ref: Absorption cross sections, shape `(n_temp, n_wl, n_phot)` `[cm^2]`.
+        qy_ref: Effective quantum yields, shape `(n_temp, n_wl, n_phot)` `[dimensionless]`.
+        temp_o3_strat: Stratospheric O3 reference temperatures, shape `(n_temp_strat,)` `[K]`.
+        xo3cs: Stratospheric O3 cross sections, shape `(n_temp_strat, n_wl)` `[cm^2]`.
+        iphi0_mgly: Precomputed methyl-glyoxal zero-pressure inverse QY, shape `(n_wl,)` `[-]`.
+        kmgly: Precomputed methyl-glyoxal quenching coeff, shape `(n_wl,)` `[Torr^-1]`.
+        iphi0_ch3cho: Precomputed IUPAC 2013 acetaldehyde zero-P inv QY, shape `(n_wl,)` `[-]`.
+        iphis_ch3cho: Precomputed IUPAC 2013 acetaldehyde sfc-P inv QY, shape `(n_wl,)` `[-]`.
+        kch3cho: Precomputed IUPAC 2013 acetaldehyde quenching coeff, shape `(n_wl,)` `[cm^3]`.
+        max_gly_r: Maximum allowed radical glyoxal QY, shape `(n_wl,)` `[-]`.
+        acetone_op0: Cameron-Smith (2000) acetone effective CS params, shape `(2, 7)` `[cm^2]`.
+        acetone_yy30: Cameron-Smith (2000) acetone density params, shape `(7,)` `[cm^3]`.
+    """
+
+    mechanism_name: str
+    phot_names: tuple[str, ...]
+    n_wl: int
+    n_temp: int
+    n_phot: int
+    n_temp_strat: int
+    idx_no2: int
+    idx_o3o3p: int
+    idx_o3o1d: int
+    idx_form_r: int
+    idx_acet: int
+    csqy_adjust: tuple[int, ...]
+
+    wl_start: jax.Array
+    wl_eff: jax.Array
+    wl_end: jax.Array
+    wavenumber: jax.Array
+    fext: jax.Array
+    srayl: jax.Array
+    temp_ref: jax.Array
+    cs_ref: jax.Array
+    qy_ref: jax.Array
+    temp_o3_strat: jax.Array
+    xo3cs: jax.Array
+    iphi0_mgly: jax.Array
+    kmgly: jax.Array
+    iphi0_ch3cho: jax.Array
+    iphis_ch3cho: jax.Array
+    kch3cho: jax.Array
+    max_gly_r: jax.Array
+    acetone_op0: jax.Array
+    acetone_yy30: jax.Array
+
+
+@partial(
+    jax.tree_util.register_dataclass,
+    data_fields=[
+        "wl_start",
+        "wl_eff",
+        "wl_end",
+        "fsolar",
+        "cld_beta_lwc",
+        "cld_g",
+        "cld_coalbedo",
+        "refract_real",
+        "refract_imag",
+        "radius_liquid",
+        "liq_ext",
+        "liq_asy",
+        "liq_coa",
+        "diameter_ice",
+        "ice_ext",
+        "ice_asy",
+        "ice_coa",
+        "ice_del",
+        "zenith_coeff",
+        "season_coeff",
+        "snow_coeff",
+        "landuse_albedo_ref",
+        "default_alb",
+    ],
+    meta_fields=[
+        "n_wl",
+        "n_refract",
+        "refract_names",
+        "n_radius_liquid",
+        "n_diameter_ice",
+        "n_landuse_ref",
+        "landuse_names",
+    ],
+)
+@dataclass(frozen=True)
+class OpticsTable:
+    """Immutable JAX PyTree of CMAQ `PHOT_OPTICS.dat` cloud, aerosol, and albedo LUTs.
+
+    Attributes:
+        n_wl: Number of inline spectral wavelength bins (`7`).
+        n_refract: Number of aerosol refractive-index species (`16`).
+        refract_names: Aerosol refractive-index species names.
+        n_radius_liquid: Number of liquid cloud droplet radius bins (`58`).
+        n_diameter_ice: Number of ice particle effective diameter bins (`46`).
+        n_landuse_ref: Number of MODIS reference land-use albedo categories (`20`).
+        landuse_names: MODIS reference land-use category names.
+        wl_start: Bin start wavelengths, shape `(n_wl,)` `[nm]`.
+        wl_eff: Bin effective wavelengths, shape `(n_wl,)` `[nm]`.
+        wl_end: Bin end wavelengths, shape `(n_wl,)` `[nm]`.
+        fsolar: Reference solar photon flux, shape `(n_wl,)` `[photons cm^-2 s^-1]`.
+        cld_beta_lwc: 10-um reference cloud extinction / LWC, shape `(n_wl,)` `[m^2 g^-1]`.
+        cld_g: 10-um reference cloud asymmetry factor, shape `(n_wl,)` `[dimensionless]`.
+        cld_coalbedo: 10-um reference cloud co-albedo, shape `(n_wl,)` `[dimensionless]`.
+        refract_real: Aerosol real refractive index, shape `(n_refract, n_wl)` `[-]`.
+        refract_imag: Aerosol imaginary refractive index, shape `(n_refract, n_wl)` `[-]`.
+        radius_liquid: Liquid droplet radius grid, shape `(n_radius_liquid,)` `[um]`.
+        liq_ext: Liquid mass extinction coeff, shape `(n_radius_liquid, n_wl)` `[m^2 g^-1]`.
+        liq_asy: Liquid asymmetry factor, shape `(n_radius_liquid, n_wl)` `[-]`.
+        liq_coa: Liquid co-albedo, shape `(n_radius_liquid, n_wl)` `[-]`.
+        diameter_ice: Ice generalized effective diameter grid, shape `(n_diameter_ice,)` `[um]`.
+        ice_ext: Ice mass extinction coeff, shape `(n_diameter_ice, n_wl)` `[m^2 g^-1]`.
+        ice_asy: Ice asymmetry factor, shape `(n_diameter_ice, n_wl)` `[-]`.
+        ice_coa: Ice co-albedo, shape `(n_diameter_ice, n_wl)` `[-]`.
+        ice_del: Ice delta-transmission fraction, shape `(n_diameter_ice, n_wl)` `[-]`.
+        zenith_coeff: MODIS albedo SZA adjustment coeff, shape `(n_landuse_ref,)` `[-]`.
+        season_coeff: MODIS albedo seasonal adjustment coeff, shape `(n_landuse_ref,)` `[-]`.
+        snow_coeff: MODIS albedo snow-cover multiplier, shape `(n_landuse_ref,)` `[-]`.
+        landuse_albedo_ref: MODIS reference spectral albedos,
+            shape `(n_landuse_ref, n_wl)` `[-]`.
+        default_alb: CMAQ fallback spectral surface albedo (`0.05` for
+            `wl_eff <= 380.1 nm`, else `0.10`), shape `(n_wl,)` `[-]`.
+    """
+
+    n_wl: int
+    n_refract: int
+    refract_names: tuple[str, ...]
+    n_radius_liquid: int
+    n_diameter_ice: int
+    n_landuse_ref: int
+    landuse_names: tuple[str, ...]
+
+    wl_start: jax.Array
+    wl_eff: jax.Array
+    wl_end: jax.Array
+    fsolar: jax.Array
+    cld_beta_lwc: jax.Array
+    cld_g: jax.Array
+    cld_coalbedo: jax.Array
+    refract_real: jax.Array
+    refract_imag: jax.Array
+    radius_liquid: jax.Array
+    liq_ext: jax.Array
+    liq_asy: jax.Array
+    liq_coa: jax.Array
+    diameter_ice: jax.Array
+    ice_ext: jax.Array
+    ice_asy: jax.Array
+    ice_coa: jax.Array
+    ice_del: jax.Array
+    zenith_coeff: jax.Array
+    season_coeff: jax.Array
+    snow_coeff: jax.Array
+    landuse_albedo_ref: jax.Array
+    default_alb: jax.Array
+
+
+def _parse_kv_int(line: str, expected_key: str) -> int:
+    if "=" not in line:
+        raise ValueError(f"Expected '{expected_key} = <int>', got: {line!r}")
+    key, val = line.split("=", 1)
+    if expected_key not in key.strip():
+        raise ValueError(f"Expected key containing {expected_key!r}, got: {line!r}")
+    return int(val.strip().rstrip(","))
+
+
+def _split_csv_or_ws(line: str) -> list[str]:
+    return [tok for tok in line.replace(",", " ").split() if tok]
+
+
+def load_csqy_data(
+    mech: Mechanism | None = None,
+    path: str | Path = DEFAULT_CSQY_PATH,
+) -> PhotTable:
+    """Parse CMAQ's `CSQY_DATA` file into an immutable `PhotTable` JAX PyTree.
+
+    When `mech` is provided, photolysis reactions are reordered to match
+    `mech.photab` 1-to-1 so output arrays `rj[..., i]` align directly with
+    `RateTable.phot_tab` in `rates.py`.
+
+    Args:
+        mech: Optional parsed `Mechanism` IR whose `photab` defines reaction
+            ordering. If `None`, preserves the order in `CSQY_DATA`.
+        path: Path to a CMAQ `CSQY_DATA_<mech>` ASCII table.
+
+    Returns:
+        Immutable `PhotTable` JAX PyTree with `float64` arrays.
+    """
+    lines = Path(path).read_text(encoding="latin-1").splitlines()
+    n_lines = len(lines)
+    idx = 0
+
+    def next_line() -> str:
+        nonlocal idx
+        if idx >= n_lines:
+            raise ValueError(f"Unexpected EOF while parsing {path}")
+        line = lines[idx]
+        idx += 1
+        return line
+
+    # Line 1: Table for Mechanism = <MECHNAME>
+    header = next_line()
+    if "=" not in header:
+        raise ValueError(f"Invalid CSQY_DATA header: {header!r}")
+    mechanism_name = header.split("=", 1)[1].strip()
+
+    # Line 2: NPHOTAB = <N>
+    n_phot_file = _parse_kv_int(next_line(), "NPHOTAB")
+    next_line()  # comment line
+
+    file_phot_names: list[str] = []
+    for _ in range(n_phot_file):
+        file_phot_names.append(next_line().strip())
+
+    # NTEMP = <NT>
+    n_temp = _parse_kv_int(next_line(), "NTEMP")
+    next_line()  # comment line
+    temp_ref = np.zeros((n_temp,), dtype=np.float64)
+    for it in range(n_temp):
+        toks = _split_csv_or_ws(next_line())
+        temp_ref[it] = float(toks[1])
+
+    # Advance to N_INLINE_BAND = <NWL>
+    while idx < n_lines and "N_INLINE_BAND" not in lines[idx]:
+        idx += 1
+    n_wl = _parse_kv_int(next_line(), "N_INLINE_BAND")
+    next_line()  # column header comment
+
+    wl_start = np.zeros((n_wl,), dtype=np.float64)
+    wl_eff = np.zeros((n_wl,), dtype=np.float64)
+    wl_end = np.zeros((n_wl,), dtype=np.float64)
+    fext = np.zeros((n_wl,), dtype=np.float64)
+    for iw in range(n_wl):
+        toks = _split_csv_or_ws(next_line())
+        wl_start[iw] = float(toks[1])
+        wl_eff[iw] = float(toks[2])
+        wl_end[iw] = float(toks[3])
+        fext[iw] = float(toks[4])
+
+    # Skip comment lines until CS/EQY table begins
+    while idx < n_lines and lines[idx].lstrip().startswith("!"):
+        idx += 1
+
+    cs_file = np.zeros((n_temp, n_wl, n_phot_file), dtype=np.float64)
+    qy_file = np.zeros((n_temp, n_wl, n_phot_file), dtype=np.float64)
+    for ip in range(n_phot_file):
+        expected_name = file_phot_names[ip]
+        for it in range(n_temp):
+            cs_toks = _split_csv_or_ws(next_line())
+            if cs_toks[0] != expected_name or cs_toks[1] != "CS":
+                raise ValueError(
+                    f"Expected CS row for {expected_name!r}, got {cs_toks[:2]!r}"
+                )
+            cs_file[it, :, ip] = [float(x) for x in cs_toks[3 : 3 + n_wl]]
+
+            qy_toks = _split_csv_or_ws(next_line())
+            if qy_toks[0] != expected_name or qy_toks[1] not in ("EQY", "QY"):
+                raise ValueError(
+                    f"Expected EQY row for {expected_name!r}, got {qy_toks[:2]!r}"
+                )
+            qy_file[it, :, ip] = [float(x) for x in qy_toks[3 : 3 + n_wl]]
+
+    # Advance to NTEMP_STRAT = <NTS>
+    while idx < n_lines and "NTEMP_STRAT" not in lines[idx]:
+        idx += 1
+    n_temp_strat = _parse_kv_int(next_line(), "NTEMP_STRAT")
+    next_line()  # column header comment
+
+    temp_o3_strat = np.zeros((n_temp_strat,), dtype=np.float64)
+    xo3cs = np.zeros((n_temp_strat, n_wl), dtype=np.float64)
+    for it in range(n_temp_strat):
+        toks = _split_csv_or_ws(next_line())
+        if toks[0] != "O3_STRAT":
+            raise ValueError(f"Expected O3_STRAT row, got {toks[0]!r}")
+        temp_o3_strat[it] = float(toks[2])
+        xo3cs[it, :] = [float(x) for x in toks[3 : 3 + n_wl]]
+
+    # Reorder to match mech.photab if supplied (mirrors CMAQ INDEXR lookup)
+    file_index = {name: i for i, name in enumerate(file_phot_names)}
+    if mech is not None:
+        target_names = tuple(mech.photab)
+        order = []
+        for pname in target_names:
+            if pname not in file_index:
+                raise KeyError(
+                    f"Photolysis rate {pname!r} from mechanism {mech.name!r} "
+                    f"not found in {path}"
+                )
+            order.append(file_index[pname])
+        cs_ref = cs_file[:, :, order]
+        qy_ref = qy_file[:, :, order]
+        phot_names = target_names
+    else:
+        cs_ref = cs_file
+        qy_ref = qy_file
+        phot_names = tuple(file_phot_names)
+
+    n_phot = len(phot_names)
+
+    # Identify special CMAQ photolysis reaction indices
+    idx_no2 = -1
+    idx_o3o3p = -1
+    idx_o3o1d = -1
+    idx_form_r = -1
+    idx_acet = -1
+    idx_glyh2 = -1
+    idx_glyf = -1
+    adjust_codes: list[int] = []
+
+    for ip, name in enumerate(phot_names):
+        if name in _NO2_NAMES:
+            idx_no2 = ip
+        if name in _O3O3P_NAMES:
+            idx_o3o3p = ip
+        if name in _O3O1D_NAMES:
+            idx_o3o1d = ip
+        if name in _FORM_R_NAMES:
+            idx_form_r = ip
+        if name in _ACET_FJX_NAMES and n_wl == 7:
+            idx_acet = ip
+        if name == "GLYH2_JPL19":
+            idx_glyh2 = ip
+        if name == "GLYF_JPL19":
+            idx_glyf = ip
+        adjust_codes.append(_CSQY_ADJUST_MAP.get(name, ADJ_NONE))
+
+    if idx_no2 < 0 or idx_o3o3p < 0:
+        raise ValueError(
+            f"Mandatory NO2 ({idx_no2}) or O3_O3P ({idx_o3o3p}) cross section "
+            f"missing from {path}"
+        )
+
+    # Precompute wavelength-dependent coefficients for GET_CSQY adjustments
+    wavenumber = 1.0e7 / wl_eff
+    srayl = compute_rayleigh_cross_section(wl_eff)
+
+    # Methyl glyoxal IUPAC 2004/2010 quenching coefficients (CSQY_DATA.F lines 2006-2012)
+    iphi0_mgly = np.where(
+        wl_eff < 380.41,
+        1.0,
+        np.maximum(2.755e6 * np.exp(-5639.0 / wl_eff), 1.0e3),
+    )
+    kmgly = np.where(
+        wl_eff < 380.41,
+        7.08021e-3,
+        np.maximum(1.93e4 * np.exp(-5639.0 / wl_eff), 7.00590),
+    )
+
+    # Acetaldehyde IUPAC 2013 coefficients (CSQY_DATA.F lines 1975-1986)
+    inv_wl = 1.0 / wl_eff
+    kch3cho = np.where(
+        wl_eff <= 608.0,
+        1.0e-21 * (1.04e27 * np.exp(-1.792e4 * inv_wl) + 1.48e6 * np.exp(-3.211e3 * inv_wl)),
+        1.64731e-7,
+    )
+    iphi0_ch3cho = np.where(
+        wl_eff <= 608.0,
+        1.0 + np.exp(0.2627801 * (wl_eff - 320.56)),
+        5.50947e32,
+    )
+    iphis_ch3cho = np.where(
+        wl_eff <= 608.0,
+        iphi0_ch3cho + 2.465e19 * kch3cho,
+        5.50946e32,
+    )
+
+    # Maximum glyoxal radical QY (CSQY_DATA.F lines 2034-2043)
+    max_gly_r = np.ones((n_wl,), dtype=np.float64)
+    if idx_glyh2 >= 0 and idx_glyf >= 0:
+        max_gly_r = np.maximum(0.0, 1.0 - (qy_ref[0, :, idx_glyh2] + qy_ref[0, :, idx_glyf]))
+    elif idx_glyh2 >= 0:
+        max_gly_r = np.maximum(0.0, 1.0 - qy_ref[0, :, idx_glyh2])
+    elif idx_glyf >= 0:
+        max_gly_r = np.maximum(0.0, 1.0 - qy_ref[0, :, idx_glyf])
+
+    return PhotTable(
+        mechanism_name=mechanism_name,
+        phot_names=phot_names,
+        n_wl=n_wl,
+        n_temp=n_temp,
+        n_phot=n_phot,
+        n_temp_strat=n_temp_strat,
+        idx_no2=idx_no2,
+        idx_o3o3p=idx_o3o3p,
+        idx_o3o1d=idx_o3o1d,
+        idx_form_r=idx_form_r,
+        idx_acet=idx_acet,
+        csqy_adjust=tuple(adjust_codes),
+        wl_start=jnp.asarray(wl_start, dtype=jnp.float64),
+        wl_eff=jnp.asarray(wl_eff, dtype=jnp.float64),
+        wl_end=jnp.asarray(wl_end, dtype=jnp.float64),
+        wavenumber=jnp.asarray(wavenumber, dtype=jnp.float64),
+        fext=jnp.asarray(fext, dtype=jnp.float64),
+        srayl=jnp.asarray(srayl, dtype=jnp.float64),
+        temp_ref=jnp.asarray(temp_ref, dtype=jnp.float64),
+        cs_ref=jnp.asarray(cs_ref, dtype=jnp.float64),
+        qy_ref=jnp.asarray(qy_ref, dtype=jnp.float64),
+        temp_o3_strat=jnp.asarray(temp_o3_strat, dtype=jnp.float64),
+        xo3cs=jnp.asarray(xo3cs, dtype=jnp.float64),
+        iphi0_mgly=jnp.asarray(iphi0_mgly, dtype=jnp.float64),
+        kmgly=jnp.asarray(kmgly, dtype=jnp.float64),
+        iphi0_ch3cho=jnp.asarray(iphi0_ch3cho, dtype=jnp.float64),
+        iphis_ch3cho=jnp.asarray(iphis_ch3cho, dtype=jnp.float64),
+        kch3cho=jnp.asarray(kch3cho, dtype=jnp.float64),
+        max_gly_r=jnp.asarray(max_gly_r, dtype=jnp.float64),
+        acetone_op0=jnp.asarray(_ACETONE_OP0, dtype=jnp.float64),
+        acetone_yy30=jnp.asarray(_ACETONE_YY30, dtype=jnp.float64),
+    )
+
+
+def load_optics_data(path: str | Path = DEFAULT_OPTICS_PATH) -> OpticsTable:
+    """Parse CMAQ's `PHOT_OPTICS.dat` file into an immutable `OpticsTable` JAX PyTree.
+
+    Args:
+        path: Path to CMAQ `PHOT_OPTICS.dat`.
+
+    Returns:
+        Immutable `OpticsTable` JAX PyTree with `float64` arrays.
+    """
+    lines = Path(path).read_text(encoding="latin-1").splitlines()
+    n_lines = len(lines)
+    idx = 0
+
+    def next_line() -> str:
+        nonlocal idx
+        if idx >= n_lines:
+            raise ValueError(f"Unexpected EOF while parsing {path}")
+        line = lines[idx]
+        idx += 1
+        return line
+
+    def advance_to(token: str) -> str:
+        nonlocal idx
+        while idx < n_lines and token not in lines[idx]:
+            idx += 1
+        return next_line()
+
+    # 1. Wavelength bands & 10-um reference cloud properties
+    n_wl = _parse_kv_int(advance_to("N_INLINE_BAND"), "N_INLINE_BAND")
+    while idx < n_lines and lines[idx].lstrip().startswith("!"):
+        idx += 1
+
+    wl_start = np.zeros((n_wl,), dtype=np.float64)
+    wl_eff = np.zeros((n_wl,), dtype=np.float64)
+    wl_end = np.zeros((n_wl,), dtype=np.float64)
+    fsolar = np.zeros((n_wl,), dtype=np.float64)
+    cld_beta_lwc = np.zeros((n_wl,), dtype=np.float64)
+    cld_g = np.zeros((n_wl,), dtype=np.float64)
+    cld_coalbedo = np.zeros((n_wl,), dtype=np.float64)
+
+    for iw in range(n_wl):
+        toks = _split_csv_or_ws(next_line())
+        wl_start[iw] = float(toks[1])
+        wl_eff[iw] = float(toks[2])
+        wl_end[iw] = float(toks[3])
+        fsolar[iw] = float(toks[4])
+        cld_beta_lwc[iw] = float(toks[5])
+        cld_g[iw] = float(toks[6])
+        cld_coalbedo[iw] = float(toks[7])
+
+    # 2. Aerosol complex refractive indices
+    n_refract = _parse_kv_int(advance_to("NAERO_REFRACT"), "NAERO_REFRACT")
+    names_line = advance_to("NAMES_REFRACT_INDX")
+    refract_names = tuple(_split_csv_or_ws(names_line.split("=", 1)[1]))
+    if len(refract_names) != n_refract:
+        raise ValueError(
+            f"Expected {n_refract} refractive index names, got {len(refract_names)}"
+        )
+    while idx < n_lines and lines[idx].lstrip().startswith("!"):
+        idx += 1
+
+    refract_real = np.zeros((n_refract, n_wl), dtype=np.float64)
+    refract_imag = np.zeros((n_refract, n_wl), dtype=np.float64)
+    for iw in range(n_wl):
+        toks = _split_csv_or_ws(next_line())
+        vals = [float(x) for x in toks[4 : 4 + 2 * n_refract]]
+        for ir in range(n_refract):
+            refract_real[ir, iw] = vals[2 * ir]
+            refract_imag[ir, iw] = vals[2 * ir + 1]
+
+    # 3. Liquid droplet optical LUT (Hu & Stamnes 1993)
+    n_radius_liquid = _parse_kv_int(advance_to("NRADIUS_LIQUID"), "NRADIUS_LIQUID")
+    radius_liquid = np.zeros((n_radius_liquid,), dtype=np.float64)
+    liq_ext = np.zeros((n_radius_liquid, n_wl), dtype=np.float64)
+    liq_asy = np.zeros((n_radius_liquid, n_wl), dtype=np.float64)
+    liq_coa = np.zeros((n_radius_liquid, n_wl), dtype=np.float64)
+
+    for expected_qty, arr in (("LIQ_EXT", liq_ext), ("LIQ_ASY", liq_asy), ("LIQ_COA", liq_coa)):
+        advance_to("QUANTITY")
+        for ir in range(n_radius_liquid):
+            toks = _split_csv_or_ws(next_line())
+            if toks[0] != expected_qty:
+                raise ValueError(f"Expected {expected_qty}, got {toks[0]!r}")
+            radius_liquid[ir] = float(toks[1])
+            arr[ir, :] = [float(x) for x in toks[2 : 2 + n_wl]]
+
+    # 4. Ice crystal optical LUT (Fu 1996)
+    n_diameter_ice = _parse_kv_int(advance_to("NDIAM_ICE"), "NDIAM_ICE")
+    diameter_ice = np.zeros((n_diameter_ice,), dtype=np.float64)
+    ice_ext = np.zeros((n_diameter_ice, n_wl), dtype=np.float64)
+    ice_asy = np.zeros((n_diameter_ice, n_wl), dtype=np.float64)
+    ice_coa = np.zeros((n_diameter_ice, n_wl), dtype=np.float64)
+    ice_del = np.zeros((n_diameter_ice, n_wl), dtype=np.float64)
+
+    for expected_qty, arr in (
+        ("ICE_EXT", ice_ext),
+        ("ICE_ASY", ice_asy),
+        ("ICE_COA", ice_coa),
+        ("ICE_DEL", ice_del),
+    ):
+        advance_to("QUANTITY")
+        for ii in range(n_diameter_ice):
+            toks = _split_csv_or_ws(next_line())
+            if toks[0] != expected_qty:
+                raise ValueError(f"Expected {expected_qty}, got {toks[0]!r}")
+            diameter_ice[ii] = float(toks[1])
+            arr[ii, :] = [float(x) for x in toks[2 : 2 + n_wl]]
+
+    # 5. MODIS reference surface albedo table
+    n_landuse_ref = _parse_kv_int(advance_to("NUMB_LANDUSE_MODIS"), "NUMB_LANDUSE_MODIS")
+    advance_to("LANDUSE_CATEGORY")
+
+    landuse_names: list[str] = []
+    zenith_coeff = np.zeros((n_landuse_ref,), dtype=np.float64)
+    season_coeff = np.zeros((n_landuse_ref,), dtype=np.float64)
+    snow_coeff = np.zeros((n_landuse_ref,), dtype=np.float64)
+    for il in range(n_landuse_ref):
+        line = next_line()
+        # Fixed format in CMAQ CSQY_DATA.F: 4X,A30,1X,3(F8.3,2X)
+        landuse_names.append(line[4:34].strip())
+        nums = _split_csv_or_ws(line[34:])
+        zenith_coeff[il] = float(nums[0])
+        season_coeff[il] = float(nums[1])
+        snow_coeff[il] = float(nums[2])
+
+    advance_to("LANDUSE CATEGORY")
+    landuse_albedo_ref = np.zeros((n_landuse_ref, n_wl), dtype=np.float64)
+    for il in range(n_landuse_ref):
+        line = next_line()
+        # Fixed format in CMAQ CSQY_DATA.F: A30,1X,40(1PE13.6,2X)
+        nums = _split_csv_or_ws(line[31:])
+        landuse_albedo_ref[il, :] = [float(x) for x in nums[:n_wl]]
+
+    # CMAQ default albedo fallback (CSQY_DATA.F lines 1389-1395)
+    default_alb = np.where(wl_eff <= 380.1, 0.05, 0.10)
+
+    return OpticsTable(
+        n_wl=n_wl,
+        n_refract=n_refract,
+        refract_names=refract_names,
+        n_radius_liquid=n_radius_liquid,
+        n_diameter_ice=n_diameter_ice,
+        n_landuse_ref=n_landuse_ref,
+        landuse_names=tuple(landuse_names),
+        wl_start=jnp.asarray(wl_start, dtype=jnp.float64),
+        wl_eff=jnp.asarray(wl_eff, dtype=jnp.float64),
+        wl_end=jnp.asarray(wl_end, dtype=jnp.float64),
+        fsolar=jnp.asarray(fsolar, dtype=jnp.float64),
+        cld_beta_lwc=jnp.asarray(cld_beta_lwc, dtype=jnp.float64),
+        cld_g=jnp.asarray(cld_g, dtype=jnp.float64),
+        cld_coalbedo=jnp.asarray(cld_coalbedo, dtype=jnp.float64),
+        refract_real=jnp.asarray(refract_real, dtype=jnp.float64),
+        refract_imag=jnp.asarray(refract_imag, dtype=jnp.float64),
+        radius_liquid=jnp.asarray(radius_liquid, dtype=jnp.float64),
+        liq_ext=jnp.asarray(liq_ext, dtype=jnp.float64),
+        liq_asy=jnp.asarray(liq_asy, dtype=jnp.float64),
+        liq_coa=jnp.asarray(liq_coa, dtype=jnp.float64),
+        diameter_ice=jnp.asarray(diameter_ice, dtype=jnp.float64),
+        ice_ext=jnp.asarray(ice_ext, dtype=jnp.float64),
+        ice_asy=jnp.asarray(ice_asy, dtype=jnp.float64),
+        ice_coa=jnp.asarray(ice_coa, dtype=jnp.float64),
+        ice_del=jnp.asarray(ice_del, dtype=jnp.float64),
+        zenith_coeff=jnp.asarray(zenith_coeff, dtype=jnp.float64),
+        season_coeff=jnp.asarray(season_coeff, dtype=jnp.float64),
+        snow_coeff=jnp.asarray(snow_coeff, dtype=jnp.float64),
+        landuse_albedo_ref=jnp.asarray(landuse_albedo_ref, dtype=jnp.float64),
+        default_alb=jnp.asarray(default_alb, dtype=jnp.float64),
+    )
+
+
+@dataclass(frozen=True)
+class OMITable:
+    """Parsed CMAQ OMI/TOMS total ozone column lookup table (`o3totcol.f`).
+
+    Attributes:
+        times: Decimal-year timestamps, shape `(nt,)` `[yr]`, monotonically increasing.
+        lats: Grid latitudes ordered North-to-South, shape `(nlat,)` `[deg]`.
+        lons: Grid longitudes ordered `-180 .. +180`, shape `(nlon,)` `[deg]`.
+        ozone: Total column ozone grid, shape `(nt, nlat, nlon)` `[DU]`
+            (missing values <= 0.0; cyclic dateline enforced `ozone[:, :, -1] = ozone[:, :, 0]`).
+    """
+
+    times: np.ndarray
+    lats: np.ndarray
+    lons: np.ndarray
+    ozone: np.ndarray
+
+
+def _yr2day(year: int) -> float:
+    """Return reciprocal days in calendar year (`1/366` for leap years, else `1/365`)."""
+    is_leap = (year % 4 == 0) and ((year % 100 != 0) or (year % 400 == 0))
+    return 1.0 / (366.0 if is_leap else 365.0)
+
+
+def load_omi_table(omi_path: str | Path = DEFAULT_OMI_PATH) -> OMITable:
+    """Load a CMAQ ASCII OMI/TOMS total ozone column file (`omi_cmaq_*.dat`).
+
+    Args:
+        omi_path: Path to CMAQ OMI file (defaults to
+            `external/CMAQ/CCTM/src/phot/inline/omi_cmaq_2005through2024_27x27.dat`).
+
+    Returns:
+        :class:`OMITable` with `times: (nt,)`, `lats: (nlat,)`, `lons: (nlon,)`,
+        and `ozone: (nt, nlat, nlon)` `[DU]`.
+    """
+    path = Path(omi_path)
+    if not path.is_file() and path.with_suffix(path.suffix + ".gz").is_file():
+        path = path.with_suffix(path.suffix + ".gz")
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt", encoding="utf-8") as fh:
+        line1 = fh.readline()
+        line2 = fh.readline()
+        _header = fh.readline()
+        body = fh.read()
+
+    nlat = int(line1.split()[-1])
+    nlon = int(line2.split()[-1])
+    raw = np.fromstring(body, sep=" ", dtype=np.float64)
+    n_cols = nlon + 2
+    if raw.size == 0 or raw.size % n_cols != 0:
+        raise ValueError(
+            f"Unexpected OMI table layout in {path}: size={raw.size}, expected multiple of {n_cols}"
+        )
+    table = raw.reshape((-1, n_cols))
+    if table.shape[0] % nlat != 0:
+        raise ValueError(
+            f"OMI row count {table.shape[0]} is not divisible by nlat={nlat} in {path}"
+        )
+    nt = table.shape[0] // nlat
+    grid = table.reshape((nt, nlat, n_cols))
+
+    times = grid[:, 0, 0].copy()
+    lats = grid[0, :, 1].copy()
+    lons = -180.0 + (360.0 / float(nlon - 1)) * np.arange(nlon, dtype=np.float64)
+    ozone = grid[:, :, 2 : 2 + nlon].copy()
+    # Match o3totcol.f lines 316, 321: wrap International Dateline column
+    ozone[:, :, -1] = ozone[:, :, 0]
+    return OMITable(times=times, lats=lats, lons=lons, ozone=ozone)
+
+
+def interp_omi_o3_column(
+    omi: OMITable,
+    lat: np.ndarray | float,
+    lon: np.ndarray | float,
+    jdate: int,
+    jtime: int = 0,
+) -> np.ndarray:
+    """Interpolate total column ozone `[DU]` matching CMAQ `o3totcol.f` exactly.
+
+    Performs trilinear (time, latitude, longitude) interpolation with missing-data
+    masking (`oz <= 0`), out-of-range year wrapping, 1994–1996 satellite-gap
+    fallback, polar-cap blending, and `[100, 800] DU` clamping.
+
+    Args:
+        omi: Parsed :class:`OMITable` from :func:`load_omi_table`.
+        lat: Geographic latitudes, scalar or shape `(...)` `[deg]` (North positive).
+        lon: Geographic longitudes, scalar or shape `(...)` `[deg]` (East positive, `[-180, 180]`).
+        jdate: Julian date in `YYYYDDD` format (e.g., `2022182` for July 1, 2022).
+        jtime: UTC time in `HHMMSS` format (e.g., `120000` for 12:00 UTC).
+
+    Returns:
+        Interpolated total ozone column `[DU]` with broadcasted shape of `(lat, lon)`.
+    """
+    lat_arr, lon_arr = np.broadcast_arrays(
+        np.asarray(lat, dtype=np.float64),
+        np.asarray(lon, dtype=np.float64),
+    )
+    out_shape = lat_arr.shape
+    lat_flat = lat_arr.ravel()
+    lon_flat = np.where(lon_arr.ravel() > 180.0, lon_arr.ravel() - 360.0, lon_arr.ravel())
+
+    jyear = int(jdate) // 1000
+    jday = int(jdate) - jyear * 1000
+    jt = int(jtime)
+    sec = (jt % 100) + 60 * ((jt // 100) % 100) + 3600 * (jt // 10000)
+    tdate = float(jyear) + (float(jday) + float(sec) / 86400.0) * _yr2day(jyear)
+
+    strdate = float(omi.times[0])
+    enddate = float(omi.times[-1])
+    tdate_temp = tdate
+    if tdate >= enddate:
+        tdate_temp = float(int(enddate)) + (tdate - float(int(tdate)))
+        if tdate_temp > enddate:
+            tdate_temp -= 1.0
+    elif tdate <= strdate:
+        tdate_temp = float(int(strdate)) + (tdate - float(int(tdate)))
+        if tdate_temp < strdate:
+            tdate_temp += 1.0
+    elif 1994.899 <= tdate <= 1996.557:
+        tdate_temp = tdate - 1.0 if tdate <= 1995.738 else tdate + 1.0
+
+    # Find bounding time bracket t[it] <= tdate_temp <= t[it + 1]
+    it = int(np.searchsorted(omi.times, tdate_temp, side="right") - 1)
+    it = max(0, min(it, len(omi.times) - 2))
+    x1 = (tdate_temp - float(omi.times[it])) / (float(omi.times[it + 1]) - float(omi.times[it]))
+
+    oz1 = omi.ozone[it]      # (nlat, nlon)
+    oz2 = omi.ozone[it + 1]  # (nlat, nlon)
+    nlat, nlon = oz1.shape
+    max_lat = float(np.max(omi.lats))
+    min_lat = float(np.min(omi.lats))
+
+    latm = np.clip(lat_flat, min_lat, max_lat)
+    # omi.lats is descending (North -> South); negate for ascending searchsorted
+    ilat = np.searchsorted(-omi.lats, -latm, side="right") - 1
+    ilat = np.clip(ilat, 0, nlat - 2)
+    x2 = (latm - omi.lats[ilat + 1]) / (omi.lats[ilat] - omi.lats[ilat + 1])
+
+    lon_clamped = np.clip(lon_flat, float(omi.lons[0]), float(omi.lons[-1]))
+    ilon = np.searchsorted(omi.lons, lon_clamped, side="right") - 1
+    ilon = np.clip(ilon, 0, nlon - 2)
+    x3 = (lon_clamped - omi.lons[ilon]) / (omi.lons[ilon + 1] - omi.lons[ilon])
+
+    # 8 corners with missing-data (<= 0.0) weight exclusion matching o3totcol.f L372-439
+    corners = (
+        (oz2[ilat, ilon + 1], x1 * x2 * x3),
+        (oz2[ilat, ilon], x1 * x2 * (1.0 - x3)),
+        (oz2[ilat + 1, ilon + 1], x1 * (1.0 - x2) * x3),
+        (oz2[ilat + 1, ilon], x1 * (1.0 - x2) * (1.0 - x3)),
+        (oz1[ilat, ilon + 1], (1.0 - x1) * x2 * x3),
+        (oz1[ilat, ilon], (1.0 - x1) * x2 * (1.0 - x3)),
+        (oz1[ilat + 1, ilon + 1], (1.0 - x1) * (1.0 - x2) * x3),
+        (oz1[ilat + 1, ilon], (1.0 - x1) * (1.0 - x2) * (1.0 - x3)),
+    )
+    ozone = np.zeros_like(lat_flat)
+    total = np.zeros_like(lat_flat)
+    for val, w in corners:
+        valid = val > 0.0
+        ozone += np.where(valid, w * val, 0.0)
+        total += np.where(valid, w, 0.0)
+
+    # Polar-cap zonal average blending matching o3totcol.f L443-507
+    np_valid = (oz1[0, :] > 0.0) & (oz2[0, :] > 0.0)
+    np_cnt = int(np.sum(np_valid))
+    np_mean = (
+        float(np.mean((1.0 - x1) * oz1[0, np_valid] + x1 * oz2[0, np_valid]))
+        if np_cnt > 0
+        else 0.0
+    )
+    sp_valid = (oz1[-1, :] > 0.0) & (oz2[-1, :] > 0.0)
+    sp_cnt = int(np.sum(sp_valid))
+    sp_mean = (
+        float(np.mean((1.0 - x1) * oz1[-1, sp_valid] + x1 * oz2[-1, sp_valid]))
+        if sp_cnt > 0
+        else 0.0
+    )
+
+    out = np.empty_like(lat_flat)
+    for k in range(lat_flat.size):
+        lk = float(lat_flat[k])
+        tk = float(total[k])
+        if lk >= max_lat and np_cnt == 0:
+            ok = float(ozone[k])
+        elif lk <= min_lat and sp_cnt == 0:
+            ok = float(ozone[k])
+        elif tk <= 0.0:
+            ok = 300.0
+        elif lk >= max_lat:
+            f = (lk - max_lat) * 0.1
+            ok = f * (np_mean / tk) + (1.0 - f) * (float(ozone[k]) / tk)
+        elif lk <= min_lat:
+            f = (lk - min_lat) * 0.1
+            ok = f * (sp_mean / tk) + (1.0 - f) * (float(ozone[k]) / tk)
+        else:
+            ok = float(ozone[k]) / tk
+        out[k] = min(800.0, max(100.0, ok))
+
+    return out.reshape(out_shape)
