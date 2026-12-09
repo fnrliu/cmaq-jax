@@ -65,36 +65,6 @@ For Google Colab, see [`notebooks/cmaq_jax_12se1_colab.ipynb`](notebooks/cmaq_ja
 
 ---
 
-## Headline Results
-
-### 23-Hour Atlanta `O3` Spatial Adjoint Footprint (10 Precursor Species, `fp64`)
-
-A single reverse-mode pass from hour 0 (`configs/12se1_atlanta_o3_adjoint.yaml`, `280,000` cells, `enable_sfc_hono=true`, `cmaq_m8_compat=true`, `125.0 min` wall time, `57.55 GB` peak VRAM on H100 NVL) yields exact spatially and hourly resolved sensitivities of Atlanta afternoon surface `O3` (`45.44 ppbV`) across `1.84M` emission controls (`NO +5.80 ppb`, `ISOP +2.54 ppb`, `NO2 +1.03 ppb`, urban VOCs, dual-sign `TERP`, and cross-phase `NH3`/`SO2` point-source footprints):
-
-![23-Hour Atlanta O3 Spatial Adjoint Footprints](docs/results/atlanta_23h_spatial_maps.png)
-
-See **[docs/SENSITIVITY_ATLANTA.md](docs/SENSITIVITY_ATLANTA.md)** for diurnal chemistry plots, the full 10-species attribution table, matched 2nd-order `HVP` workflows, and production AD verification commands.
-
-### 48-Hour `12SE1` Forward Parity & GPU Throughput vs. EPA CMAQ v6.0
-
-On the official 48-hour Southeast US `12SE1` benchmark (`35 × 80 × 100` = `280,000` cells at `12 km`, `cb6r5_ae7_aq`, `--cmaq-m8-compat --enable-sfc-hono`, `0` non-finite values):
-
-- **Throughput & Memory (48h forward):**
-  - **NVIDIA H100 NVL (`--precision fp64`):** **`28.1 s/hr`** warm (`28.6 min` total for 48h including first-hour JIT compilation, `11.3 GB` peak VRAM) — **comparable forward throughput** to 32-core CPU EPA CMAQ (`~30 s/hr` warm, `~24 min` total).
-  - **NVIDIA L4 24 GB (`--precision mixed`):** **`132.0 s/hr`** warm (`8.8 GB` peak VRAM), matching pure `fp64` within `0.003 ppbV` surface `O3` and `0.009 µg m⁻³` surface `PM2.5` (maximum difference across the 48 hourly surface domain means).
-- **Parity vs. Official EPA CMAQ v6.0 (`fp64`):**
-  - **Surface `O3`:** `NMB = +1.52%`, `NME = 1.62%`, `R² = 0.9969`
-  - **Surface `NO2`:** `NMB = -1.75%`, `NME = 2.80%`, `R² = 0.9980`
-  - **Surface `PM25_TOT`:** `NMB = +0.94%`, `NME = 2.46%`, `R² = 0.9905`
-  - **Surface `PM10_TOT`:** `NMB = -1.34%`, `NME = 2.16%`, `R² = 0.9985`
-  - **Aloft 3D `O3` (hour 48):** `NMB = +0.43%`, `NME = 0.56%`, `R² = 1.0000`
-
-![H100 NVL 48h Benchmark Throughput and Parity](docs/results/h100nvl_48h_benchmark.png)
-
-See **[docs/EVALUATION_12SE1.md](docs/EVALUATION_12SE1.md)** and **[docs/results/eval_summary.json](docs/results/eval_summary.json)** for the full multi-species gas, `ELMO1`, `WETDEP1`, `DRYDEP`, and 3D `CGRID` evaluation tables and diagnostic figures.
-
----
-
 ## Repository Layout
 
 ```text

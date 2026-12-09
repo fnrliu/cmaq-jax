@@ -17,9 +17,8 @@ This document records the end-to-end 3D parity and GPU performance results of **
 | :--- | :---: | ---: | ---: | ---: | :---: | :--- |
 | **NVIDIA H100 NVL (94 GB)** (`chem=16384`, `aero_z=35`, `phot_y=80`, `cld_y=80`) | `fp64` | **`28.1 s/hr`** | **`28.6 min`** | `11.32 GB` | Reference (`0`) | [`run_summary_h100nvl_fp64.json`](results/run_summary_h100nvl_fp64.json) |
 | **NVIDIA L4 (24 GB)** (`chem=1024`, `aero_z=5`, `phot_y=16`, `cld_y=16`) | `mixed` | **`132.0 s/hr`** | `110.7 min` | `8.81 GB` | `0.003 ppbV` `O3` / `0.009 ug/m^3` `PM2.5` | [`run_summary_l4_mixed.json`](results/run_summary_l4_mixed.json) |
-| **32-Core CPU EPA CMAQ v6.0** *(reference baseline)* | `float32` | `~30.0 s/hr` | `~24 min` | — | — | — |
 
-*(Note on throughput comparison: one NVIDIA H100 NVL achieves **comparable forward throughput** to 32-core CPU EPA CMAQ — slightly faster in warm per-hour throughput at `28.1 s/hr` vs. `~30.0 s/hr`, while 48h total wall time is `28.6 min` vs. `~24 min` including first-hour XLA compilation and disk I/O. The `0.003 ppbV` `O3` and `0.009 ug/m^3` `PM2.5` mixed-vs-`fp64` bounds are the largest differences across the 48 hourly surface domain means; individual grid-cell/receptor differences can be larger.)*
+*(Note: 48h total wall time includes first-hour XLA compilation and hourly `.npz` disk output. The `0.003 ppbV` `O3` and `0.009 ug/m^3` `PM2.5` mixed-vs-`fp64` values are the largest differences across the 48 hourly surface domain means; individual grid-cell/receptor differences can be larger.)*
 
 - **Machine-Readable Parity Artifacts:**
   - Pure `fp64` 48h parity: [`docs/results/eval_summary.json`](results/eval_summary.json)
