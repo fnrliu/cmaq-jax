@@ -13,7 +13,7 @@ from .kinetics import KineticsTable, build_kinetics_table
 from .mechanisms import DEFAULT_MECHANISM, get_mechanism_spec
 from .mechparse import Mechanism, parse_def_file
 from .rates import RateTable, build_rate_table, calc_rconst
-from .solvers.ros3 import ROS3Config, ros3_integrate
+from .solvers.ros3 import ROS3Config, ROS3Diagnostics, ros3_integrate
 from .solvers.sparse_lu import SparseLUPattern, build_sparse_lu_pattern
 
 DEFAULT_DEF_PATH = resolve_cmaq_file("MECHS/cb6r5_ae7_aq/mech_cb6r5_ae7_aq.def")
@@ -75,16 +75,27 @@ def chem_step(
     dt: jax.Array | float,
     config: ROS3Config = ROS3Config(),
     sparse_pattern: SparseLUPattern | None = None,
-) -> jax.Array:
+    *,
+    return_diagnostics: bool = False,
+) -> jax.Array | tuple[jax.Array, ROS3Diagnostics]:
     """Advance gas-phase chemistry by `dt` minutes for a single grid cell.
 
     This is the core operator designed for `jax.vmap` across 3D CMAQ-jax cells
     and `jax.checkpoint` across outer time steps.
     """
     rki = calc_rconst(rtab, temp, pres, h2o, rj, het, seawater, lsunlight)
-    y_next, _ = ros3_integrate(
-        ktab, conc, rki, dt, config=config, sparse_pattern=sparse_pattern
+    y_next, diag = ros3_integrate(
+        ktab,
+        conc,
+        rki,
+        dt,
+        config=config,
+        sparse_pattern=sparse_pattern,
+        return_diagnostics=return_diagnostics,
     )
+    if return_diagnostics:
+        assert isinstance(diag, ROS3Diagnostics)
+        return y_next, diag
     return y_next
 
 

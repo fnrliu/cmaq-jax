@@ -18,7 +18,8 @@ built-in defaults  <  shared section  <  stage section  <  explicit CLI flags
 | File | Description |
 | :--- | :--- |
 | [`12se1_cmaq_v6.0_benchmark_parity.yaml`](12se1_cmaq_v6.0_benchmark_parity.yaml) | Full 4-stage unified config matching the official EPA CMAQ v6.0 `12SE1` 48h benchmark (`STAGE`, `ABFLUX`, `WBDUST`, `PVO3`, `AERO7`, `CLDPROC`, `PHOT_CLD`, `CTM_SFC_HONO`, `--cmaq-m8-compat`). |
-| [`12se1_atlanta_o3_adjoint.yaml`](12se1_atlanta_o3_adjoint.yaml) | 8-hour spatially resolved 2D receptor adjoint footprint for Atlanta surface `O3` (`NO`, `NO2`, `ISOP`). |
+| [`12se1_atlanta_o3_adjoint.yaml`](12se1_atlanta_o3_adjoint.yaml) | 23-hour spatially resolved 2D receptor adjoint footprint (`start_hour: 0`, `objective_hours: "15:23"`, `enable_sfc_hono: true`) for Atlanta afternoon surface `O3` across 10 precursor species. |
+| [`12se1_atlanta_o3_hvp.yaml`](12se1_atlanta_o3_hvp.yaml) | Matched 8-hour 2nd-order HVP (`H · v_NOx`) for Atlanta afternoon surface `O3` starting from a forward `restart_hour_0015.npz` checkpoint (`enable_sfc_hono: true`, `fp64`). |
 | [`cracmm3_template.yaml`](cracmm3_template.yaml) | Unified 3D template for `cracmm3` (also supports `cracmm2` by changing `shared.mech`). |
 
 ## Example Commands

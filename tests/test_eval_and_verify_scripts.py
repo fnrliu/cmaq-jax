@@ -334,6 +334,7 @@ def test_evaluate_12se1_hplus_units_and_nh3_hcl(tmp_path: Path) -> None:
     )
 
     # 1. HPLUS raw [mm mol L^-1] parity (must NOT apply spurious 1.00794e-2 scaling)
+    assert summary["drydep_rho1_source"] == "constant_fallback_1.18"
     hp_m = summary["wetdep_kg_ha"]["HPLUS"]
     assert abs(hp_m["nmb_pct"]) < 1.0e-10
     assert abs(hp_m["rmse"]) < 1.0e-15
@@ -401,6 +402,8 @@ def test_verify_12se1_sensitivities_smoke(tmp_path: Path) -> None:
     )
 
     assert (out_dir / "sensitivity_verification.json").is_file()
+    assert summary["volinorg_stop_grad_coarse_rev"] is True
+    assert summary["ic_start_hour_mismatch"] is False
     fo = summary["first_order"]
     so = summary["second_order"]
     assert fo["rel_diff_ddm_adj"] < 1.0e-9

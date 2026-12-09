@@ -95,15 +95,40 @@ def test_bundled_atlanta_adjoint_yaml():
         required_fields=("bundle_dir", "output_dir"),
     )
     assert args.mode == "adjoint"
-    assert args.start_hour == 15
-    assert args.hours == 8
+    assert args.start_hour == 0
+    assert args.hours == 23
+    assert args.enable_sfc_hono is True
+    assert args.cmaq_m8_compat is True
     assert args.objective == "o3"
     assert args.receptor_y == 39
     assert args.receptor_x == 30
     assert args.receptor_radius == 2
     assert args.objective_hours == "15:23"
     assert args.spatial_controls is True
-    assert args.ctrl_species == "NO,NO2,ISOP"
+    assert args.ctrl_species == "NO,NO2,ISOP,TERP,FORM,OLE,TOL,XYLMN,NH3,SO2"
+
+
+def test_bundled_atlanta_hvp_yaml():
+    cfg_path = REPO_ROOT / "configs" / "12se1_atlanta_o3_hvp.yaml"
+    run_mod = _load_script_module("scripts/run_12se1_gpu.py", "_test_run_atl_hvp_cfg")
+
+    args = parse_args_with_config(
+        run_mod.build_arg_parser(),
+        ["--config", str(cfg_path)],
+        section="run",
+        required_fields=("bundle_dir", "output_dir"),
+    )
+    assert args.mode == "hvp"
+    assert args.precision == "fp64"
+    assert args.start_hour == 15
+    assert args.hours == 8
+    assert args.resume_from == Path("./outputs/fwd_spinup_15h/restart_hour_0015.npz")
+    assert args.enable_sfc_hono is True
+    assert args.cmaq_m8_compat is True
+    assert args.objective == "o3"
+    assert args.objective_hours == "15:23"
+    assert args.spatial_controls is True
+    assert args.tangent_weights == "NO:1.0,NO2:1.0"
 
 
 def test_json_config_cli_override_precedence_and_resolved_save(tmp_path: Path):

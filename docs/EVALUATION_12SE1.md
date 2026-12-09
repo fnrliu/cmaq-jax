@@ -13,11 +13,13 @@ This document records the end-to-end 3D parity and GPU performance results of **
 - **Active Physics:** Full `sciproc.F` stack — `VDIFF`/`ACM2` (including `CTM_SFC_HONO=Y` coupled surface heterogeneous `2 NO2 -> HONO + HNO3`), `STAGE` dry deposition + online Emerson (2020) aerosol `Vd` + `ABFLUX` EPIC `NH3` bidirectional exchange, `GRAV_SETL`, `HADV` (PPM), `ZADV`, `HDIFF`, `BEIS4`/`HRNO`, `PT3D`, `SSEMIS`, `LTNG`, `WBDUST`, `PVO3`, inline `PHOT` + `PHOT_CLD` (`QR`/`QS`/`QG` + `USE_ACM_CLOUD`), `ACM_AE7` `CLDPROC` (`RESCLD` + `CONVCLD_ACM` + `AQCHEM`), `CB6r5` `ROS3`, `AERO7` + `ISORROPIA II` (`--cmaq-m8-compat`), and `AELMO`.
 - **Numerical Stability:** `0` non-finite (`NaN`/`Inf`) values across all 48 hours and all 3D fields.
 
-| Hardware & Configuration | Precision | Mean Warm Time / Model-Hr | 48h Total Wall Time | Peak VRAM | Max Diff vs. Pure `fp64` (48h) | Run Summary Artifact |
+| Hardware & Configuration | Precision | Mean Warm Time / Model-Hr | 48h Total Wall Time | Peak VRAM | Max Diff vs. Pure `fp64` (Hourly Surface Domain Mean, 48h) | Run Summary Artifact |
 | :--- | :---: | ---: | ---: | ---: | :---: | :--- |
 | **NVIDIA H100 NVL (94 GB)** (`chem=16384`, `aero_z=35`, `phot_y=80`, `cld_y=80`) | `fp64` | **`28.1 s/hr`** | **`28.6 min`** | `11.32 GB` | Reference (`0`) | [`run_summary_h100nvl_fp64.json`](results/run_summary_h100nvl_fp64.json) |
 | **NVIDIA L4 (24 GB)** (`chem=1024`, `aero_z=5`, `phot_y=16`, `cld_y=16`) | `mixed` | **`132.0 s/hr`** | `110.7 min` | `8.81 GB` | `0.003 ppbV` `O3` / `0.009 ug/m^3` `PM2.5` | [`run_summary_l4_mixed.json`](results/run_summary_l4_mixed.json) |
 | **32-Core CPU EPA CMAQ v6.0** *(reference baseline)* | `float32` | `~30.0 s/hr` | `~24 min` | — | — | — |
+
+*(Note on throughput comparison: one NVIDIA H100 NVL achieves **comparable forward throughput** to 32-core CPU EPA CMAQ — slightly faster in warm per-hour throughput at `28.1 s/hr` vs. `~30.0 s/hr`, while 48h total wall time is `28.6 min` vs. `~24 min` including first-hour XLA compilation and disk I/O. The `0.003 ppbV` `O3` and `0.009 ug/m^3` `PM2.5` mixed-vs-`fp64` bounds are the largest differences across the 48 hourly surface domain means; individual grid-cell/receptor differences can be larger.)*
 
 - **Machine-Readable Parity Artifacts:**
   - Pure `fp64` 48h parity: [`docs/results/eval_summary.json`](results/eval_summary.json)
@@ -51,17 +53,17 @@ This document records the end-to-end 3D parity and GPU performance results of **
 | | `ASO4J` | — | — | -4.28% | 5.13% | 0.9922 |
 | | `ANO3J` | — | — | +5.83% | 6.03% | 0.9980 |
 | | `ANH4J` | — | — | +14.07% | 14.07% | 0.9907 |
-| **Dry Deposition** (`kg/ha`) | `O3` | 0.4143 | 0.4195 | +1.25% | 1.26% | 1.000 |
-| | `NO2` | 0.00355 | 0.00347 | -2.30% | 2.34% | 1.000 |
-| | `H2O2` | 0.06784 | 0.06797 | +0.20% | 0.52% | 1.000 |
-| | `NH3` (gross dep) | 0.01958 | 0.02050 | +4.73% | 4.87% | 0.999 |
-| | `NH3_Emis` (bidi) | 0.02157 | 0.02137 | -0.89% | 0.89% | 1.000 |
-| | `ASO4J` | 0.000648 | 0.000644 | -0.66% | 2.64% | 0.996 |
+| **Dry Deposition** (`kg/ha`, `bundle airdens`, `mixed`* ) | `O3` | 0.4143 | 0.4195 | +1.25% | 1.27% | 0.9999 |
+| | `NO2` | 0.00355 | 0.00347 | -2.28% | 2.35% | 0.9993 |
+| | `H2O2` | 0.06784 | 0.06797 | +0.20% | 0.52% | 0.9998 |
+| | `NH3` (gross dep) | 0.01958 | 0.02050 | +4.74% | 4.88% | 0.9991 |
+| | `NH3_Emis` (bidi) | 0.02157 | 0.02137 | -0.89% | 0.89% | 1.0000 |
+| | `ASO4J` | 0.000648 | 0.000643 | -0.77% | 2.54% | 0.9964 |
 | **Aloft 3D** (`hour 48`) | `O3_3d` | — | — | +0.43% | 0.56% | 1.0000 |
 | | `CO_3d` | — | — | +0.04% | 0.32% | 0.9995 |
 | | `NO2_3d` | — | — | -0.28% | 6.61% | 0.9761 |
 
-*(Note: `--precision mixed` produces virtually identical parity: `O3` `NMB=+1.52%`, `R²=0.9969`; `NO2` `NMB=-1.75%`, `R²=0.9980`; `PM25_TOT` `NMB=+0.90%`, `R²=0.9913` — see [`docs/results/eval_summary_mixed.json`](results/eval_summary_mixed.json).)*
+*(\*Dry-deposition note: The Dry Deposition rows above come verbatim from [`docs/results/eval_summary_mixed.json`](results/eval_summary_mixed.json), which was evaluated with `--bundle-dir` using exact hourly surface `airdens[0]` for the `[ppmV·m] → [kg/ha]` gas drydep conversion. The committed [`docs/results/eval_summary.json`](results/eval_summary.json) (`fp64`) was exported without `--bundle-dir`, triggering `evaluate_12se1.py`'s constant `rho1 = 1.18 kg/m³` fallback (~5.6% higher than July SE US surface air density, shifting `fp64` gas drydep NMBs to `O3 +6.87%`, `NO2 +2.26%`, `H2O2 +5.78%`, `NH3 +10.26%`, `NH3_Emis +4.74%`; aerosol drydep `ASO4J` does not use `rho1` and is `-0.66%` in `fp64`). `evaluate_12se1.py` now records `drydep_rho1_source` explicitly in every `eval_summary.json`. All other sections—Surface Gas, ELMO, Wet Deposition, and Aloft 3D—come verbatim from `fp64` `eval_summary.json`, and `--precision mixed` matches closely: `O3` `NMB=+1.52%`, `R²=0.9969`; `NO2` `NMB=-1.75%`, `R²=0.9980`; `PM25_TOT` `NMB=+0.90%`, `R²=0.9913`.)*
 
 ---
 
@@ -106,6 +108,11 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py \
 python scripts/evaluate_12se1.py --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 
 # 4. Run 1st/2nd-order AD self-consistency (DDM/Adjoint/HDDM/HVP vs. FD + Taylor checks) (GPU)
+#    Defaults to production --volinorg-stop-grad-coarse-rev auto (True); add
+#    --compare-coarse-rev-stop-grad to audit True vs. False vs. FD side by side.
 XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/verify_12se1_sensitivities.py \
-  --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
+  --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml \
+  --compare-coarse-rev-stop-grad
 ```
+
+For end-to-end 3D sensitivity demonstrations (23-hour Atlanta surface `O3` spatial adjoint footprints and matched 2nd-order HVP workflows), see **[docs/SENSITIVITY_ATLANTA.md](SENSITIVITY_ATLANTA.md)**.

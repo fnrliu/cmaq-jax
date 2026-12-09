@@ -75,7 +75,7 @@ All **33 top-level folders** in [`USEPA/CMAQ/CCTM/src`](https://github.com/USEPA
 | **`unified_coupler`** | Not Needed | — | Not needed in standalone CMAQ-JAX; NUOPC/ESMF coupler interface required only for coupled Earth-system builds in Fortran CMAQ. |
 | **`util`** | Replaced | [`config.py`](../src/cmaq_jax/config.py), [`_cmaq_data.py`](../src/cmaq_jax/_cmaq_data.py) | Fortran runtime env-var, I/O API, and logging utilities replaced by YAML/JSON `config.py` and Python stdlib. |
 | **`vadv`** | Implemented | [`zadv.py`](../src/cmaq_jax/zadv.py), [`ppm.py`](../src/cmaq_jax/ppm.py) | `wrf_cons` mass-consistent vertical advection implemented & Fortran-verified; `local_cons` variant not implemented. |
-| **`vdiff`** | Implemented | [`vdiff.py`](../src/cmaq_jax/vdiff.py), [`eddyx.py`](../src/cmaq_jax/eddyx.py), [`grav_setl.py`](../src/cmaq_jax/grav_setl.py), [`aero_depv.py`](../src/cmaq_jax/aero_depv.py), [`column_driver.py`](../src/cmaq_jax/column_driver.py), [`data/vdiff/acm2/`](../src/cmaq_jax/data/vdiff/acm2/) | Full `acm2` vertical diffusion, `eddyx` `Kz`, `STAGE`/`M3Dry` + `ABFLUX` surface coupling, optional `CTM_SFC_HONO`, and aerosol gravitational settling. |
+| **`vdiff`** | Implemented | [`vdiff.py`](../src/cmaq_jax/vdiff.py), [`eddyx.py`](../src/cmaq_jax/eddyx.py), [`grav_setl.py`](../src/cmaq_jax/grav_setl.py), [`aero_depv.py`](../src/cmaq_jax/aero_depv.py), [`data/vdiff/acm2/`](../src/cmaq_jax/data/vdiff/acm2/) | Full `acm2` vertical diffusion, `eddyx` `Kz`, `STAGE`/`M3Dry` + `ABFLUX` surface coupling, optional `CTM_SFC_HONO`, and aerosol gravitational settling. |
 
 ---
 

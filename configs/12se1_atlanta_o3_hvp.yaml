@@ -1,0 +1,62 @@
+# =============================================================================
+# CMAQ-JAX 2nd-Order Sensitivity Configuration — Matched 8h Atlanta O3 HVP
+# =============================================================================
+# Computes exact 2nd-order Hessian-vector products (H * v_NOx) for the Atlanta
+# 5x5 afternoon surface O3 objective (hours 15..22 UTC = 11:00..19:00 EDT),
+# starting from a matched float64 forward restart checkpoint at hour 15
+# (`restart_hour_0015.npz`) with full benchmark physics (`cmaq_m8_compat: true`,
+# `enable_sfc_hono: true`).
+#
+# Step 1: Generate restart_hour_0015.npz from a matched forward run (or save it
+#         during a 48h forward run with `--restart-hours 15,24,48`):
+#   XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py \
+#     --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml \
+#     --hours 15 --restart-hours 15 --output-dir ./outputs/fwd_spinup_15h
+#
+# Step 2: Run matched 8h HVP (H * v_NOx):
+#   XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py \
+#     --config configs/12se1_atlanta_o3_hvp.yaml
+#
+# See also scripts/run_atlanta_hvp_matched.sh for the full 3-step HVP +
+# brute-force nonlinear response-curve workflow.
+# =============================================================================
+
+run:
+  bundle_dir: ./data/bundle_12se1_48h
+  output_dir: ./outputs/hvp_8h_atlanta_nox
+  cache_dir: ./outputs/xla_cache
+  checkpoint_dir: ./outputs/hvp_8h_atlanta_nox_ckpt
+  resume_from: ./outputs/fwd_spinup_15h/restart_hour_0015.npz
+  mode: hvp                          # 2nd-order forward-over-reverse Hessian-vector product
+  precision: fp64                    # Always use pure fp64 for 2nd-order sensitivities
+  start_hour: 15                     # 15:00 UTC (11:00 EDT), matched to resume_from
+  hours: 8                           # 15:00..23:00 UTC afternoon O3 window
+  dt_sec: 300.0
+  steps_per_hour: 12
+
+  physics:
+    cmaq_m8_compat: true
+    enable_sfc_hono: true            # Consistent with 48h benchmark & 23h adjoint
+
+  solver:
+    rtol: 1.0e-3
+    atol: 1.0e-7
+    ros3_max_steps: 32
+
+  # HVP chunking (tuned for H100/A100 80-94 GB; ~71 GB peak VRAM in fp64)
+  chunking:
+    chem_chunk_size: 2048
+    aero_chunk_z: 3
+    phot_chunk_y: 16
+    cld_chunk_y: 16
+
+  # Receptor, control, and tangent direction specification
+  sensitivity:
+    objective: o3                    # Surface O3 [ppbV]
+    receptor_y: 39                   # Atlanta grid row index iy
+    receptor_x: 30                   # Atlanta grid col index ix
+    receptor_radius: 2               # Half-width 2 -> 5x5 grid box (~60x60 km)
+    objective_hours: "15:23"         # Half-open absolute bundle hours [15, 23)
+    spatial_controls: true           # Full 2D (ny, nx, n_ctrl) gradient & HVP maps
+    ctrl_species: ["NO", "NO2", "ISOP", "TERP", "FORM", "OLE", "TOL", "XYLMN", "NH3", "SO2"]
+    tangent_weights: "NO:1.0,NO2:1.0"  # Domain-wide NOx perturbation direction v_NOx

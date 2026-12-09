@@ -138,8 +138,16 @@ def _compute_objective(
     o3_idx: int,
     aero_table,
     receptor_mask: jax.Array,
+    objective_gas_idx: int = -1,
+    objective_nr_idx: int = -1,
 ) -> jax.Array:
-    """Scalar surface objective ``()``: ``o3`` ``[ppbV]``, ``pm25`` ``[ug m^-3]``, or sum."""
+    """Scalar surface objective ``()``: ``o3`` ``[ppbV]``, ``pm25`` ``[ug m^-3]``, ``o3_pm25``, or ``species`` ``[ppbV]``."""
+    if objective == "species":
+        if objective_gas_idx >= 0:
+            return jnp.sum(hr_out.aconc[0, :, :, objective_gas_idx] * receptor_mask) * 1.0e3
+        if objective_nr_idx >= 0 and hr_out.nr_aconc is not None:
+            return jnp.sum(hr_out.nr_aconc[0, :, :, objective_nr_idx] * receptor_mask) * 1.0e3
+        raise ValueError("objective='species' requires a valid gas or NR objective species index.")
     o3_sfc = jnp.sum(hr_out.aconc[0, :, :, o3_idx] * receptor_mask) * 1.0e3
     if hr_out.aero_aconc is not None:
         aero_sfc = jax.tree_util.tree_map(lambda x: x[0], hr_out.aero_aconc)
@@ -227,11 +235,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--volinorg-stop-grad-coarse-rev",
+        type=str,
+        choices=("auto", "true", "false"),
+        default="auto",
+        help=(
+            "Stop gradients through coarse-mode reverse ISORROPIA gas/H+ outputs "
+            "('auto' enables True to match production sensitivity defaults in run_12se1_gpu.py)."
+        ),
+    )
+    p.add_argument(
+        "--compare-coarse-rev-stop-grad",
+        action="store_true",
+        help=(
+            "Run a side-by-side 1st-order AD comparison of volinorg_stop_grad_coarse_rev=True "
+            "(production) vs. False (exact) against per-species centered forward FD."
+        ),
+    )
+    p.add_argument(
         "--enable-sfc-hono",
         action="store_true",
         help="Enable CMAQ v6.0 CTM_SFC_HONO coupled surface heterogeneous 2 NO2 -> HONO + HNO3 reaction in VDIFF (default: False).",
     )
-    p.add_argument("--objective", type=str, choices=("o3_pm25", "o3", "pm25"), default="o3_pm25")
+    p.add_argument("--objective", type=str, choices=("o3_pm25", "o3", "pm25", "species"), default="o3_pm25")
+    p.add_argument(
+        "--objective-species",
+        type=str,
+        default=None,
+        help="Gas or NR species name (e.g., HNO3, NH3) when --objective species is selected.",
+    )
     p.add_argument("--ctrl-species", type=str, default="NO,NO2,SO2,NH3", help="Comma-separated control species.")
     p.add_argument("--receptor-y", type=int, default=None)
     p.add_argument("--receptor-x", type=int, default=None)
@@ -300,6 +332,15 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         args.bundle_dir, n_spc=model.mech.n_species, prefetch=(not args.no_prefetch)
     )
     grid: Grid3D = loader.grid
+    ic_start_hour_mismatch = (args.start_hour > 0) and (args.resume_from is None)
+    if ic_start_hour_mismatch:
+        print(
+            f"WARNING: --start-hour={args.start_hour} with no --resume-from checkpoint; "
+            "pairing bundle hour-0 initial chemical state with hour-"
+            f"{args.start_hour} meteorology/emissions. Pass --resume-from "
+            f"restart_hour_{args.start_hour:04d}.npz for a matched trajectory.",
+            flush=True,
+        )
     state0 = (
         load_init_state_bundle(args.resume_from)[0]
         if args.resume_from is not None
@@ -371,6 +412,26 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
     if cldproc_enabled:
         state0 = _normalize_state3d(state0, init_wdep=True)
 
+    if args.volinorg_stop_grad_coarse_rev == "auto":
+        volinorg_stop_grad_coarse_rev = True
+    elif args.volinorg_stop_grad_coarse_rev == "true":
+        volinorg_stop_grad_coarse_rev = True
+    else:
+        volinorg_stop_grad_coarse_rev = False
+
+    objective_gas_idx = -1
+    objective_nr_idx = -1
+    if args.objective == "species":
+        if not args.objective_species:
+            raise ValueError("--objective species requires --objective-species <NAME> (e.g. HNO3 or NH3).")
+        obj_sp = args.objective_species.strip().upper()
+        objective_gas_idx = spc.get(obj_sp, -1)
+        objective_nr_idx = aero_map.nr_index.get(obj_sp, -1)
+        if objective_gas_idx < 0 and objective_nr_idx < 0:
+            raise ValueError(f"--objective-species {obj_sp!r} not found in gas or NR species.")
+        if objective_nr_idx >= 0 and not aero_enabled:
+            raise ValueError(f"--objective-species {obj_sp!r} requires aerosol/NR state enabled.")
+
     ctrl_names = [s.strip().upper() for s in args.ctrl_species.split(",") if s.strip()]
     ctrl_gas_idx = [spc.get(s, -1) for s in ctrl_names]
     ctrl_nr_idx = [aero_map.nr_index.get(s, -1) for s in ctrl_names]
@@ -416,7 +477,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
                 me = dataclasses.replace(me, pv=None, pvo3_lat=None, pvo3_gc=None)
         return ms, me
 
-    def _make_hour_fn(smooth_ph: bool):
+    def _make_hour_fn(smooth_ph: bool, stop_grad_coarse_rev: bool):
         def _hour_step_ctrl(st: State3D, scale: jax.Array, static_pair: tuple[Met3D, Met3D]) -> HourlyStepOutput:
             ms, me = static_pair
             ms_s = _scale_met_emissions(ms, scale, ctrl_gas_idx, ctrl_nr_idx)
@@ -444,6 +505,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
                 aero_checkpoint_chunks=ckpt_chunks,
                 volinorg_n_substeps=args.volinorg_n_substeps,
                 cmaq_m8_compat=args.cmaq_m8_compat,
+                volinorg_stop_grad_coarse_rev=stop_grad_coarse_rev,
                 enable_grav_setl=grav_setl_enabled,
                 grav_setl_max_substeps=args.grav_setl_max_substeps,
                 grav_setl_n_substeps=args.grav_setl_n_substeps,
@@ -471,8 +533,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             )
         return _hour_step_ctrl
 
-    step_smooth = _make_hour_fn(smooth_ph=True)
-    step_exact = _make_hour_fn(smooth_ph=False)
+    step_smooth = _make_hour_fn(smooth_ph=True, stop_grad_coarse_rev=volinorg_stop_grad_coarse_rev)
+    step_exact = _make_hour_fn(smooth_ph=False, stop_grad_coarse_rev=volinorg_stop_grad_coarse_rev)
 
     def _hour_loss(hr_out: HourlyStepOutput, weight: jax.Array) -> jax.Array:
         return weight * _compute_objective(
@@ -481,6 +543,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             o3_idx=o3_idx,
             aero_table=aero_table,
             receptor_mask=receptor_mask,
+            objective_gas_idx=objective_gas_idx,
+            objective_nr_idx=objective_nr_idx,
         )
 
     @jax.jit
@@ -493,10 +557,10 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         hr = step_exact(st, u, (ms, me))
         return hr.state_end, _hour_loss(hr, w)
 
-    def _eval_forward(scale_val: float, *, exact_ph: bool = False) -> tuple[float, float]:
+    def _eval_forward_vec(u_vec: jax.Array, *, exact_ph: bool = False) -> tuple[float, float]:
         t0 = time.perf_counter()
         st = state0
-        u = jnp.full((n_ctrl,), scale_val, dtype=jnp.float64)
+        u = jnp.asarray(u_vec, dtype=jnp.float64)
         acc = 0.0
         fn = _fwd_hour_exact if exact_ph else _fwd_hour_smooth
         for offset in range(n_hours):
@@ -505,6 +569,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             jax.block_until_ready(v)
             acc += float(v)
         return acc, time.perf_counter() - t0
+
+    def _eval_forward(scale_val: float, *, exact_ph: bool = False) -> tuple[float, float]:
+        return _eval_forward_vec(jnp.full((n_ctrl,), scale_val, dtype=jnp.float64), exact_ph=exact_ph)
 
     @jax.jit
     def _ddm_hour(st, st_dot, u, u_dot, ms, me, w):
@@ -534,7 +601,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         f"grid=({nz},{ny},{nx}), aero={aero_enabled}, grav_setl={grav_setl_enabled}, "
         f"cldproc={cldproc_enabled}, phot_cld={phot_cloud_optics_enabled}[acm={phot_use_acm_cloud}], "
         f"online_aero_depv={online_aero_depv_enabled}, abflux={abflux_enabled}, "
-        f"pvo3={pvo3_enabled}, sfc_hono={sfc_hono_enabled}) ===",
+        f"pvo3={pvo3_enabled}, sfc_hono={sfc_hono_enabled}, "
+        f"volinorg_stop_grad_coarse_rev={volinorg_stop_grad_coarse_rev}) ===",
         flush=True,
     )
 
@@ -601,6 +669,85 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
     )
 
     timings: dict[str, float] = {"forward_s": t_fwd, "ddm_s": t_ddm, "adjoint_s": t_adj}
+
+    # 4b. Optional side-by-side comparison of volinorg_stop_grad_coarse_rev=True vs. False vs. FD
+    coarse_rev_comparison: dict[str, object] | None = None
+    if args.compare_coarse_rev_stop_grad and aero_enabled:
+        alt_flag = not volinorg_stop_grad_coarse_rev
+        step_alt = _make_hour_fn(smooth_ph=True, stop_grad_coarse_rev=alt_flag)
+        t0 = time.perf_counter()
+        alt_adj_res = run_hourly_adjoint(
+            step_alt,
+            state0,
+            hour_controls,
+            n_hours,
+            hour_static=_load_met_pair,
+            hour_loss_fn=_hour_loss,
+            hour_loss_aux=hour_loss_aux,
+            init_wdep=cldproc_enabled,
+        )
+        jax.block_until_ready(alt_adj_res.loss)
+        timings["adjoint_alt_coarse_rev_s"] = time.perf_counter() - t0
+        alt_adj_by_spc = np.sum(
+            np.stack([np.asarray(g, dtype=np.float64) for g in alt_adj_res.hour_grads], axis=0),
+            axis=0,
+        )
+        if volinorg_stop_grad_coarse_rev:
+            adj_sg_true = adj_by_spc
+            adj_sg_false = alt_adj_by_spc
+        else:
+            adj_sg_true = alt_adj_by_spc
+            adj_sg_false = adj_by_spc
+
+        fd_by_spc: dict[str, float] = {}
+        u_base = np.ones((n_ctrl,), dtype=np.float64)
+        for k, s in enumerate(ctrl_names):
+            u_p = u_base.copy()
+            u_m = u_base.copy()
+            u_p[k] += eps
+            u_m[k] -= eps
+            lp_k, _ = _eval_forward_vec(jnp.asarray(u_p), exact_ph=False)
+            lm_k, _ = _eval_forward_vec(jnp.asarray(u_m), exact_ph=False)
+            fd_by_spc[s] = (lp_k - lm_k) / (2.0 * eps)
+
+        per_species: dict[str, dict[str, float]] = {}
+        for k, s in enumerate(ctrl_names):
+            g_true = float(adj_sg_true[k])
+            g_false = float(adj_sg_false[k])
+            g_fd = float(fd_by_spc[s])
+            per_species[s] = {
+                "adj_stop_grad_true": g_true,
+                "adj_stop_grad_false": g_false,
+                "fd": g_fd,
+                "rel_diff_true_vs_fd": _rel_diff(g_true, g_fd),
+                "rel_diff_false_vs_fd": _rel_diff(g_false, g_fd),
+                "rel_diff_true_vs_false": _rel_diff(g_true, g_false),
+            }
+        tot_true = float(np.sum(adj_sg_true))
+        tot_false = float(np.sum(adj_sg_false))
+        coarse_rev_comparison = {
+            "total_adj_stop_grad_true": tot_true,
+            "total_adj_stop_grad_false": tot_false,
+            "total_fd": fd_d1,
+            "rel_diff_true_vs_fd": _rel_diff(tot_true, fd_d1),
+            "rel_diff_false_vs_fd": _rel_diff(tot_false, fd_d1),
+            "rel_diff_true_vs_false": _rel_diff(tot_true, tot_false),
+            "by_species": per_species,
+        }
+        print(
+            f"[coarse_rev_stop_grad] sum(True)={tot_true:+.8e} | sum(False)={tot_false:+.8e} | "
+            f"FD={fd_d1:+.8e} | rel(True,FD)={coarse_rev_comparison['rel_diff_true_vs_fd']:.3e} | "
+            f"rel(False,FD)={coarse_rev_comparison['rel_diff_false_vs_fd']:.3e}",
+            flush=True,
+        )
+        for s, rec in per_species.items():
+            print(
+                f"  [{s:>6s}] stop_grad=True: {rec['adj_stop_grad_true']:+.6e} "
+                f"(rel vs FD {rec['rel_diff_true_vs_fd']:.2e}) | "
+                f"False: {rec['adj_stop_grad_false']:+.6e} "
+                f"(rel vs FD {rec['rel_diff_false_vs_fd']:.2e}) | FD: {rec['fd']:+.6e}",
+                flush=True,
+            )
 
     # 5. 2nd-order HDDM, HVP, and centered FD of DDM
     second_order: dict[str, object] | None = None
@@ -714,7 +861,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         "grid_shape": [nz, ny, nx],
         "start_hour": args.start_hour,
         "n_hours": n_hours,
+        "ic_start_hour_mismatch": ic_start_hour_mismatch,
         "objective": args.objective,
+        "objective_species": args.objective_species,
         "ctrl_species": ctrl_names,
         "aero_enabled": aero_enabled,
         "grav_setl_enabled": grav_setl_enabled,
@@ -726,9 +875,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         "pvo3_enabled": pvo3_enabled,
         "sfc_hono_enabled": sfc_hono_enabled,
         "cmaq_m8_compat": bool(args.cmaq_m8_compat),
+        "volinorg_stop_grad_coarse_rev": bool(volinorg_stop_grad_coarse_rev),
         "fd_eps": eps,
         "smooth_ph_check": smooth_ph_check,
         "first_order": first_order,
+        "coarse_rev_stop_grad_comparison": coarse_rev_comparison,
         "second_order": second_order,
         "taylor_checks": taylor_checks,
         "timings": timings,

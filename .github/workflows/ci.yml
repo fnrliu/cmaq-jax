@@ -29,5 +29,5 @@ jobs:
             tests/test_mixed_precision.py \
             tests/test_sfc_hono.py \
             tests/test_12se1_cli.py -k "not test_step5_cli_preprocess_and_gpu_runner_all_modes"
-      - name: Run zero-data 0D demo
-        run: python examples/demo_0d_box.py
+      - name: Run ROS3 & higher-order AD tests
+        run: pytest tests/test_ros3_and_ad.py tests/test_higher_order_ad.py

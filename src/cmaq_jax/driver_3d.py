@@ -56,7 +56,7 @@ import warnings
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, NamedTuple, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -1509,6 +1509,40 @@ def vdiff_3d_step(
     )
 
 
+class ROS3StepDiagnostics(NamedTuple):
+    """Aggregated non-differentiable ROS3 step-budget diagnostics over a 3D step or hour.
+
+    Attributes:
+        unfinished_cells: Total count of ``(step, cell)`` evaluations where ROS3
+            exhausted ``ros3_config.max_steps`` before reaching ``dt_sec`` (``int32``).
+        max_shortfall_s: Largest remaining unintegrated time ``dt_sec - t_final`` ``[s]``
+            across all cells/steps (``float64``, wrapped in ``stop_gradient``).
+        max_steps_used: Maximum accepted ROS3 internal steps taken by any cell (``int32``).
+    """
+
+    unfinished_cells: jax.Array
+    max_shortfall_s: jax.Array
+    max_steps_used: jax.Array
+
+
+def _zero_ros3_step_diagnostics() -> ROS3StepDiagnostics:
+    return ROS3StepDiagnostics(
+        unfinished_cells=jnp.asarray(0, dtype=jnp.int32),
+        max_shortfall_s=jnp.asarray(0.0, dtype=jnp.float64),
+        max_steps_used=jnp.asarray(0, dtype=jnp.int32),
+    )
+
+
+def _merge_ros3_step_diagnostics(
+    a: ROS3StepDiagnostics, b: ROS3StepDiagnostics
+) -> ROS3StepDiagnostics:
+    return ROS3StepDiagnostics(
+        unfinished_cells=a.unfinished_cells + b.unfinished_cells,
+        max_shortfall_s=jax.lax.stop_gradient(jnp.maximum(a.max_shortfall_s, b.max_shortfall_s)),
+        max_steps_used=jnp.maximum(a.max_steps_used, b.max_steps_used),
+    )
+
+
 def chem_3d_step(
     rtab: RateTable,
     ktab: KineticsTable,
@@ -1523,7 +1557,8 @@ def chem_3d_step(
     lsunlight_override: jax.Array | None = None,
     chunk_size: int | None = None,
     checkpoint_chunks: bool = False,
-) -> jax.Array:
+    return_diagnostics: bool = False,
+) -> jax.Array | tuple[jax.Array, ROS3StepDiagnostics]:
     """Advance gas-phase CB6r5 chemistry across all `(nz, ny, nx)` grid cells.
 
     Vectorizes `chem_step` over all `nz * ny * nx` cells via `jax.vmap` (or
@@ -1603,7 +1638,7 @@ def chem_3d_step(
         h: jax.Array,
         sw: jax.Array,
         sun: jax.Array,
-    ) -> jax.Array:
+    ):
         return chem_step(
             rtab,
             ktab,
@@ -1618,6 +1653,21 @@ def chem_3d_step(
             dt_min,
             config=config,
             sparse_pattern=sparse_pattern,
+            return_diagnostics=return_diagnostics,
+        )
+
+    def _agg_diag(diag, valid_mask: jax.Array | None = None) -> ROS3StepDiagnostics:
+        unfin = diag.unfinished if valid_mask is None else (diag.unfinished & valid_mask)
+        shortfall_s = jax.lax.stop_gradient(diag.time_shortfall_min * 60.0)
+        if valid_mask is not None:
+            shortfall_s = jnp.where(valid_mask, shortfall_s, 0.0)
+            steps_valid = jnp.where(valid_mask, diag.n_steps, 0)
+        else:
+            steps_valid = diag.n_steps
+        return ROS3StepDiagnostics(
+            unfinished_cells=jnp.sum(unfin.astype(jnp.int32), dtype=jnp.int32),
+            max_shortfall_s=jax.lax.stop_gradient(jnp.max(shortfall_s)),
+            max_steps_used=jnp.max(steps_valid.astype(jnp.int32)),
         )
 
     flat_inputs = (
@@ -1632,6 +1682,9 @@ def chem_3d_step(
     )
 
     if chunk_size is None:
+        if return_diagnostics:
+            out_flat, diag_flat = jax.vmap(_cell_chem)(*flat_inputs)
+            return out_flat.reshape((nz, ny, nx, n_spc)), _agg_diag(diag_flat)
         out_flat = jax.vmap(_cell_chem)(*flat_inputs)
         return out_flat.reshape((nz, ny, nx, n_spc))
 
@@ -1639,6 +1692,9 @@ def chem_3d_step(
     if cs < 1:
         raise ValueError(f"chunk_size must be a positive integer or None, got {chunk_size}")
     if cs >= n_cells:
+        if return_diagnostics:
+            out_flat, diag_flat = jax.vmap(_cell_chem)(*flat_inputs)
+            return out_flat.reshape((nz, ny, nx, n_spc)), _agg_diag(diag_flat)
         out_flat = jax.vmap(_cell_chem)(*flat_inputs)
         return out_flat.reshape((nz, ny, nx, n_spc))
 
@@ -1654,6 +1710,25 @@ def chem_3d_step(
         return arr.reshape((n_chunks, cs) + arr.shape[1:])
 
     chunked_inputs = tuple(_pad_and_chunk(a) for a in flat_inputs)
+
+    if return_diagnostics:
+        valid_flat = jnp.arange(n_pad, dtype=jnp.int32) < n_cells
+        valid_chunks = valid_flat.reshape((n_chunks, cs))
+
+        def _scan_body_diag(diag_acc: ROS3StepDiagnostics, scan_in):
+            chunk_in, valid_mask = scan_in
+            y_chunk, d_chunk = jax.vmap(_cell_chem)(*chunk_in)
+            diag_next = _merge_ros3_step_diagnostics(diag_acc, _agg_diag(d_chunk, valid_mask))
+            return diag_next, y_chunk
+
+        if checkpoint_chunks:
+            _scan_body_diag = jax.checkpoint(_scan_body_diag)
+
+        diag_tot, out_chunks = jax.lax.scan(
+            _scan_body_diag, _zero_ros3_step_diagnostics(), (chunked_inputs, valid_chunks)
+        )
+        out_flat = out_chunks.reshape((n_pad, n_spc))[:n_cells]
+        return out_flat.reshape((nz, ny, nx, n_spc)), diag_tot
 
     def _scan_body(_carry, chunk_in):
         return None, jax.vmap(_cell_chem)(*chunk_in)
@@ -1888,6 +1963,7 @@ def _chem_and_aero_block(
     pvo3_active: bool = False,
     phot_cloud_optics_active: bool = False,
     phot_use_acm_cloud: bool = True,
+    return_ros3_diagnostics: bool = False,
 ) -> tuple[
     jax.Array,
     jax.Array | None,
@@ -1896,6 +1972,7 @@ def _chem_and_aero_block(
     jax.Array | None,
     AeroState | None,
     jax.Array | None,
+    ROS3StepDiagnostics | None,
 ]:
     """Run exact CMAQ ``sciproc.F`` block: ``[PHOT ->] [CLDPROC ->] [KHETERO ->] CHEM [-> PVO3] [-> AERO]``.
 
@@ -2125,13 +2202,18 @@ def _chem_and_aero_block(
             lsunlight_override=lsun_in,
             chunk_size=chem_chunk_size,
             checkpoint_chunks=chem_checkpoint_chunks,
+            return_diagnostics=return_ros3_diagnostics,
         )
 
     if checkpoint_operators:
         _run_chem = jax.checkpoint(_run_chem)
 
+    ros3_diag: ROS3StepDiagnostics | None = None
     if not aero_active:
-        conc_chem = _run_chem(conc, met, None, rj_eff, lsun_eff, dt_arr)
+        if return_ros3_diagnostics:
+            conc_chem, ros3_diag = _run_chem(conc, met, None, rj_eff, lsun_eff, dt_arr)
+        else:
+            conc_chem = _run_chem(conc, met, None, rj_eff, lsun_eff, dt_arr)
         if pvo3_active:
             assert (
                 o3_idx is not None
@@ -2149,7 +2231,7 @@ def _chem_and_aero_block(
                 pres_in_atm=True,
             )
         c_ret, nr_ret, a_ret = _cast_tier1_outputs(conc_chem, nr_conc, aero)
-        return c_ret, nr_ret, a_ret, wdep_inc, nr_wdep_inc, aero_wdep_inc, hp_wdep_inc
+        return c_ret, nr_ret, a_ret, wdep_inc, nr_wdep_inc, aero_wdep_inc, hp_wdep_inc, ros3_diag
 
     assert aero_map is not None and aero is not None and rho is not None
 
@@ -2213,7 +2295,10 @@ def _chem_and_aero_block(
     )
 
     # 3. Gas-phase + heterogeneous ROS3 chemistry
-    conc_after_chem = _run_chem(conc_in_chem, met, het_3d, rj_eff, lsun_eff, dt_arr)
+    if return_ros3_diagnostics:
+        conc_after_chem, ros3_diag = _run_chem(conc_in_chem, met, het_3d, rj_eff, lsun_eff, dt_arr)
+    else:
+        conc_after_chem = _run_chem(conc_in_chem, met, het_3d, rj_eff, lsun_eff, dt_arr)
 
     # 3b. Optional CMAQ v6.0 PVO3 stratospheric O3 scaling (sciproc.F L313-320)
     if pvo3_active:
@@ -2238,7 +2323,7 @@ def _chem_and_aero_block(
         conc_after_chem, nr_conc, aero, met, rho, dt_arr
     )
     c_ret, nr_ret, a_ret = _cast_tier1_outputs(conc_fin, nr_fin, aero_fin)
-    return c_ret, nr_ret, a_ret, wdep_inc, nr_wdep_inc, aero_wdep_inc, hp_wdep_inc
+    return c_ret, nr_ret, a_ret, wdep_inc, nr_wdep_inc, aero_wdep_inc, hp_wdep_inc, ros3_diag
 
 
 def _resolve_cldproc_active(
@@ -2421,7 +2506,8 @@ def step_3d(
     hono_idx: int | None = None,
     hno3_idx: int | None = None,
     precision: PrecisionMode = "fp64",
-) -> State3D:
+    return_ros3_diagnostics: bool = False,
+) -> State3D | tuple[State3D, ROS3StepDiagnostics]:
     """Advance the 3D CMAQ model (gas-only or coupled gas + aerosol) by one sync step `dt_sec`.
 
     Operator splitting modes:
@@ -2586,6 +2672,7 @@ def step_3d(
             phot_active and bool(enable_phot_cloud_optics) and (met.cloud_met is not None)
         ),
         phot_use_acm_cloud=bool(phot_use_acm_cloud),
+        return_ros3_diagnostics=return_ros3_diagnostics,
     )
 
     def _run_vdiff(st_in, m_in, dt_in):
@@ -2660,6 +2747,7 @@ def step_3d(
             nr_wdep_inc,
             aero_wdep_inc,
             hp_wdep_inc,
+            ros3_diag,
         ) = _chem_and_aero_block(
             rtab,
             ktab,
@@ -2695,7 +2783,7 @@ def step_3d(
         )
 
         # 5. Post-chemistry VDIFF(dt/2)
-        return _run_vdiff(
+        state_out = _run_vdiff(
             State3D(
                 conc=conc_post,
                 ddep=state_v1.ddep,
@@ -2713,6 +2801,10 @@ def step_3d(
             met,
             half_dt,
         )
+        if return_ros3_diagnostics:
+            assert ros3_diag is not None
+            return state_out, ros3_diag
+        return state_out
 
     # Sequential CMAQ v6.0 sciproc.F order:
     # VDIFF(dt) -> COUPLE -> HADV(dt) -> ZADV(dt) -> HDIFF(dt) -> DECOUPLE -> [PHOT -> CLDPROC -> KHETERO] -> CHEM(dt) -> [AERO(dt)]
@@ -2741,6 +2833,7 @@ def step_3d(
         nr_wdep_inc,
         aero_wdep_inc,
         hp_wdep_inc,
+        ros3_diag,
     ) = _chem_and_aero_block(
         rtab,
         ktab,
@@ -2756,7 +2849,7 @@ def step_3d(
     wdep_fin, nr_wdep_fin, aero_wdep_fin, hp_wdep_fin = _accum_wdep(
         state_v, wdep_inc, nr_wdep_inc, aero_wdep_inc, hp_wdep_inc
     )
-    return State3D(
+    state_out = State3D(
         conc=conc_fin,
         ddep=state_v.ddep,
         xy_first=xy1,
@@ -2770,6 +2863,10 @@ def step_3d(
         hp_wdep=hp_wdep_fin,
         abflux_state=state_v.abflux_state,
     )
+    if return_ros3_diagnostics:
+        assert ros3_diag is not None
+        return state_out, ros3_diag
+    return state_out
 
 
 def run_3d_trajectory(
@@ -2838,7 +2935,8 @@ def run_3d_trajectory(
     hono_idx: int | None = None,
     hno3_idx: int | None = None,
     precision: PrecisionMode = "fp64",
-) -> State3D:
+    return_ros3_diagnostics: bool = False,
+) -> State3D | tuple[State3D, ROS3StepDiagnostics]:
     """Integrate a 3D CMAQ trajectory (gas-only or coupled gas + aerosol) via checkpointed `jax.lax.scan`.
 
     Each synchronization step is wrapped in `@jax.checkpoint` so reverse-mode
@@ -3044,6 +3142,7 @@ def run_3d_trajectory(
         "nh3_bidi_emis_hour",
         "nh3_bidi_emis_ag_hour",
         "nh3_bidi_emis_bio_hour",
+        "ros3_diag",
     ],
     meta_fields=[],
 )
@@ -3092,6 +3191,7 @@ class HourlyStepOutput:
     nh3_bidi_emis_hour: jax.Array | None = None
     nh3_bidi_emis_ag_hour: jax.Array | None = None
     nh3_bidi_emis_bio_hour: jax.Array | None = None
+    ros3_diag: ROS3StepDiagnostics | None = None
 
 
 @dataclass(frozen=True)
@@ -3434,6 +3534,7 @@ def run_3d_hour(
     hono_idx: int | None = None,
     hno3_idx: int | None = None,
     precision: PrecisionMode = "fp64",
+    return_ros3_diagnostics: bool = False,
 ) -> HourlyStepOutput:
     """Stream one hour (`n_steps` sync steps of `dt_sec`) without stacking history in VRAM.
 
@@ -3594,6 +3695,7 @@ def run_3d_hour(
         hono_idx=hono_idx,
         hno3_idx=hno3_idx,
         precision=precision,
+        return_ros3_diagnostics=return_ros3_diagnostics,
     )
 
     offset = 0.5 if interp_midpoint else 0.0
@@ -3606,20 +3708,35 @@ def run_3d_hour(
         if state_init.aero is not None
         else None
     )
+    ros3_diag0 = _zero_ros3_step_diagnostics() if return_ros3_diagnostics else None
 
     @jax.checkpoint
     def _scan_step(carry, w_k):
-        st_cur, c_sum, nr_sum, a_sum = carry
+        st_cur, c_sum, nr_sum, a_sum, r_diag = carry
         met_k = _interp_met_3d(met_start, met_end, w_k)
-        st_next = step_3d(
-            rtab,
-            ktab,
-            st_cur,
-            met_k,
-            grid,
-            dt_sec,
-            **step_kwargs,
-        )
+        if return_ros3_diagnostics:
+            st_next, step_diag = step_3d(
+                rtab,
+                ktab,
+                st_cur,
+                met_k,
+                grid,
+                dt_sec,
+                **step_kwargs,
+            )
+            assert r_diag is not None
+            r_diag_n = _merge_ros3_step_diagnostics(r_diag, step_diag)
+        else:
+            st_next = step_3d(
+                rtab,
+                ktab,
+                st_cur,
+                met_k,
+                grid,
+                dt_sec,
+                **step_kwargs,
+            )
+            r_diag_n = None
         c_sum_n = c_sum + st_next.conc
         nr_sum_n = nr_sum + st_next.nr_conc if (nr_sum is not None and st_next.nr_conc is not None) else None
         a_sum_n = (
@@ -3627,11 +3744,11 @@ def run_3d_hour(
             if (a_sum is not None and st_next.aero is not None)
             else None
         )
-        return (st_next, c_sum_n, nr_sum_n, a_sum_n), None
+        return (st_next, c_sum_n, nr_sum_n, a_sum_n, r_diag_n), None
 
-    (state_end, conc_sum, nr_sum, aero_sum), _ = jax.lax.scan(
+    (state_end, conc_sum, nr_sum, aero_sum, ros3_diag_end), _ = jax.lax.scan(
         _scan_step,
-        (state_init, conc_sum0, nr_sum0, aero_sum0),
+        (state_init, conc_sum0, nr_sum0, aero_sum0, ros3_diag0),
         weights,
     )
 
@@ -3707,6 +3824,7 @@ def run_3d_hour(
         nh3_bidi_emis_hour=nh3_bidi_emis_hour,
         nh3_bidi_emis_ag_hour=nh3_bidi_emis_ag_hour,
         nh3_bidi_emis_bio_hour=nh3_bidi_emis_bio_hour,
+        ros3_diag=ros3_diag_end,
     )
 
 

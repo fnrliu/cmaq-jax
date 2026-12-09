@@ -4,7 +4,7 @@ Checks:
   1. Operator-splitting equivalence for both `splitting="strang"` (symmetric
      around chemistry) and `splitting="sequential"` (CMAQ `sciproc.F` Lie
      splitting), exact `dt_sec -> dt_min` unit conversion, and exact 1D
-     reduction to `column_step` on a `1 x 1` horizontal grid.
+     reduction on a `1 x 1` horizontal grid to `vdiff_step` + `vmap(chem_step)`.
   2. Well-mixed inert tracer uniformity under active 3D overturning winds
      (`HADV` + non-zero `ZADV`) + `HDIFF` + convective `VDIFF` + `CHEM`
      (`sparse_pattern=model.sparse_lu`).
@@ -26,8 +26,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from cmaq_jax.box import CB6r5Model
-from cmaq_jax.column_driver import column_step
+from cmaq_jax.box import CB6r5Model, chem_step
 from cmaq_jax.driver_3d import (
     Grid3D,
     Met3D,
@@ -43,6 +42,7 @@ from cmaq_jax.hdiff import hdiff_coupled_step
 from cmaq_jax.photolysis import diurnal_photolysis, midday_photolysis_rates
 from cmaq_jax.solvers.ros3 import ROS3Config
 from cmaq_jax.state import ColumnMet, ColumnState
+from cmaq_jax.vdiff import vdiff_step
 from cmaq_jax.zadv import zadv_coupled_step
 
 
@@ -281,7 +281,7 @@ def _stack_met(mets: list[Met3D]) -> Met3D:
 
 
 def test_splitting_equivalence_and_1d_column_reduction(model, midday_rj):
-    """Verify manual operator-splitting parity and exact reduction to `column_step`."""
+    """Verify manual operator-splitting parity and exact 1x1 reduction to `vdiff_step` + `chem_step`."""
     nz, ny, nx = 5, 3, 4
     dt_sec = 600.0
     _, _, dzh, _ = _make_vertical_grid(nz)
@@ -375,7 +375,7 @@ def test_splitting_equivalence_and_1d_column_reduction(model, midday_rj):
     np.testing.assert_allclose(np.asarray(out_seq.ddep), np.asarray(ref_seq.ddep), rtol=1e-13, atol=0.0)
     np.testing.assert_array_equal(np.asarray(out_seq.xy_first), np.asarray(ref_seq.xy_first))
 
-    # 3. 1 x 1 horizontal grid with zero winds reduces identically to 1D column_step
+    # 3. 1 x 1 horizontal grid with zero winds reduces identically to 1D vdiff_step + vmap(chem_step)
     met_1x1, grid_1x1, _, _ = _make_3d_met(
         model, midday_rj, nz=nz, ny=1, nx=1, local_hour=12.0, convective=True,
     )
@@ -388,6 +388,29 @@ def test_splitting_equivalence_and_1d_column_reduction(model, midday_rj):
         seawater=met_1x1.seawater[:, 0, 0], lsunlight=met_1x1.lsunlight[:, 0, 0],
         vd=met_1x1.vd[0, 0, :], emis=met_1x1.emis[0, 0, :],
     )
+
+    def _ref_col_step(st: ColumnState, split: str) -> ColumnState:
+        dt_min = dt_sec / 60.0
+        chem_col = jax.vmap(
+            lambda c, t, p, w, j, h, sw, sun: chem_step(
+                model.rtab, model.ktab, c, t, p, w, j, h, sw, sun, dt_min,
+                config=cfg, sparse_pattern=model.sparse_lu,
+            )
+        )
+        if split == "strang":
+            s_pre = vdiff_step(st, col_met, 0.5 * dt_sec)
+            c_chem = chem_col(
+                s_pre.conc, col_met.temp, col_met.pres, col_met.h2o,
+                col_met.rj, col_met.het, col_met.seawater, col_met.lsunlight,
+            )
+            return vdiff_step(ColumnState(conc=c_chem, ddep=s_pre.ddep), col_met, 0.5 * dt_sec)
+        s_v = vdiff_step(st, col_met, dt_sec)
+        c_chem = chem_col(
+            s_v.conc, col_met.temp, col_met.pres, col_met.h2o,
+            col_met.rj, col_met.het, col_met.seawater, col_met.lsunlight,
+        )
+        return ColumnState(conc=c_chem, ddep=s_v.ddep)
+
     for split in ("strang", "sequential"):
         s3 = jax.jit(
             lambda st: step_3d(
@@ -395,12 +418,7 @@ def test_splitting_equivalence_and_1d_column_reduction(model, midday_rj):
                 dt_sec, splitting=split, ros3_config=cfg, sparse_pattern=model.sparse_lu,
             )
         )(State3D.from_conc(conc_1x1))
-        s1 = jax.jit(
-            lambda st: column_step(
-                model.rtab, model.ktab, st,
-                col_met, dt_sec, splitting=split, ros3_config=cfg, sparse_pattern=model.sparse_lu,
-            )
-        )(ColumnState.from_conc(conc_1x1[:, 0, 0, :]))
+        s1 = jax.jit(lambda st: _ref_col_step(st, split))(ColumnState.from_conc(conc_1x1[:, 0, 0, :]))
         # atol=1e-25 ignores 1e-40 ULP noise on 1e-30 floor species from conc*rhoj/rhoj
         np.testing.assert_allclose(np.asarray(s3.conc[:, 0, 0, :]), np.asarray(s1.conc), rtol=1e-13, atol=1e-25)
         np.testing.assert_allclose(np.asarray(s3.ddep[0, 0, :]), np.asarray(s1.ddep), rtol=1e-13, atol=0.0)
@@ -612,3 +630,49 @@ def test_end_to_end_3d_grad_downwind_o3_wrt_upwind_nox(model, midday_rj, splitti
 
     # Physical causality: cells strictly downwind of receptor have much smaller sensitivity
     assert abs(float(grad_map_np[y_rec, x_rec + 1])) < 0.25 * abs(g_src)
+
+
+def test_chem_3d_ros3_diagnostics_chunked_tail_mask(model, midday_rj):
+    """Verify chunked chem_3d_step ROS3 diagnostics do not double-count padded tail cells."""
+    nz, ny, nx = 2, 2, 3  # 12 cells; chunk_size=5 -> 3 chunks with 3 padded tail cells
+    n_cells = nz * ny * nx
+    met, _, _, _ = _make_3d_met(model, midday_rj, nz=nz, ny=ny, nx=nx, local_hour=12.0, convective=True)
+    conc0 = _make_background_3d_conc(model, nz, ny, nx)
+
+    # Deliberately tight 1-step budget over 300 s -> all 12 real cells unfinished (never 15!)
+    cfg_tight = ROS3Config(rtol=1.0e-3, atol=1.0e-7, dt_start=0.05, max_steps=1)
+    c_unchunked, diag_unchunked = jax.jit(
+        lambda c: chem_3d_step(
+            model.rtab, model.ktab, c, met, 300.0,
+            config=cfg_tight, sparse_pattern=model.sparse_lu,
+            chunk_size=None, return_diagnostics=True,
+        )
+    )(conc0)
+    c_chunked, diag_chunked = jax.jit(
+        lambda c: chem_3d_step(
+            model.rtab, model.ktab, c, met, 300.0,
+            config=cfg_tight, sparse_pattern=model.sparse_lu,
+            chunk_size=5, return_diagnostics=True,
+        )
+    )(conc0)
+
+    np.testing.assert_allclose(np.asarray(c_chunked), np.asarray(c_unchunked), rtol=1e-13, atol=1e-25)
+    assert int(diag_unchunked.unfinished_cells) == n_cells
+    assert int(diag_chunked.unfinished_cells) == n_cells
+    assert float(diag_chunked.max_shortfall_s) > 250.0
+    np.testing.assert_allclose(
+        float(diag_chunked.max_shortfall_s), float(diag_unchunked.max_shortfall_s), rtol=1e-13
+    )
+
+    # Generous step budget -> 0 unfinished cells and 0.0 s shortfall
+    cfg_ok = ROS3Config(rtol=1.0e-3, atol=1.0e-7, dt_start=0.05, max_steps=32)
+    _, diag_ok = jax.jit(
+        lambda c: chem_3d_step(
+            model.rtab, model.ktab, c, met, 300.0,
+            config=cfg_ok, sparse_pattern=model.sparse_lu,
+            chunk_size=5, return_diagnostics=True,
+        )
+    )(conc0)
+    assert int(diag_ok.unfinished_cells) == 0
+    assert float(diag_ok.max_shortfall_s) == 0.0
+    assert int(diag_ok.max_steps_used) > 1

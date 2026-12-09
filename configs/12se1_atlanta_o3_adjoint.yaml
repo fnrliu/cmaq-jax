@@ -1,45 +1,56 @@
 # =============================================================================
-# CMAQ-JAX Sensitivity Configuration — Atlanta 5x5 Surface O3 Adjoint Footprint
+# CMAQ-JAX Sensitivity Configuration — 23h Atlanta 5x5 Surface O3 Adjoint
 # =============================================================================
+# Integrates from hour 0 through hour 23 (00:00..23:00 UTC) so the chemical
+# state evolves consistently from the benchmark initial condition before
+# evaluating the afternoon Atlanta surface O3 receptor objective (15:00..23:00
+# UTC = 11:00..19:00 EDT).
+#
 # Usage (GPU):
 #   XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py \
 #     --config configs/12se1_atlanta_o3_adjoint.yaml
 #
-# Override mode or chunking from CLI as needed, e.g.:
-#   ... --config configs/12se1_atlanta_o3_adjoint.yaml --chem-chunk-size 1024
+# Alternative (shorter afternoon window using a matched forward restart):
+#   ... --config configs/12se1_atlanta_o3_adjoint.yaml \
+#       --start-hour 15 --hours 8 \
+#       --resume-from ./outputs/fwd_48h/restart_hour_0015.npz
 # =============================================================================
 
 run:
   bundle_dir: ./data/bundle_12se1_48h
-  output_dir: ./outputs/adj_atlanta_o3
+  output_dir: ./outputs/adj_23h_atlanta
   cache_dir: ./outputs/xla_cache
+  checkpoint_dir: ./outputs/adj_23h_atlanta_ckpt
   mode: adjoint                      # adjoint | ddm | hddm | hvp
-  start_hour: 15                     # 15 UTC (late morning EDT)
-  hours: 8                           # 15:00..23:00 UTC afternoon O3 window
+  precision: fp64
+  start_hour: 0                      # Start from matched hour-0 benchmark IC
+  hours: 23                          # Integrate hours 00..22 (00:00..23:00 UTC)
   dt_sec: 300.0
   steps_per_hour: 12
 
   physics:
     cmaq_m8_compat: true
+    enable_sfc_hono: true            # Match 48h 12SE1 benchmark parity physics
 
   solver:
     rtol: 1.0e-3
     atol: 1.0e-7
     ros3_max_steps: 32
 
-  # Reverse-mode adjoint uses smaller chem_chunk_size to fit comfortably in VRAM
+  # Reverse-mode adjoint chunking (tuned for H100/A100 80-94 GB; use
+  # chem_chunk_size: 1024, aero_chunk_z: 1, phot_chunk_y: 16, cld_chunk_y: 16 on 24 GB GPUs)
   chunking:
-    chem_chunk_size: 2048            # Use 1024 on L4 24GB
-    aero_chunk_z: 1
-    phot_chunk_y: 16
-    cld_chunk_y: 16
+    chem_chunk_size: 8192
+    aero_chunk_z: 7
+    phot_chunk_y: 40
+    cld_chunk_y: 40
 
   # Receptor & control specification
   sensitivity:
-    objective: o3                    # o3 [ppbV] | pm25 [ug m^-3] | o3_pm25
+    objective: o3                    # o3 [ppbV] | pm25 [ug m^-3] | o3_pm25 | species
     receptor_y: 39                   # Atlanta grid row index iy in [0, ny-1]
     receptor_x: 30                   # Atlanta grid col index ix in [0, nx-1]
     receptor_radius: 2               # Half-width 2 -> 5x5 grid box (~60x60 km)
-    objective_hours: "15:23"         # Half-open absolute bundle hours [15, 23)
-    spatial_controls: true           # 2D (ny, nx, n_ctrl) emission footprint
-    ctrl_species: ["NO", "NO2", "ISOP"] # Control emission species
+    objective_hours: "15:23"         # Half-open absolute bundle hours [15, 23) (11-19 EDT)
+    spatial_controls: true           # 2D (ny, nx, n_ctrl) emission footprint per hour
+    ctrl_species: ["NO", "NO2", "ISOP", "TERP", "FORM", "OLE", "TOL", "XYLMN", "NH3", "SO2"]

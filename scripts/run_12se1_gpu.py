@@ -745,6 +745,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument("--restart-every", type=int, default=24, help="Write float64 restart checkpoint every N hours (default: 24).")
+    p.add_argument(
+        "--restart-hours",
+        type=str,
+        default=None,
+        help=(
+            "Optional comma-separated list of absolute end-of-hour indices at which to also write "
+            "float64 restart checkpoints (e.g. '15,24,48' writes restart_hour_0015.npz after hour 14)."
+        ),
+    )
     p.add_argument("--resume-from", type=Path, default=None, help="Optional float64 restart .npz checkpoint to resume from.")
     p.add_argument(
         "--save-forward-checkpoints",
@@ -1004,6 +1013,16 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         prefetch=(not args.no_prefetch),
     )
     grid: Grid3D = loader.grid
+    ic_start_hour_mismatch = (args.start_hour > 0) and (args.resume_from is None)
+    if ic_start_hour_mismatch:
+        print(
+            f"WARNING: --start-hour={args.start_hour} with no --resume-from checkpoint; "
+            f"pairing bundle hour-0 initial chemical state with hour-{args.start_hour} "
+            "meteorology/emissions. Supply --resume-from restart_hour_"
+            f"{args.start_hour:04d}.npz (or start from --start-hour 0 with --objective-hours) "
+            "for a physically matched trajectory.",
+            flush=True,
+        )
     if args.resume_from is not None:
         state0, _ = load_init_state_bundle(args.resume_from)
     else:
@@ -1209,6 +1228,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             aqchem_max_substeps=args.aqchem_max_substeps,
             aqchem_smooth_ph=aqchem_smooth_ph,
             precision=args.precision,
+            return_ros3_diagnostics=(args.mode == "forward"),
         )
 
     dev = jax.devices()[0]
@@ -1237,6 +1257,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         "grid_shape": [nz, ny, nx],
         "start_hour": args.start_hour,
         "n_hours": n_hours,
+        "ic_start_hour_mismatch": ic_start_hour_mismatch,
         "dt_sec": args.dt_sec,
         "steps_per_hour": args.steps_per_hour,
         "grav_setl_enabled": grav_setl_enabled,
@@ -1257,8 +1278,17 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         step_hour_jit = jax.jit(_run_hour_core)
         state = _normalize_state3d(state0, init_wdep=cldproc_enabled)
         hour_times: list[float] = []
-        hourly_diag: list[dict[str, float]] = []
+        hourly_diag: list[dict[str, float | int]] = []
         cold_compile_and_h0: float | None = None
+        ros3_unfinished_total = 0
+        ros3_max_shortfall_s_all = 0.0
+        ros3_max_steps_all = 0
+        explicit_restart_hours: set[int] = set()
+        if args.restart_hours:
+            for tok in str(args.restart_hours).split(","):
+                tok = tok.strip()
+                if tok:
+                    explicit_restart_hours.add(int(tok))
 
         fwd_ckpt_dir: Path | None = None
         if args.save_forward_checkpoints is not None:
@@ -1322,17 +1352,46 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             o3_ppb = float(jnp.mean(hr_out.aconc[0, :, :, o3_idx]) * 1.0e3)
             pm25_ug = float(jnp.mean(aelmo["PM25_TOT"][0])) if aelmo is not None else 0.0
             vram_gb = _peak_vram_gb()
-            hourly_diag.append({"hour": float(h), "wall_s": elapsed, "o3_sfc_ppb": o3_ppb, "pm25_sfc_ugm3": pm25_ug})
+            ros3_unfin_h = 0
+            ros3_short_h = 0.0
+            ros3_steps_h = 0
+            if hr_out.ros3_diag is not None:
+                ros3_unfin_h = int(hr_out.ros3_diag.unfinished_cells)
+                ros3_short_h = float(hr_out.ros3_diag.max_shortfall_s)
+                ros3_steps_h = int(hr_out.ros3_diag.max_steps_used)
+                ros3_unfinished_total += ros3_unfin_h
+                ros3_max_shortfall_s_all = max(ros3_max_shortfall_s_all, ros3_short_h)
+                ros3_max_steps_all = max(ros3_max_steps_all, ros3_steps_h)
+            hourly_diag.append(
+                {
+                    "hour": float(h),
+                    "wall_s": elapsed,
+                    "o3_sfc_ppb": o3_ppb,
+                    "pm25_sfc_ugm3": pm25_ug,
+                    "ros3_unfinished_cells": ros3_unfin_h,
+                    "ros3_max_shortfall_s": ros3_short_h,
+                    "ros3_max_steps_used": ros3_steps_h,
+                }
+            )
             vram_str = f" | peak_vram={vram_gb:.2f} GB" if vram_gb is not None else ""
+            ros3_str = (
+                f" | WARNING: ros3_unfinished={ros3_unfin_h} (max_shortfall={ros3_short_h:.2f}s)"
+                if ros3_unfin_h > 0
+                else ""
+            )
             print(
                 f"[Hour {h:04d}] wall={elapsed:6.2f}s | sfc O3={o3_ppb:6.2f} ppb | "
-                f"sfc PM2.5={pm25_ug:6.2f} ug/m3{vram_str}",
+                f"sfc PM2.5={pm25_ug:6.2f} ug/m3{vram_str}{ros3_str}",
                 flush=True,
             )
 
-            # Write exact float64 restart checkpoint every --restart-every hours and at final hour
+            # Write exact float64 restart checkpoint every --restart-every hours, at --restart-hours, and at final hour
             done_hours = offset + 1
-            if (args.restart_every > 0 and done_hours % args.restart_every == 0) or (done_hours == n_hours):
+            if (
+                (args.restart_every > 0 and done_hours % args.restart_every == 0)
+                or ((h + 1) in explicit_restart_hours)
+                or (done_hours == n_hours)
+            ):
                 ckpt_path = out_dir / f"restart_hour_{h + 1:04d}.npz"
                 save_init_state_bundle(ckpt_path, state, dtype=np.float64)
                 print(f"  -> Saved float64 restart checkpoint: {ckpt_path}", flush=True)
@@ -1347,6 +1406,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
                 "mean_warm_hour_s": float(np.mean(warm_times)),
                 "total_wall_s": total_wall,
                 "peak_vram_gb": _peak_vram_gb(),
+                "ros3_unfinished_cells_total": ros3_unfinished_total,
+                "ros3_max_shortfall_s": ros3_max_shortfall_s_all,
+                "ros3_max_steps_used": ros3_max_steps_all,
                 "hourly": hourly_diag,
                 **(
                     {"forward_checkpoint_dir": str(fwd_ckpt_dir)}
@@ -1358,7 +1420,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         (out_dir / "run_summary.json").write_text(json.dumps(summary, indent=2))
         print(
             f"\nForward complete: total={total_wall:.2f}s, "
-            f"mean warm hour={summary['mean_warm_hour_s']:.2f}s"
+            f"mean warm hour={summary['mean_warm_hour_s']:.2f}s, "
+            f"ros3_unfinished_cells={ros3_unfinished_total} "
+            f"(max_shortfall={ros3_max_shortfall_s_all:.3f}s, max_steps={ros3_max_steps_all})"
         )
         return summary
 

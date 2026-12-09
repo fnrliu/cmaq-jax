@@ -188,7 +188,9 @@ def _concat_ref_var(
     return chosen, out
 
 
-def _load_surface_rho1(bundle_dir: Path | None, n_hours: int, ny: int, nx: int) -> np.ndarray:
+def _load_surface_rho1(
+    bundle_dir: Path | None, n_hours: int, ny: int, nx: int
+) -> tuple[np.ndarray, str]:
     """Load hourly layer-1 air density ``(H, ny, nx)`` ``[kg m^-3]`` from bundle, or fallback ``1.18``."""
     if bundle_dir is None:
         print(
@@ -196,7 +198,7 @@ def _load_surface_rho1(bundle_dir: Path | None, n_hours: int, ny: int, nx: int) 
             "rho1=1.18 kg/m^3 for gas DRYDEP [ppmV*m -> kg/ha] conversion (may bias summer DRYDEP "
             "by ~4-5%). Pass --bundle-dir <unpacked_bundle_dir> for exact airdens[0]."
         )
-        return np.full((n_hours, ny, nx), 1.18, dtype=np.float64)
+        return np.full((n_hours, ny, nx), 1.18, dtype=np.float64), "constant_fallback_1.18"
     hourly_dir = Path(bundle_dir) / "hourly"
     out: list[np.ndarray] = []
     n_fallback = 0
@@ -218,7 +220,14 @@ def _load_surface_rho1(bundle_dir: Path | None, n_hours: int, ny: int, nx: int) 
             f"hours under '{hourly_dir}'; fell back to constant rho1=1.18 kg/m^3 for gas DRYDEP "
             f"conversion. Verify that '{hourly_dir}/hour_0000.npz' exists."
         )
-    return np.stack(out, axis=0)
+        source = (
+            "constant_fallback_1.18"
+            if n_fallback == n_hours
+            else f"partial_bundle_airdens_fallback_{n_fallback}_of_{n_hours}"
+        )
+    else:
+        source = "bundle_airdens"
+    return np.stack(out, axis=0), source
 
 
 def _format_table(title: str, rows: list[tuple[str, dict[str, float]]], unit: str) -> str:
@@ -504,6 +513,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         "mech": mech_spec.name,
         "jax_dir": str(args.jax_dir),
         "ref_dir": str(ref_dir),
+        "bundle_dir": str(args.bundle_dir) if args.bundle_dir is not None else None,
+        "drydep_rho1_source": None,
         "n_hours": n_hours,
         "grid_2d": [ny, nx],
         "non_finite_count": non_finite_count,
@@ -581,7 +592,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             wdep_rows.append(("HPLUS", m))
 
     # 4. Accumulated DRYDEP [kg ha^-1]
-    rho1 = _load_surface_rho1(args.bundle_dir, n_hours, ny, nx)
+    rho1, rho1_source = _load_surface_rho1(args.bundle_dir, n_hours, ny, nx)
+    summary["drydep_rho1_source"] = rho1_source
     ddep_rows: list[tuple[str, dict[str, float]]] = []
     for s in dict.fromkeys((*_DRYDEP_GAS_SPECIES, *_DRYDEP_NR_SPECIES)):
         if not ddep_gas_raw[s]:

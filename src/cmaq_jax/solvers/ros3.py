@@ -9,6 +9,7 @@ and reverse-mode (`jax.grad`) automatic differentiation work natively.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import equinox.internal as eqxi
 import jax
@@ -56,6 +57,23 @@ class ROS3Config:
     checkpoints: int | None = None  # None -> sqrt(max_steps) binomial checkpointing
 
 
+class ROS3Diagnostics(NamedTuple):
+    """Non-differentiable convergence diagnostics for :func:`ros3_integrate`.
+
+    Attributes:
+        n_steps: Number of accepted internal ROS3 steps, ``int32`` scalar.
+        t_final: Final integration time reached ``[min]`` (wrapped in ``stop_gradient``).
+        unfinished: ``True`` if ``t_final < chemstep`` (step budget ``max_steps`` exhausted).
+        time_shortfall_min: Remaining unintegrated interval ``max(0, chemstep - t_final)``
+            ``[min]`` (wrapped in ``stop_gradient``).
+    """
+
+    n_steps: jax.Array
+    t_final: jax.Array
+    unfinished: jax.Array
+    time_shortfall_min: jax.Array
+
+
 def ros3_integrate(
     ktab: KineticsTable,
     y0: jax.Array,
@@ -63,7 +81,9 @@ def ros3_integrate(
     chemstep: jax.Array | float,
     config: ROS3Config = ROS3Config(),
     sparse_pattern: SparseLUPattern | None = None,
-) -> tuple[jax.Array, jax.Array]:
+    *,
+    return_diagnostics: bool = False,
+) -> tuple[jax.Array, jax.Array | ROS3Diagnostics]:
     """Integrate `dC/dt = f(C, rki)` over `[0, chemstep]` (minutes) with ROS3.
 
     Args:
@@ -74,10 +94,13 @@ def ros3_integrate(
         config: `ROS3Config` tolerances and step bounds.
         sparse_pattern: Optional `SparseLUPattern` for Markowitz sparse LU
             (if `None`, uses dense `jax.scipy.linalg.lu_factor`).
+        return_diagnostics: If ``True``, return ``(y_final, ROS3Diagnostics(...))``
+            reporting accepted steps, final time reached, whether ``max_steps``
+            was exhausted before ``chemstep``, and the remaining time shortfall.
 
     Returns:
-        `(y_final, n_steps)` where `y_final` has shape `(n_species,)` and
-        `n_steps` is the number of accepted internal steps.
+        `(y_final, n_steps)` by default, or `(y_final, ROS3Diagnostics)` when
+        `return_diagnostics=True`.
     """
     y0 = jnp.asarray(y0, dtype=jnp.float64)
     rki = jnp.asarray(rki, dtype=jnp.float64)
@@ -179,7 +202,7 @@ def ros3_integrate(
 
         return (y_next, t_next, dt_next, lpass_next, nsteps_next)
 
-    y_final, _, _, _, n_steps = eqxi.while_loop(
+    y_final, t_final, _, _, n_steps = eqxi.while_loop(
         cond_fn,
         body_fn,
         init_carry,
@@ -187,4 +210,15 @@ def ros3_integrate(
         max_steps=config.max_steps,
         checkpoints=config.checkpoints,
     )
+    if return_diagnostics:
+        t_fin_sg = jax.lax.stop_gradient(t_final)
+        chemstep_sg = jax.lax.stop_gradient(chemstep)
+        shortfall = jnp.maximum(jnp.asarray(0.0, dtype=jnp.float64), chemstep_sg - t_fin_sg)
+        unfinished = t_fin_sg < chemstep_sg
+        return y_final, ROS3Diagnostics(
+            n_steps=n_steps,
+            t_final=t_fin_sg,
+            unfinished=unfinished,
+            time_shortfall_min=shortfall,
+        )
     return y_final, n_steps

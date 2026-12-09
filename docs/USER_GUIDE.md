@@ -163,10 +163,10 @@ Keep Colab's preinstalled CUDA `jax` intact by installing with `--no-deps`:
 pip install --no-deps git+https://github.com/fnrliu/cmaq-jax.git
 pip install equinox netCDF4 pyyaml
 ```
-See [`notebooks/cmaq_jax_12se1_colab.ipynb`](../notebooks/cmaq_jax_12se1_colab.ipynb) for an end-to-end walkthrough (including zero-data 3D demos, bundled 48h `12SE1` evaluation figures, and optional live `12SE1` execution).
+See [`notebooks/cmaq_jax_12se1_colab.ipynb`](../notebooks/cmaq_jax_12se1_colab.ipynb) for an end-to-end walkthrough (bundled 48h `12SE1` evaluation figures and optional live `12SE1` execution).
 
 #### C. Local CPU (macOS / Linux)
-- Zero-data synthetic demos run in seconds to ~1 minute: `examples/demo_0d_box.py`, `examples/demo_1d_column.py`, `examples/demo_3d_box.py`.
+- Run the standalone pytest verification suite (`pytest tests/test_higher_order_ad.py tests/test_ros3_and_ad.py`) to verify installation and sparse-LU 1st/2nd-order AD.
 - For CPU dry-runs of small bundles, pass `--no-checkpoint-chunks --no-checkpoint-operators --chem-chunk-size 512`.
 
 ### GPU Chunking & Precision Profiles (`run.chunking`, `run.precision`)
@@ -175,7 +175,7 @@ See [`notebooks/cmaq_jax_12se1_colab.ipynb`](../notebooks/cmaq_jax_12se1_colab.i
 | :--- | :---: | ---: | ---: | ---: | :--- |
 | **NVIDIA H100 NVL / H100 80–94 GB** | `fp64` | `16384` | `2048`–`4096` | `35` (fwd) / `5` (adj) | `28.1 s/hr` warm `fp64` on 12SE1 (`11.3 GB` VRAM, `no_checkpoint_* : true` for fwd). |
 | **NVIDIA A100 40–80 GB** | `fp64` | `8192`–`16384` | `2048` | `5` (fwd) / `1` (adj) | Keep chunk & operator checkpointing enabled (`false`) for adjoint/HVP. |
-| **NVIDIA L4 24 GB** | `mixed` (fwd) | `1024`–`2048` | `1024` | `5` (fwd) / `1` (adj) | `132.0 s/hr` warm (`8.8 GB` VRAM); matches `fp64` within `0.003 ppb` O3. |
+| **NVIDIA L4 24 GB** | `mixed` (fwd) | `1024`–`2048` | `1024` | `5` (fwd) / `1` (adj) | `132.0 s/hr` warm (`8.8 GB` VRAM); max hourly surface domain-mean diff vs. `fp64` is `0.003 ppb` `O3` / `0.009 ug/m^3` `PM2.5`. |
 | **CPU (testing)** | `fp64` | `512`–`1024` | `512` | `1` | Set `no_checkpoint_chunks: true` and `no_checkpoint_operators: true`. |
 
 ---
@@ -211,7 +211,7 @@ See annotated templates in [`configs/12se1_cmaq_v6.0_benchmark_parity.yaml`](../
 | `volinorg_stop_grad_coarse_rev` | AD stability guard | `"auto"` | `"auto"` enables stop-gradient through coarse-mode reverse ISORROPIA in sensitivity modes (bit-identical forward, stable multi-hour adjoint). |
 | `start_hour`, `hours` | `STTIME`, `NSTEPS` | `0`, `48` | Starting bundle hour index and number of hours to simulate. |
 | `dt_sec`, `steps_per_hour` | Fixed sync `TSTEP` | `300.0`, `12` | Fixed synchronization step `[s]` and steps per hour. |
-| `restart_every`, `resume_from` | `CGRID` restart | `24`, `null` | Checkpoint frequency `[hours]` and optional `restart_hour_XXXX.npz`. |
+| `restart_every`, `restart_hours`, `resume_from` | `CGRID` restart | `24`, `null`, `null` | Periodic checkpoint interval `[hours]`, explicit end-of-hour list (e.g. `"15,24,48"`), and `restart_hour_XXXX.npz` path for matched restarts (`start_hour > 0` warns if omitted). |
 | `disable_aero` / `disable_grav_setl` | `AERO7` / `CTM_GRAV_SETL` | `false` / `false` | Toggle modal aerosol dynamics and gravitational settling. |
 | `disable_cldproc` / `disable_pvo3` | `ACM_AE7` / `CTM_PVO3` | `false` / `false` | Override cloud processing or `PVO3` at runtime. |
 | `disable_phot_cloud_optics` / `disable_phot_acm_cloud` | `PHOT_CLD` / `USE_ACM_CLOUD` | `false` / `false` | Toggle `QR`/`QS`/`QG` cloud optics and 2-pass convective attenuation. |
@@ -245,7 +245,7 @@ Every stage automatically writes `<output_dir>/resolved_config.json` alongside i
 | :--- | :--- |
 | `aconc_aelmo_hour_XXXX.npz` | Hourly-averaged fields (`float32`):<br>• `gas_aconc`: `(nz, ny, nx, 155)` **`[ppmV]`** (multiply by `1000` for `ppbV`) — layer `0` is surface; names in `gas_species`<br>• `nr_aconc`: `(nz, ny, nx, 11)` **`[ppmV]`** (`NH3`, semivolatile OA vapors); names in `nr_species`<br>• `aelmo_PM25_TOT`, `aelmo_PM25_SO4`, `aelmo_PM25_NO3`, `aelmo_PM25_NH4`, `aelmo_PM25_OM`, `aelmo_PM25_EC`, `aelmo_PM25_NA`, `aelmo_PM25_CL`, `aelmo_PM25_SOIL`, `aelmo_PM10_TOT`: `(nz, ny, nx)` **`[ug m^-3]`**<br>• `ddep`: `(ny, nx, 155)` gas dry deposition `[ppmV·m]` (or `[kg ha^-1]` if `dd_conv` used); `nr_ddep`: `(ny, nx, 11)`; `aero_ddep_mass`: `(ny, nx, 56, 3)` `[ug m^-2]`<br>• `wdep`: `(ny, nx, 155)` **`[kg ha^-1]`**; `nr_wdep`: `(ny, nx, 11)` `[kg ha^-1]`; `aero_wdep_mass`: `(ny, nx, 56, 3)` `[kg ha^-1]`; `hp_wdep`: `(ny, nx)` `[mm mol L^-1]`<br>• `nh3_bidi_emis`, `nh3_bidi_emis_ag`, `nh3_bidi_emis_bio`: `(ny, nx)` bidirectional `NH3` emission components (when `ABFLUX` is active) |
 | `restart_hour_XXXX.npz` | Full `float64` instantaneous 3D prognostic `State3D` checkpoint (gas `conc`, `nr_conc`, `aero` mass/num/srf, cumulative `ddep`/`wdep`, `xy_first`, `abflux_state`) for exact bit-clean restarts or 3D `CGRID` evaluation. |
-| `run_summary.json` | Device name, grid shape, active physics flags, cold compile time, per-hour wall times, and peak GPU VRAM `[GB]`. |
+| `run_summary.json` | Device name, grid shape, active physics flags, cold compile time, per-hour wall times, `ROS3` step-exhaustion diagnostics (`ros3_unfinished_cells_total`, `ros3_max_shortfall_s`, `ros3_max_steps_used`), and peak GPU VRAM `[GB]`. |
 
 ### Sensitivity Modes (`adjoint`, `ddm`, `hddm`, `hvp`)
 

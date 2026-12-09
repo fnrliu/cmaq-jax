@@ -14,7 +14,7 @@ import pytest
 from cmaq_jax.box import CB6r5Model, chem_step, run_box_trajectory
 from cmaq_jax.photolysis import diurnal_photolysis, midday_photolysis_rates
 from cmaq_jax.rates import calc_rconst
-from cmaq_jax.solvers.ros3 import ROS3Config, ros3_integrate
+from cmaq_jax.solvers.ros3 import ROS3Config, ROS3Diagnostics, ros3_integrate
 
 ROOT = Path(__file__).resolve().parents[1]
 FORTRAN_ROS3_BIN = ROOT / "reference/fortran_box/build/eval_ros3"
@@ -345,3 +345,53 @@ def test_sparse_lu_matches_dense_and_ad(model, midday_rj):
 
     np.testing.assert_allclose(float(val_s), float(val_d), rtol=1e-12, atol=0.0)
     np.testing.assert_allclose(np.asarray(grad_s), np.asarray(grad_d), rtol=1e-7, atol=1e-10)
+
+
+def test_ros3_reports_step_budget_exhaustion_and_preserves_ad(model, midday_rj):
+    """Verify ROS3Diagnostics reports unfinished cells and time shortfall without affecting AD."""
+    spc = model.mech.species_index
+    y0 = model.make_conc(
+        {"O3": 0.040, "NO": 0.025, "NO2": 0.015, "CO": 0.400, "FORM": 0.005, "PAR": 0.100, "ISOP": 0.003}
+    )
+    het = jnp.zeros((len(model.mech.hetero),), dtype=jnp.float64)
+    rki = calc_rconst(model.rtab, 298.15, 1.0, 15000.0, midday_rj, het, 0.0, True)
+
+    # 1. Deliberate 1-step budget over a 5.0 min interval must report unfinished + shortfall > 0
+    cfg_tight = ROS3Config(rtol=1.0e-3, atol=1.0e-7, dt_start=0.05, max_steps=1)
+    y_short, diag_short = jax.jit(
+        lambda y: ros3_integrate(
+            model.ktab, y, rki, 5.0, config=cfg_tight, sparse_pattern=model.sparse_lu, return_diagnostics=True
+        )
+    )(y0)
+    assert isinstance(diag_short, ROS3Diagnostics)
+    assert np.all(np.isfinite(np.asarray(y_short)))
+    assert bool(diag_short.unfinished) is True
+    assert float(diag_short.t_final) < 5.0
+    np.testing.assert_allclose(float(diag_short.time_shortfall_min), 5.0 - float(diag_short.t_final), rtol=1e-14)
+    assert float(diag_short.time_shortfall_min) > 4.0
+
+    # 2. Generous step budget over 5.0 min finishes cleanly with zero shortfall
+    cfg_ok = ROS3Config(rtol=1.0e-3, atol=1.0e-7, dt_start=0.05, max_steps=32)
+    y_ok, diag_ok = jax.jit(
+        lambda y: ros3_integrate(
+            model.ktab, y, rki, 5.0, config=cfg_ok, sparse_pattern=model.sparse_lu, return_diagnostics=True
+        )
+    )(y0)
+    assert bool(diag_ok.unfinished) is False
+    np.testing.assert_allclose(float(diag_ok.t_final), 5.0, rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(float(diag_ok.time_shortfall_min), 0.0, rtol=0.0, atol=0.0)
+    assert int(diag_ok.n_steps) > 1
+
+    # 3. Enabling return_diagnostics does not alter reverse-mode gradients
+    def _o3_plain(y):
+        return ros3_integrate(model.ktab, y, rki, 5.0, config=cfg_ok, sparse_pattern=model.sparse_lu)[0][spc["O3"]]
+
+    def _o3_diag(y):
+        y_end, _ = ros3_integrate(
+            model.ktab, y, rki, 5.0, config=cfg_ok, sparse_pattern=model.sparse_lu, return_diagnostics=True
+        )
+        return y_end[spc["O3"]]
+
+    g_plain = jax.jit(jax.grad(_o3_plain))(y0)
+    g_diag = jax.jit(jax.grad(_o3_diag))(y0)
+    np.testing.assert_allclose(np.asarray(g_diag), np.asarray(g_plain), rtol=1e-14, atol=1e-15)
