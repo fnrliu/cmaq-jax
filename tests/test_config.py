@@ -58,7 +58,7 @@ def test_bundled_parity_yaml_valid_for_all_four_scripts():
     assert run_args.mode == "forward"
     assert run_args.hours == 48
     assert run_args.enable_sfc_hono is True
-    assert run_args.cmaq_m8_compat is True
+    assert run_args.cmaq_iso_compat is True
     assert run_args.chem_chunk_size == 16384
     assert run_args.bundle_dir == Path("./data/bundle_12se1_48h")
     assert run_args.cache_dir == Path("./outputs/xla_cache")
@@ -81,7 +81,7 @@ def test_bundled_parity_yaml_valid_for_all_four_scripts():
     assert ver_args.ctrl_species == "NO,NO2,SO2,NH3"
     assert ver_args.taylor_deltas == "-0.2,-0.5"
     assert ver_args.enable_sfc_hono is True
-    assert ver_args.cmaq_m8_compat is True
+    assert ver_args.cmaq_iso_compat is True
 
 
 def test_bundled_atlanta_adjoint_yaml():
@@ -98,7 +98,7 @@ def test_bundled_atlanta_adjoint_yaml():
     assert args.start_hour == 0
     assert args.hours == 23
     assert args.enable_sfc_hono is True
-    assert args.cmaq_m8_compat is True
+    assert args.cmaq_iso_compat is True
     assert args.objective == "o3"
     assert args.receptor_y == 39
     assert args.receptor_x == 30
@@ -124,7 +124,7 @@ def test_bundled_atlanta_hvp_yaml():
     assert args.hours == 8
     assert args.resume_from == Path("./outputs/fwd_spinup_15h/restart_hour_0015.npz")
     assert args.enable_sfc_hono is True
-    assert args.cmaq_m8_compat is True
+    assert args.cmaq_iso_compat is True
     assert args.objective == "o3"
     assert args.objective_hours == "15:23"
     assert args.spatial_controls is True
@@ -141,7 +141,7 @@ def test_json_config_cli_override_precedence_and_resolved_save(tmp_path: Path):
                 "output_dir": str(tmp_path / "out_cfg"),
                 "mode": "forward",
                 "hours": 24,
-                "physics": {"cmaq_m8_compat": True},
+                "physics": {"cmaq_iso_compat": True},
                 "sensitivity": {"ctrl_species": ["NO", "ISOP"]},
             }
         ),
@@ -158,6 +158,7 @@ def test_json_config_cli_override_precedence_and_resolved_save(tmp_path: Path):
             "adjoint",
             "--hours",
             "3",
+            "--no-cmaq-iso-compat",
             "--output-dir",
             str(out_override),
         ],
@@ -167,7 +168,7 @@ def test_json_config_cli_override_precedence_and_resolved_save(tmp_path: Path):
     assert args.mode == "adjoint"
     assert args.hours == 3
     assert args.output_dir == out_override
-    assert args.cmaq_m8_compat is True
+    assert args.cmaq_iso_compat is False
     assert args.ctrl_species == "NO,ISOP"
 
     resolved_path = save_resolved_config(out_override, section="run", args=args)
@@ -176,7 +177,7 @@ def test_json_config_cli_override_precedence_and_resolved_save(tmp_path: Path):
     assert saved["config_file"] == str(cfg_json)
     assert saved["options"]["mode"] == "adjoint"
     assert saved["options"]["hours"] == 3
-    assert saved["options"]["cmaq_m8_compat"] is True
+    assert saved["options"]["cmaq_iso_compat"] is False
 
 
 def test_config_validation_rejects_unknown_keys_bad_types_and_missing_required(tmp_path: Path):
@@ -193,7 +194,7 @@ def test_config_validation_rejects_unknown_keys_bad_types_and_missing_required(t
         )
 
     bad_bool_cfg = tmp_path / "bad_bool.json"
-    bad_bool_cfg.write_text(json.dumps({"cmaq_m8_compat": "yes"}))
+    bad_bool_cfg.write_text(json.dumps({"cmaq_iso_compat": "yes"}))
     with pytest.raises(ValueError, match="expects a boolean"):
         parse_args_with_config(
             run_mod.build_arg_parser(),
@@ -233,7 +234,7 @@ def test_yaml_preserves_unquoted_chemical_species_no(tmp_path: Path):
         "  bundle_dir: ./b\n"
         "  output_dir: ./o\n"
         "  ctrl_species: [NO, NO2, SO2, NH3]\n"
-        "  cmaq_m8_compat: true\n"
+        "  cmaq_iso_compat: true\n"
     )
     args = parse_args_with_config(
         run_mod.build_arg_parser(),
@@ -242,4 +243,4 @@ def test_yaml_preserves_unquoted_chemical_species_no(tmp_path: Path):
         required_fields=("bundle_dir", "output_dir"),
     )
     assert args.ctrl_species == "NO,NO2,SO2,NH3"
-    assert args.cmaq_m8_compat is True
+    assert args.cmaq_iso_compat is True

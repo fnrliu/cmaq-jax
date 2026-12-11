@@ -7,7 +7,7 @@ the compiled hourly kernel across all scenarios) across a sequence of domain-wid
 Designed to match the exact physics, solver, precision, and Atlanta 5x5 O3
 objective of the matched 8-hour HVP run (``configs/12se1_atlanta_o3_hvp.yaml``:
 ``start_hour=15``, ``hours=8``, ``resume_from=restart_hour_0015.npz``, ``fp64``,
-``aqchem_smooth_ph=True``, ``cmaq_m8_compat=True``, ``enable_sfc_hono=True``)
+``aqchem_smooth_ph=True``, ``cmaq_iso_compat=True``, ``enable_sfc_hono=True``)
 and run comfortably on a single NVIDIA L4 (24 GB) or H100.
 
 Usage (L4 / H100):
@@ -130,10 +130,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Use smooth AQCHEM pH solver (default: True, matching HVP mode).",
     )
     p.add_argument(
-        "--cmaq-m8-compat",
+        "--cmaq-iso-compat",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Enable CMAQ M8 compatibility flags (default: True).",
+        help="Enable CMAQ v6.0 ISORROPIA II compatibility mode (default: True).",
     )
     p.add_argument("--rtol", type=float, default=1.0e-3, help="ROS3 relative tolerance (default: 1e-3).")
     p.add_argument("--atol", type=float, default=1.0e-7, help="ROS3 absolute tolerance (default: 1e-7).")
@@ -345,7 +345,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             enable_aero=aero_enabled,
             aero_chunk_z=aero_chunk,
             aero_checkpoint_chunks=False,
-            cmaq_m8_compat=args.cmaq_m8_compat,
+            cmaq_iso_compat=args.cmaq_iso_compat,
             enable_grav_setl=grav_setl_enabled,
             enable_pvo3=pvo3_enabled,
             enable_sfc_hono=sfc_hono_enabled,
@@ -463,7 +463,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
                 "objective_hours": args.objective_hours,
                 "receptor": receptor_meta,
                 "aqchem_smooth_ph": bool(args.aqchem_smooth_ph),
-                "cmaq_m8_compat": bool(args.cmaq_m8_compat),
+                "cmaq_iso_compat": bool(args.cmaq_iso_compat),
                 "enable_sfc_hono": bool(sfc_hono_enabled),
             },
             "hvp_ref": hvp_ref,

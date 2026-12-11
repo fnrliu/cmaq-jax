@@ -4,7 +4,7 @@
 # Computes exact 2nd-order Hessian-vector products (H * v_NOx) for the Atlanta
 # 5x5 afternoon surface O3 objective (hours 15..22 UTC = 11:00..19:00 EDT),
 # starting from a matched float64 forward restart checkpoint at hour 15
-# (`restart_hour_0015.npz`) with full benchmark physics (`cmaq_m8_compat: true`,
+# (`restart_hour_0015.npz`) with full benchmark physics (`cmaq_iso_compat: true`,
 # `enable_sfc_hono: true`).
 #
 # Step 1: Generate restart_hour_0015.npz from a matched forward run (or save it
@@ -35,7 +35,7 @@ run:
   steps_per_hour: 12
 
   physics:
-    cmaq_m8_compat: true
+    cmaq_iso_compat: true
     enable_sfc_hono: true            # Consistent with 48h benchmark & 23h adjoint
 
   solver:

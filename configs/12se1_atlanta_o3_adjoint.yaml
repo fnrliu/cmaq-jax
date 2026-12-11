@@ -29,7 +29,7 @@ run:
   steps_per_hour: 12
 
   physics:
-    cmaq_m8_compat: true
+    cmaq_iso_compat: true
     enable_sfc_hono: true            # Match 48h 12SE1 benchmark parity physics
 
   solver:

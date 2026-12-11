@@ -227,11 +227,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Disable STAGE EPIC NH3 bidirectional exchange even when bundle contains abflux_state/stage_bidi_met.",
     )
     p.add_argument(
-        "--cmaq-m8-compat",
-        action="store_true",
+        "--cmaq-iso-compat",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help=(
-            "Enable opt-in CMAQ v6.0 CALCM8 marine-nitrate compatibility mode in ISORROPIA II "
-            "(default: exact simultaneous equilibrium)."
+            "Enable CMAQ v6.0 ISORROPIA II compatibility mode (default: True; matches "
+            "forward M8 clamp and reverse sulfate-poor CALCACT1)."
         ),
     )
     p.add_argument(
@@ -504,7 +505,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
                 aero_chunk_z=aero_chunk,
                 aero_checkpoint_chunks=ckpt_chunks,
                 volinorg_n_substeps=args.volinorg_n_substeps,
-                cmaq_m8_compat=args.cmaq_m8_compat,
+                cmaq_iso_compat=args.cmaq_iso_compat,
                 volinorg_stop_grad_coarse_rev=stop_grad_coarse_rev,
                 enable_grav_setl=grav_setl_enabled,
                 grav_setl_max_substeps=args.grav_setl_max_substeps,
@@ -874,7 +875,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         "abflux_enabled": abflux_enabled,
         "pvo3_enabled": pvo3_enabled,
         "sfc_hono_enabled": sfc_hono_enabled,
-        "cmaq_m8_compat": bool(args.cmaq_m8_compat),
+        "cmaq_iso_compat": bool(args.cmaq_iso_compat),
         "volinorg_stop_grad_coarse_rev": bool(volinorg_stop_grad_coarse_rev),
         "fd_eps": eps,
         "smooth_ph_check": smooth_ph_check,

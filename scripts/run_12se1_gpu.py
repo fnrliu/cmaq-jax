@@ -829,9 +829,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Disable STAGE EPIC NH3 bidirectional exchange even when bundle contains abflux_state/stage_bidi_met.",
     )
     p.add_argument(
-        "--cmaq-m8-compat",
-        action="store_true",
-        help="Enable opt-in CMAQ v6.0 ISORROPIA CALCM8 marine NaNO3/NaCl clamping compatibility (default: False, exact simultaneous equilibrium).",
+        "--cmaq-iso-compat",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable CMAQ v6.0 ISORROPIA II compatibility mode (default: True; matches forward M8 clamp and reverse sulfate-poor CALCACT1; use --no-cmaq-iso-compat for exact simultaneous/CALCACT4).",
     )
     p.add_argument(
         "--enable-sfc-hono",
@@ -1151,7 +1152,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         "enable_cldproc": bool(cldproc_enabled),
         "enable_pvo3": bool(pvo3_enabled),
         "enable_sfc_hono": bool(sfc_hono_enabled),
-        "cmaq_m8_compat": bool(args.cmaq_m8_compat),
+        "cmaq_iso_compat": bool(args.cmaq_iso_compat),
         "enable_phot_cloud_optics": bool(phot_cloud_optics_enabled),
         "phot_use_acm_cloud": bool(phot_use_acm_cloud),
         "enable_online_aero_depv": bool(online_aero_depv_enabled),
@@ -1201,7 +1202,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             aero_chunk_z=aero_chunk,
             aero_checkpoint_chunks=ckpt_chunks,
             volinorg_n_substeps=args.volinorg_n_substeps,
-            cmaq_m8_compat=args.cmaq_m8_compat,
+            cmaq_iso_compat=args.cmaq_iso_compat,
             volinorg_stop_grad_coarse_rev=volinorg_stop_grad_coarse_rev,
             enable_grav_setl=grav_setl_enabled,
             grav_setl_max_substeps=args.grav_setl_max_substeps,
@@ -1239,7 +1240,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         f"aero={aero_enabled}, grav_setl={grav_setl_enabled}, cldproc={cldproc_enabled}, "
         f"phot_cld={phot_cloud_optics_enabled}[acm={phot_use_acm_cloud}], "
         f"online_aero_depv={online_aero_depv_enabled}, abflux={abflux_enabled}, "
-        f"pvo3={pvo3_enabled}, sfc_hono={sfc_hono_enabled}, cmaq_m8_compat={args.cmaq_m8_compat}, "
+        f"pvo3={pvo3_enabled}, sfc_hono={sfc_hono_enabled}, cmaq_iso_compat={args.cmaq_iso_compat}, "
         f"aqchem_smooth_ph={aqchem_smooth_ph}, volinorg_stop_grad_coarse_rev={volinorg_stop_grad_coarse_rev})",
         flush=True,
     )
@@ -1268,7 +1269,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         "abflux_enabled": abflux_enabled,
         "pvo3_enabled": pvo3_enabled,
         "sfc_hono_enabled": sfc_hono_enabled,
-        "cmaq_m8_compat": bool(args.cmaq_m8_compat),
+        "cmaq_iso_compat": bool(args.cmaq_iso_compat),
         "aqchem_smooth_ph": bool(aqchem_smooth_ph),
         "volinorg_stop_grad_coarse_rev": bool(volinorg_stop_grad_coarse_rev),
         "chunking": {"chem": chem_chunk, "aero_z": aero_chunk, "phot_y": phot_chunk, "cld_y": cld_chunk},

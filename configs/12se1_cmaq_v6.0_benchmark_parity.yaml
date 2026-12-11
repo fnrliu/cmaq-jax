@@ -72,7 +72,7 @@ run:
     disable_online_aero_depv: false  # Online STAGE Emerson (2020) aerosol Vd
     disable_abflux: false            # CTM_ABFLUX=Y (if present in bundle)
     enable_sfc_hono: true            # CTM_SFC_HONO=Y (coupled surface 2 NO2 -> HONO + HNO3)
-    cmaq_m8_compat: true             # Opt-in CMAQ v6.0 ISORROPIA CALCM8 marine NaNO3/NaCl clamp
+    cmaq_iso_compat: true            # CMAQ v6.0 ISORROPIA II compatibility (forward M8 clamp + reverse CALCACT1)
 
   # Gas solver & bounded substep budgets
   solver:
@@ -116,7 +116,7 @@ verify:
   start_hour: 16
   hours: 2
   enable_sfc_hono: true
-  cmaq_m8_compat: true
+  cmaq_iso_compat: true
   chem_chunk_size: 2048
   aero_chunk_z: 1
   objective: o3_pm25                 # o3 | pm25 | o3_pm25

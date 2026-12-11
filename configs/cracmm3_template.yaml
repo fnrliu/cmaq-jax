@@ -61,7 +61,7 @@ run:
     disable_online_aero_depv: false
     disable_abflux: false
     enable_sfc_hono: false
-    cmaq_m8_compat: false
+    cmaq_iso_compat: true
 
   solver:
     rtol: 1.0e-3

@@ -1108,6 +1108,114 @@ def _calc_log_gama_and_ionic_single(
     return log10_gama * LN10, ionic
 
 
+def _rev_is_so4_poor(waer: jax.Array) -> jax.Array:
+    """Return True when reverse-mode aerosol composition is sulfate-poor (ISRP4R V7/U8/W13)."""
+    sum_cat = (
+        waer[IDX_NA] + waer[IDX_NH4] + waer[IDX_CA] + waer[IDX_K] + waer[IDX_MG]
+    )
+    return sum_cat >= 2.0 * waer[IDX_SO4]
+
+
+def _calc_log_gama_calcact1_single(
+    molal: jax.Array,
+    water: jax.Array,
+    temp: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Compute CMAQ v6.0 ``CALCACT1`` activity coefficients and ionic strength.
+
+    Reproduces EPA CMAQ v6.0 ``isocom.f`` ``CALCACT1`` (called by ``ISRP4R``
+    sulfate-poor reverse-mode branches ``CALCV7``, ``CALCU8``, ``CALCW13`` because
+    ``W(1..8)`` remains zero from ``INIT4``):
+    - Ionic strength includes only ``(H+, NH4+, SO4^2-, HSO4-)``.
+    - Bromley mixing updates only ``GAMA(4, 7, 8, 9, 13)`` (0-based indices
+      ``3, 6, 7, 8, 12``); all other 18 pairs remain at ``INIT4``'s ``GAMA = 0.1``
+      (``log10(GAMA) = -1.0``), including ``GAMA(5)`` (NH4NO3), ``GAMA(10)``
+      (HNO3), and ``GAMA(11)`` (HCl).
+    """
+    w_safe = jnp.where(water > W_MIN, water, W_MIN)
+    m_kg = molal / w_safe  # [mol kg^-1]
+    ionic_raw = 0.5 * (m_kg[0] + m_kg[2] + 4.0 * m_kg[4] + m_kg[5])
+
+    gt_min = ionic_raw > I_MIN
+    lt_max = ionic_raw < I_MAX
+    i_inner = jnp.where(gt_min & lt_max, ionic_raw, 1.0)
+    ionic = jnp.where(gt_min, jnp.where(lt_max, i_inner, I_MAX), I_MIN)
+    sion = jnp.sqrt(ionic)
+
+    exp_arg = jnp.minimum(0.023 * ionic * ionic * ionic, 700.0)
+    c_km = 1.0 + 0.055 * _KM_Q * jnp.exp(-exp_arg)
+    xx_km = -0.5107 * sion / (1.0 + c_km * sion)
+    bi_arg = 1.0 + _KM_B * ((1.0 + 0.1 * ionic) ** _KM_Q - 1.0)
+    bi_safe = jnp.where(bi_arg > 1.0e-12, bi_arg, 1.0e-12)
+    g_bin = _KM_ZIP * (jnp.log(bi_safe) / LN10 + xx_km)
+
+    t_safe = _safe_clip(temp, 150.0, 400.0)
+    ti = t_safe - 273.0
+    cf1 = 1.125 - 0.005 * ti
+    cf2 = (0.125 - 0.005 * ti) * (0.039 * (ionic ** 0.92) - 0.41 * sion / (1.0 + sion))
+    g_bin = cf1 * g_bin - cf2 * _KM_ZIP
+
+    g04 = g_bin[3]   # (NH4)2SO4
+    g06 = g_bin[5]   # NH4Cl
+    g07 = g_bin[6]   # 2H-SO4
+    g08 = g_bin[7]   # H-HSO4
+    g11 = g_bin[9]   # HCl
+    g09 = g06 + g08 - g11  # NH4HSO4
+
+    agama = 0.511 * ((298.0 / t_safe) ** 1.5)
+    h_dh = agama * sion / (1.0 + sion)
+
+    # Cations: (H+, NH4+), Anions: (SO4^2-, HSO4-)
+    m_cat_1 = jnp.array([m_kg[0], m_kg[2]])
+    m_ani_1 = jnp.array([m_kg[4], m_kg[5]])
+    z_cat_1 = jnp.array([1.0, 1.0], dtype=jnp.float64)
+    z_ani_1 = jnp.array([2.0, 1.0], dtype=jnp.float64)
+    z_sum_1 = jnp.array([[3.0, 2.0], [3.0, 2.0]], dtype=jnp.float64)
+    z_prod_1 = jnp.array([[2.0, 1.0], [2.0, 1.0]], dtype=jnp.float64)
+    g0_1 = jnp.array([[g07, g08], [g04, g09]])
+
+    ch_1 = (z_sum_1 * z_sum_1) * (0.25 / ionic)
+    term_1 = g0_1 + z_prod_1 * h_dh
+    f1_1 = jnp.sum(ch_1 * m_ani_1[None, :] * term_1, axis=1)
+    f2_1 = jnp.sum(ch_1 * m_cat_1[:, None] * term_1, axis=0)
+    ga_1 = (
+        f1_1[:, None] / z_cat_1[:, None] + f2_1[None, :] / z_ani_1[None, :]
+    ) / z_sum_1 - h_dh
+
+    lg04 = ga_1[1, 0] * _ZZ_PAIR[3]
+    lg07 = ga_1[0, 0] * _ZZ_PAIR[6]
+    lg08 = ga_1[0, 1] * _ZZ_PAIR[7]
+    lg09 = ga_1[1, 1] * _ZZ_PAIR[8]
+    lg13 = 0.20 * (3.0 * lg04 + 2.0 * lg09)
+
+    log10_gama = jnp.full((N_PAIR,), -1.0, dtype=jnp.float64)
+    log10_gama = (
+        log10_gama.at[3].set(lg04)
+        .at[6].set(lg07)
+        .at[7].set(lg08)
+        .at[8].set(lg09)
+        .at[12].set(lg13)
+    )
+    log10_gama = _safe_clip(log10_gama, LOG10_GAMA_MIN, LOG10_GAMA_MAX)
+    return log10_gama * LN10, ionic
+
+
+def _rev_log_gama_and_ionic_single(
+    molal: jax.Array,
+    waer: jax.Array,
+    water: jax.Array,
+    temp: jax.Array,
+    cmaq_iso_compat: bool,
+) -> tuple[jax.Array, jax.Array]:
+    """Dispatch reverse-mode activity coefficients (CALCACT4 vs. CMAQ v6.0 CALCACT1)."""
+    ln_g4, i4 = _calc_log_gama_and_ionic_single(molal, water, temp)
+    if not cmaq_iso_compat:
+        return ln_g4, i4
+    ln_g1, i1 = _calc_log_gama_calcact1_single(molal, water, temp)
+    is_so4_poor = _rev_is_so4_poor(waer)
+    return jnp.where(is_so4_poor, ln_g1, ln_g4), jnp.where(is_so4_poor, i1, i4)
+
+
 def calc_activity_coeffs(
     molal: jax.Array,
     water: jax.Array,
@@ -1256,7 +1364,7 @@ def _fwd_charge_and_deriv(
     ln_ahno3: jax.Array,
     ln_ahcl: jax.Array,
     *,
-    cmaq_m8_compat: bool = False,
+    cmaq_iso_compat: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Cancellation-free forward-mode electroneutrality ``(f(y), df/dy)``.
 
@@ -1321,7 +1429,7 @@ def _fwd_charge_and_deriv(
         + w_no3 * ds_no3
         + w_cl * ds_cl
     )
-    if not cmaq_m8_compat:
+    if not cmaq_iso_compat:
         return f_val, df_dy
 
     # Opt-in CMAQ v6.0 CALCM8 compatibility (isofwd.f L9279-9493):
@@ -1463,7 +1571,7 @@ def _fwd_speciate_from_x(
     x: jax.Array,
     theta: jax.Array,
     *,
-    cmaq_m8_compat: bool = False,
+    cmaq_iso_compat: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Unpack forward state ``x = (y, omega, ln_g5, ln_g7, ln_g8, ln_g10, ln_g11)``.
 
@@ -1514,7 +1622,7 @@ def _fwd_speciate_from_x(
     molal = jnp.stack([h, w_na, nh4_m, cl_m, so4_m, hso4_m, no3_m, ca_aq, w_k, w_mg])
     gas = jnp.stack([g_nh3, g_hno3, g_hcl])
     m_comp_zsr = jnp.stack([w_na, w_so4, nh4_m, no3_m, cl_m, w_ca, w_k, w_mg])
-    if not cmaq_m8_compat:
+    if not cmaq_iso_compat:
         return molal, gas, oh, caso4, m_comp_zsr, water
 
     is_m8, na_m8, k_m8, mg_m8, so4_m8, chi8, chi5, chi7, chi6 = _cmaq_m8_prealloc(wi)
@@ -1545,7 +1653,7 @@ def _fwd_residual(
     theta: jax.Array,
     row0_scale: jax.Array | None = None,
     *,
-    cmaq_m8_compat: bool = False,
+    cmaq_iso_compat: bool = False,
 ) -> jax.Array:
     """7D coupled metastable equilibrium residual ``F_fwd(x, theta) = 0``.
 
@@ -1572,7 +1680,7 @@ def _fwd_residual(
 
     ln_a1, ln_aw, ln_anh3, ln_ahno3, ln_ahcl = _fwd_effective_log_k(omega, ln_g_act, rh, temp)
     f0, df0_dy = _fwd_charge_and_deriv(
-        y, wi, ln_a1, ln_aw, ln_anh3, ln_ahno3, ln_ahcl, cmaq_m8_compat=cmaq_m8_compat
+        y, wi, ln_a1, ln_aw, ln_anh3, ln_ahno3, ln_ahcl, cmaq_iso_compat=cmaq_iso_compat
     )
 
     if row0_scale is None:
@@ -1581,7 +1689,7 @@ def _fwd_residual(
         s0 = row0_scale
 
     molal, _, _, _, m_comp_zsr, water = _fwd_speciate_from_x(
-        x, theta, cmaq_m8_compat=cmaq_m8_compat
+        x, theta, cmaq_iso_compat=cmaq_iso_compat
     )
     w_zsr = calc_zsr_water(m_comp_zsr, rh, w_regime=wi, mode_reverse=False)
     ln_w_zsr = _safe_log(w_zsr, W_MIN)
@@ -1606,14 +1714,14 @@ def _fwd_solve_inner_y(
     temp: jax.Array,
     y_init: jax.Array,
     n_inner: int = 32,
-    cmaq_m8_compat: bool = False,
+    cmaq_iso_compat: bool = False,
 ) -> jax.Array:
     """Solve inner 1D charge neutrality ``f_fwd(y) = 0`` for fixed ``(omega, ln_g_act)``."""
     ln_a1, ln_aw, ln_anh3, ln_ahno3, ln_ahcl = _fwd_effective_log_k(omega, ln_g_act, rh, temp)
     y_lo, y_hi = _fwd_y_bracket(wi, ln_aw)
     return _solve_1d_y_bracketed(
         lambda y: _fwd_charge_and_deriv(
-            y, wi, ln_a1, ln_aw, ln_anh3, ln_ahno3, ln_ahcl, cmaq_m8_compat=cmaq_m8_compat
+            y, wi, ln_a1, ln_aw, ln_anh3, ln_ahno3, ln_ahcl, cmaq_iso_compat=cmaq_iso_compat
         ),
         y_lo,
         y_hi,
@@ -1628,7 +1736,7 @@ def _eval_fwd_G(
     y_hint: jax.Array,
     theta: jax.Array,
     n_inner: int = 24,
-    cmaq_m8_compat: bool = False,
+    cmaq_iso_compat: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Evaluate Forward fixed-point map ``G_fwd(z) = (ln W_zsr, ln gamma_KM)`` on ``f0(y*, z) = 0``.
 
@@ -1637,7 +1745,7 @@ def _eval_fwd_G(
         y_hint: Initial guess for ``y = ln[H+]``, shape ``()`` ``[1]``.
         theta: Non-negative parameter vector ``(wi[0..7], rh, temp)``, shape ``(10,)``.
         n_inner: Inner 1D safeguarded Newton-bisection iterations.
-        cmaq_m8_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
+        cmaq_iso_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
 
     Returns:
         Tuple ``(y_star, g_z)`` with ``y_star`` shape ``()`` ``[1]`` and ``g_z`` shape ``(6,)`` ``[1]``.
@@ -1649,11 +1757,11 @@ def _eval_fwd_G(
     ln_g = z[1:6]
 
     y_star = _fwd_solve_inner_y(
-        omega, ln_g, wi, rh, temp, y_hint, n_inner=n_inner, cmaq_m8_compat=cmaq_m8_compat
+        omega, ln_g, wi, rh, temp, y_hint, n_inner=n_inner, cmaq_iso_compat=cmaq_iso_compat
     )
     x = jnp.concatenate([jnp.array([y_star]), z])
     molal, _, _, _, m_comp_zsr, water = _fwd_speciate_from_x(
-        x, theta, cmaq_m8_compat=cmaq_m8_compat
+        x, theta, cmaq_iso_compat=cmaq_iso_compat
     )
     w_zsr = calc_zsr_water(m_comp_zsr, rh, w_regime=wi, mode_reverse=False)
     ln_w_zsr = _safe_log(w_zsr, W_MIN)
@@ -2079,7 +2187,7 @@ def _fwd_schur_lm_stage(
     theta: jax.Array,
     tau: jax.Array,
     n_iter: jax.Array,
-    cmaq_m8_compat: bool = False,
+    cmaq_iso_compat: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Single compiled Schur-LM stage for Forward mode (shared across all 4 passes).
 
@@ -2093,7 +2201,7 @@ def _fwd_schur_lm_stage(
         theta: Non-negative parameter vector ``(wi[0..7], rh, temp)``, shape ``(10,)``.
         tau: Homotopy scaling factor for activity coefficients, shape ``()`` ``[1]``.
         n_iter: Number of Schur-LM iterations, scalar int32.
-        cmaq_m8_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
+        cmaq_iso_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
 
     Returns:
         Tuple ``(z_star, y_star, res_inf)`` with shapes ``(6,)``, ``()``, ``()``.
@@ -2105,11 +2213,11 @@ def _fwd_schur_lm_stage(
     z_hi = jnp.array([20.0, g_hi, g_hi, g_hi, g_hi, g_hi], dtype=jnp.float64)
 
     def _eval_G_tau(zz: jax.Array, yh: jax.Array) -> tuple[jax.Array, jax.Array]:
-        yn, gz = _eval_fwd_G(zz, yh, theta, n_inner=24, cmaq_m8_compat=cmaq_m8_compat)
+        yn, gz = _eval_fwd_G(zz, yh, theta, n_inner=24, cmaq_iso_compat=cmaq_iso_compat)
         return yn, jnp.concatenate([gz[0:1], tau * gz[1:6]])
 
     def _res_fn_tau(xx: jax.Array) -> jax.Array:
-        r = _fwd_residual(xx, theta, cmaq_m8_compat=cmaq_m8_compat)
+        r = _fwd_residual(xx, theta, cmaq_iso_compat=cmaq_iso_compat)
         return jnp.concatenate([r[0:2], (1.0 - tau) * xx[2:7] + tau * r[2:7]])
 
     return _schur_lm_loop(z0, y0, _res_fn_tau, _eval_G_tau, z_lo, z_hi, n_iter=n_iter)
@@ -2119,14 +2227,14 @@ def _fwd_final_y_sync(
     x_star: jax.Array,
     theta: jax.Array,
     *,
-    cmaq_m8_compat: bool = False,
+    cmaq_iso_compat: bool = False,
 ) -> jax.Array:
     """Conditional final 1D charge-balance sync for Forward state ``x_star``.
 
     Args:
         x_star: Converged forward state ``(y, omega, ln_g[0..4])``, shape ``(7,)`` ``[1]``.
         theta: Non-negative parameter vector ``(wi[0..7], rh, temp)``, shape ``(10,)``.
-        cmaq_m8_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
+        cmaq_iso_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
 
     Returns:
         Synchronized forward state ``x_star``, shape ``(7,)`` ``[1]``.
@@ -2138,7 +2246,7 @@ def _fwd_final_y_sync(
         x_star[1], x_star[2:7], rh, temp
     )
     f0, df0_dy = _fwd_charge_and_deriv(
-        x_star[0], wi, ln_a1, ln_aw, ln_anh3, ln_ahno3, ln_ahcl, cmaq_m8_compat=cmaq_m8_compat
+        x_star[0], wi, ln_a1, ln_aw, ln_anh3, ln_ahno3, ln_ahcl, cmaq_iso_compat=cmaq_iso_compat
     )
     need_sync = jnp.abs(f0) > 1.0e-13 * jnp.maximum(df0_dy, 1.0e-300)
     y_synced = jax.lax.cond(
@@ -2151,7 +2259,7 @@ def _fwd_final_y_sync(
             temp,
             x_star[0],
             n_inner=32,
-            cmaq_m8_compat=cmaq_m8_compat,
+            cmaq_iso_compat=cmaq_iso_compat,
         ),
         lambda _: x_star[0],
         None,
@@ -2162,7 +2270,7 @@ def _fwd_final_y_sync(
 def _fwd_pass1_single(
     theta: jax.Array,
     *,
-    cmaq_m8_compat: bool = False,
+    cmaq_iso_compat: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Fast Pass-1 Forward solver (2 Picard + 5 single-point Schur-Newton from neutral seed).
 
@@ -2171,7 +2279,7 @@ def _fwd_pass1_single(
 
     Args:
         theta: Non-negative parameter vector ``(wi[0..7], rh, temp)``, shape ``(10,)``.
-        cmaq_m8_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
+        cmaq_iso_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
 
     Returns:
         Tuple ``(x1, res1)`` where ``x1`` has shape ``(7,)`` ``[1]`` and ``res1``
@@ -2187,9 +2295,9 @@ def _fwd_pass1_single(
     z_lo = jnp.array([om_min, g_lo, g_lo, g_lo, g_lo, g_lo], dtype=jnp.float64)
     z_hi = jnp.array([20.0, g_hi, g_hi, g_hi, g_hi, g_hi], dtype=jnp.float64)
     eval_G = lambda zz, yh: _eval_fwd_G(
-        zz, yh, theta, n_inner=14, cmaq_m8_compat=cmaq_m8_compat
+        zz, yh, theta, n_inner=14, cmaq_iso_compat=cmaq_iso_compat
     )
-    res_fn = lambda xx: _fwd_residual(xx, theta, cmaq_m8_compat=cmaq_m8_compat)
+    res_fn = lambda xx: _fwd_residual(xx, theta, cmaq_iso_compat=cmaq_iso_compat)
 
     w0 = calc_zsr_water(wi, rh, w_regime=wi, mode_reverse=False)
     omega0 = _safe_log(w0, W_MIN)
@@ -2197,7 +2305,7 @@ def _fwd_pass1_single(
     z0 = jnp.concatenate([jnp.array([omega0]), ln_g0])
     _, ln_aw0, _, _, _ = _fwd_effective_log_k(omega0, ln_g0, rh, temp)
     y0 = _fwd_solve_inner_y(
-        omega0, ln_g0, wi, rh, temp, 0.5 * ln_aw0, n_inner=24, cmaq_m8_compat=cmaq_m8_compat
+        omega0, ln_g0, wi, rh, temp, 0.5 * ln_aw0, n_inner=24, cmaq_iso_compat=cmaq_iso_compat
     )
 
     z_w1, y_w1 = _picard_warmstart(z0, y0, eval_G, z_lo, z_hi, n_iter=3, alpha=0.75)
@@ -2210,7 +2318,7 @@ def _fwd_rescue_single(
     x1: jax.Array,
     res1: jax.Array,
     *,
-    cmaq_m8_compat: bool = False,
+    cmaq_iso_compat: bool = False,
 ) -> jax.Array:
     """Multi-stage Forward rescue solver for the <0.5% of cells that miss Pass 1.
 
@@ -2242,7 +2350,7 @@ def _fwd_rescue_single(
     taus = jnp.array([1.0, 1.0, 1.0, 0.20, 0.50, 0.80, 1.0], dtype=jnp.float64)
     n_iters = jnp.array([18, 28, 16, 12, 12, 12, 12], dtype=jnp.int32)
     eval_G = lambda zz, yh: _eval_fwd_G(
-        zz, yh, theta, n_inner=24, cmaq_m8_compat=cmaq_m8_compat
+        zz, yh, theta, n_inner=24, cmaq_iso_compat=cmaq_iso_compat
     )
 
     w0 = calc_zsr_water(wi, rh, w_regime=wi, mode_reverse=False)
@@ -2251,7 +2359,7 @@ def _fwd_rescue_single(
     z0 = jnp.concatenate([jnp.array([omega0]), ln_g0])
     _, ln_aw0, _, _, _ = _fwd_effective_log_k(omega0, ln_g0, rh, temp)
     y0 = _fwd_solve_inner_y(
-        omega0, ln_g0, wi, rh, temp, 0.5 * ln_aw0, n_inner=32, cmaq_m8_compat=cmaq_m8_compat
+        omega0, ln_g0, wi, rh, temp, 0.5 * ln_aw0, n_inner=32, cmaq_iso_compat=cmaq_iso_compat
     )
 
     # Dry non-volatile water floor (shared by Pass 2 and Pass 3)
@@ -2260,7 +2368,7 @@ def _fwd_rescue_single(
         jnp.asarray(om_min, dtype=jnp.float64), ln_g0, rh, temp
     )
     _, g_dry = _eval_fwd_G(
-        z_dry, 0.5 * ln_aw_dry, theta, n_inner=28, cmaq_m8_compat=cmaq_m8_compat
+        z_dry, 0.5 * ln_aw_dry, theta, n_inner=28, cmaq_iso_compat=cmaq_iso_compat
     )
     om_flr = g_dry[0]
 
@@ -2283,7 +2391,7 @@ def _fwd_rescue_single(
             temp,
             0.5 * ln_aw_p2,
             n_inner=32,
-            cmaq_m8_compat=cmaq_m8_compat,
+            cmaq_iso_compat=cmaq_iso_compat,
         )
         return z_p2, y_p2
 
@@ -2299,7 +2407,7 @@ def _fwd_rescue_single(
             temp,
             0.5 * ln_aw_hc,
             n_inner=32,
-            cmaq_m8_compat=cmaq_m8_compat,
+            cmaq_iso_compat=cmaq_iso_compat,
         )
         return z_hc, y_hc
 
@@ -2330,7 +2438,7 @@ def _fwd_rescue_single(
         )
 
         z_out, y_out, r_out = _fwd_schur_lm_stage(
-            z_seed, y_seed, theta, taus[k], n_iters[k], cmaq_m8_compat
+            z_seed, y_seed, theta, taus[k], n_iters[k], cmaq_iso_compat
         )
 
         # For Pass 4 (k=2), retain best pre-polish Picard iterate if it had lower residual
@@ -2359,44 +2467,44 @@ def _fwd_rescue_single(
     return jnp.concatenate([jnp.array([y_star]), z_star])
 
 
-@partial(jax.jit, static_argnames=("cmaq_m8_compat",))
+@partial(jax.jit, static_argnames=("cmaq_iso_compat",))
 def _solve_forward_raw_core(
     theta: jax.Array,
     *,
-    cmaq_m8_compat: bool = False,
+    cmaq_iso_compat: bool = False,
 ) -> jax.Array:
     """JIT-compiled single-cell Forward solver core for bit-identical eager/JIT dispatch."""
-    x1, res1 = _fwd_pass1_single(theta, cmaq_m8_compat=cmaq_m8_compat)
+    x1, res1 = _fwd_pass1_single(theta, cmaq_iso_compat=cmaq_iso_compat)
     x_star = jax.lax.cond(
         res1 < 1.0e-10,
         lambda _: x1,
-        lambda _: _fwd_rescue_single(theta, x1, res1, cmaq_m8_compat=cmaq_m8_compat),
+        lambda _: _fwd_rescue_single(theta, x1, res1, cmaq_iso_compat=cmaq_iso_compat),
         None,
     )
-    return _fwd_final_y_sync(x_star, theta, cmaq_m8_compat=cmaq_m8_compat)
+    return _fwd_final_y_sync(x_star, theta, cmaq_iso_compat=cmaq_iso_compat)
 
 
 def _solve_forward_raw(
     theta: jax.Array,
     *,
-    cmaq_m8_compat: bool = False,
+    cmaq_iso_compat: bool = False,
 ) -> jax.Array:
     """Single-cell metastable Forward equilibrium solver (Pass 1 + conditional rescue).
 
     Args:
         theta: Non-negative parameter vector ``(wi[0..7], rh, temp)``, shape ``(10,)``.
-        cmaq_m8_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
+        cmaq_iso_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
 
     Returns:
         Converged forward state ``x_star = (y, omega, ln_g[0..4])``, shape ``(7,)`` ``[1]``.
     """
-    if not cmaq_m8_compat:
-        return _solve_forward_raw_core(theta, cmaq_m8_compat=False)
+    if not cmaq_iso_compat:
+        return _solve_forward_raw_core(theta, cmaq_iso_compat=False)
     is_m8 = _cmaq_m8_prealloc(theta[0:8])[0]
     return jax.lax.cond(
         is_m8,
-        lambda _: _solve_forward_raw_core(theta, cmaq_m8_compat=True),
-        lambda _: _solve_forward_raw_core(theta, cmaq_m8_compat=False),
+        lambda _: _solve_forward_raw_core(theta, cmaq_iso_compat=True),
+        lambda _: _solve_forward_raw_core(theta, cmaq_iso_compat=False),
         None,
     )
 
@@ -2404,7 +2512,7 @@ def _solve_forward_raw(
 def _solve_forward_batch_raw(
     theta_flat: jax.Array,
     *,
-    cmaq_m8_compat: bool = False,
+    cmaq_iso_compat: bool = False,
 ) -> jax.Array:
     """Batched metastable Forward solver with packed active-subset rescue.
 
@@ -2413,22 +2521,22 @@ def _solve_forward_batch_raw(
 
     Args:
         theta_flat: Non-negative parameter batch, shape ``(N, 10)``.
-        cmaq_m8_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
+        cmaq_iso_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
 
     Returns:
         Converged forward state batch ``x_star``, shape ``(N, 7)`` ``[1]``.
     """
     x1_all, res1_all = jax.vmap(
-        lambda th: _fwd_pass1_single(th, cmaq_m8_compat=cmaq_m8_compat)
+        lambda th: _fwd_pass1_single(th, cmaq_iso_compat=cmaq_iso_compat)
     )(theta_flat)
     x_all = _packed_rescue_batch(
         theta_flat,
         x1_all,
         res1_all,
-        lambda th, x1, r1: _fwd_rescue_single(th, x1, r1, cmaq_m8_compat=cmaq_m8_compat),
+        lambda th, x1, r1: _fwd_rescue_single(th, x1, r1, cmaq_iso_compat=cmaq_iso_compat),
     )
     return jax.vmap(
-        lambda xs, th: _fwd_final_y_sync(xs, th, cmaq_m8_compat=cmaq_m8_compat)
+        lambda xs, th: _fwd_final_y_sync(xs, th, cmaq_iso_compat=cmaq_iso_compat)
     )(x_all, theta_flat)
 
 
@@ -2437,7 +2545,7 @@ def _fwd_ift_jvp_single(
     theta: jax.Array,
     theta_dot: jax.Array,
     *,
-    cmaq_m8_compat: bool = False,
+    cmaq_iso_compat: bool = False,
 ) -> jax.Array:
     """Per-cell Forward Implicit Function Theorem JVP ``-(dF/dx)^{-1} (dF/dtheta) theta_dot``.
 
@@ -2450,7 +2558,7 @@ def _fwd_ift_jvp_single(
         x_star: Converged forward state, shape ``(7,)`` ``[1]``.
         theta: Non-negative parameter vector ``(wi[0..7], rh, temp)``, shape ``(10,)``.
         theta_dot: Parameter tangent ``dtheta``, shape ``(10,)``.
-        cmaq_m8_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
+        cmaq_iso_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
 
     Returns:
         State tangent ``dx_star``, shape ``(7,)`` ``[1]``.
@@ -2470,19 +2578,19 @@ def _fwd_ift_jvp_single(
         ln_anh3,
         ln_ahno3,
         ln_ahcl,
-        cmaq_m8_compat=cmaq_m8_compat,
+        cmaq_iso_compat=cmaq_iso_compat,
     )
     s0 = jax.lax.stop_gradient(jnp.maximum(df0_dy, 1.0e-300))
 
     jx = jax.jacfwd(
-        lambda xx: _fwd_residual(xx, theta, row0_scale=s0, cmaq_m8_compat=cmaq_m8_compat)
+        lambda xx: _fwd_residual(xx, theta, row0_scale=s0, cmaq_iso_compat=cmaq_iso_compat)
     )(x_star)
     eye7 = jnp.eye(7, dtype=jnp.float64)
     inv_jx = jnp.linalg.solve(jx + 1.0e-14 * eye7, eye7)
     inv_jx = jnp.where(jnp.all(jnp.isfinite(inv_jx)), inv_jx, jnp.zeros_like(eye7))
 
     _, f_th_dot = jax.jvp(
-        lambda th: _fwd_residual(x_star, th, row0_scale=s0, cmaq_m8_compat=cmaq_m8_compat),
+        lambda th: _fwd_residual(x_star, th, row0_scale=s0, cmaq_iso_compat=cmaq_iso_compat),
         (theta,),
         (theta_dot,),
     )
@@ -2526,40 +2634,40 @@ def _solve_forward_batch_eq_jvp(
 
 
 @jax.custom_jvp
-def _solve_forward_eq_m8compat(theta: jax.Array) -> jax.Array:
+def _solve_forward_eq_compat(theta: jax.Array) -> jax.Array:
     """Implicitly-differentiable 7D Forward solver with CMAQ ``CALCM8`` compatibility."""
-    return _solve_forward_raw(theta, cmaq_m8_compat=True)
+    return _solve_forward_raw(theta, cmaq_iso_compat=True)
 
 
-@_solve_forward_eq_m8compat.defjvp
-def _solve_forward_eq_m8compat_jvp(
+@_solve_forward_eq_compat.defjvp
+def _solve_forward_eq_compat_jvp(
     primals: tuple[jax.Array],
     tangents: tuple[jax.Array],
 ) -> tuple[jax.Array, jax.Array]:
-    """Recursive IFT JVP for single-cell ``cmaq_m8_compat=True`` Forward solver."""
+    """Recursive IFT JVP for single-cell ``cmaq_iso_compat=True`` Forward solver."""
     (theta,) = primals
     (theta_dot,) = tangents
-    x_star = _solve_forward_eq_m8compat(theta)
-    return x_star, _fwd_ift_jvp_single(x_star, theta, theta_dot, cmaq_m8_compat=True)
+    x_star = _solve_forward_eq_compat(theta)
+    return x_star, _fwd_ift_jvp_single(x_star, theta, theta_dot, cmaq_iso_compat=True)
 
 
 @jax.custom_jvp
-def _solve_forward_batch_eq_m8compat(theta_flat: jax.Array) -> jax.Array:
+def _solve_forward_batch_eq_compat(theta_flat: jax.Array) -> jax.Array:
     """Implicitly-differentiable batched Forward solver with CMAQ ``CALCM8`` compatibility."""
-    return _solve_forward_batch_raw(theta_flat, cmaq_m8_compat=True)
+    return _solve_forward_batch_raw(theta_flat, cmaq_iso_compat=True)
 
 
-@_solve_forward_batch_eq_m8compat.defjvp
-def _solve_forward_batch_eq_m8compat_jvp(
+@_solve_forward_batch_eq_compat.defjvp
+def _solve_forward_batch_eq_compat_jvp(
     primals: tuple[jax.Array],
     tangents: tuple[jax.Array],
 ) -> tuple[jax.Array, jax.Array]:
-    """Recursive batched IFT JVP for ``cmaq_m8_compat=True`` Forward solver."""
+    """Recursive batched IFT JVP for ``cmaq_iso_compat=True`` Forward solver."""
     (theta_flat,) = primals
     (theta_dot,) = tangents
-    x_star = _solve_forward_batch_eq_m8compat(theta_flat)
+    x_star = _solve_forward_batch_eq_compat(theta_flat)
     return x_star, jax.vmap(
-        lambda xs, th, td: _fwd_ift_jvp_single(xs, th, td, cmaq_m8_compat=True)
+        lambda xs, th, td: _fwd_ift_jvp_single(xs, th, td, cmaq_iso_compat=True)
     )(x_star, theta_flat, theta_dot)
 
 
@@ -2567,20 +2675,20 @@ def _fwd_postprocess_single(
     x_star: jax.Array,
     theta: jax.Array,
     *,
-    cmaq_m8_compat: bool = False,
+    cmaq_iso_compat: bool = False,
 ) -> IsorropiaResult:
     """Explicit Forward speciation post-processing outside ``custom_vjp``."""
     wi = theta[0:8]
     rh = theta[8]
     temp = theta[9]
     molal, gas, oh, caso4, _, water = _fwd_speciate_from_x(
-        x_star, theta, cmaq_m8_compat=cmaq_m8_compat
+        x_star, theta, cmaq_iso_compat=cmaq_iso_compat
     )
     ln_g_all, ionic = _calc_log_gama_and_ionic_single(molal, water, temp)
     gama = jnp.exp(ln_g_all)
-    res_norm = jnp.max(jnp.abs(_fwd_residual(x_star, theta, cmaq_m8_compat=cmaq_m8_compat)))
+    res_norm = jnp.max(jnp.abs(_fwd_residual(x_star, theta, cmaq_iso_compat=cmaq_iso_compat)))
 
-    if cmaq_m8_compat:
+    if cmaq_iso_compat:
         # Match CMAQ v6.0 CALCM8 post-convergence CALCHS4 bisulfate split (isofwd.f L9362-9367)
         is_m8, _, _, _, _, _, _, _, _ = _cmaq_m8_prealloc(wi)
         ln_a1, _, _, _, _ = _fwd_effective_log_k(x_star[1], x_star[2:7], rh, temp)
@@ -2654,13 +2762,13 @@ def _isorropia_forward_single(
     rh: jax.Array,
     temp: jax.Array,
     *,
-    cmaq_m8_compat: bool = False,
+    cmaq_iso_compat: bool = True,
 ) -> IsorropiaResult:
     """Single-cell metastable Forward ISORROPIA II equilibrium."""
     wi_pos = _clip_nonneg(wi)
     theta = jnp.concatenate([wi_pos, jnp.array([rh, temp])])
-    x_star = _solve_forward_eq_m8compat(theta) if cmaq_m8_compat else _solve_forward_eq(theta)
-    return _fwd_postprocess_single(x_star, theta, cmaq_m8_compat=cmaq_m8_compat)
+    x_star = _solve_forward_eq_compat(theta) if cmaq_iso_compat else _solve_forward_eq(theta)
+    return _fwd_postprocess_single(x_star, theta, cmaq_iso_compat=cmaq_iso_compat)
 
 
 def isorropia_forward(
@@ -2668,7 +2776,7 @@ def isorropia_forward(
     rh: jax.Array,
     temp: jax.Array,
     *,
-    cmaq_m8_compat: bool = False,
+    cmaq_iso_compat: bool = True,
 ) -> IsorropiaResult:
     """Differentiable metastable Forward ISORROPIA II (``CNTRL = [0, 1]``).
 
@@ -2687,11 +2795,11 @@ def isorropia_forward(
         rh: Ambient fractional relative humidity in ``(0, 1)``,
             shape ``(...,)`` ``[1]``.
         temp: Ambient temperature, shape ``(...,)`` ``[K]``.
-        cmaq_m8_compat: If ``False`` (default), solves exact simultaneous
-            gas-aerosol equilibrium in all regimes. If ``True``, reproduces
-            CMAQ v6.0 ``CALCM8`` (``isofwd.f`` L9279-9494) marine ``NaNO3``/``NaCl``
-            clamping and post-convergence ``CALCHS4`` splitting in regime ``M8``
-            for benchmark ablations against EPA CMAQ.
+        cmaq_iso_compat: If ``True`` (default), reproduces EPA CMAQ v6.0
+            ISORROPIA II behavior (in forward mode: ``CALCM8`` marine
+            ``NaNO3``/``NaCl`` clamping and post-convergence ``CALCHS4``
+            splitting in regime ``M8``). If ``False``, solves exact simultaneous
+            gas-aerosol equilibrium in all regimes.
 
     Returns:
         ``IsorropiaResult`` with matching leading batch shape ``(...,)``.
@@ -2701,7 +2809,7 @@ def isorropia_forward(
     temp = jnp.asarray(temp, dtype=jnp.float64)
 
     if wi.ndim == 1 and rh.ndim == 0 and temp.ndim == 0:
-        return _isorropia_forward_single(wi, rh, temp, cmaq_m8_compat=cmaq_m8_compat)
+        return _isorropia_forward_single(wi, rh, temp, cmaq_iso_compat=cmaq_iso_compat)
 
     batch_shape = jnp.broadcast_shapes(wi.shape[:-1], rh.shape, temp.shape)
     wi_b = jnp.broadcast_to(wi, batch_shape + (N_COMP,)).reshape(-1, N_COMP)
@@ -2710,12 +2818,12 @@ def isorropia_forward(
     wi_pos = _clip_nonneg(wi_b)
     theta_flat = jnp.concatenate([wi_pos, rh_b[:, None], t_b[:, None]], axis=-1)
     x_star_flat = (
-        _solve_forward_batch_eq_m8compat(theta_flat)
-        if cmaq_m8_compat
+        _solve_forward_batch_eq_compat(theta_flat)
+        if cmaq_iso_compat
         else _solve_forward_batch_eq(theta_flat)
     )
     out_flat = jax.vmap(
-        lambda xs, th: _fwd_postprocess_single(xs, th, cmaq_m8_compat=cmaq_m8_compat)
+        lambda xs, th: _fwd_postprocess_single(xs, th, cmaq_iso_compat=cmaq_iso_compat)
     )(x_star_flat, theta_flat)
     return jax.tree_util.tree_map(
         lambda leaf: leaf.reshape(batch_shape + leaf.shape[1:]), out_flat
@@ -2949,6 +3057,7 @@ def _rev_residual(
     theta_tilde: jax.Array,
     include_undissociated_aq: bool,
     row0_scale: jax.Array | None = None,
+    cmaq_iso_compat: bool = True,
 ) -> jax.Array:
     """6D coupled metastable Reverse residual ``F_rev(x, theta_tilde) = 0``.
 
@@ -2976,7 +3085,7 @@ def _rev_residual(
         s0 = row0_scale
 
     molal, _, _, _, _ = _rev_speciate_from_x(x, theta_tilde, include_undissociated_aq)
-    ln_g_all, _ = _calc_log_gama_and_ionic_single(molal, water, temp)
+    ln_g_all, _ = _rev_log_gama_and_ionic_single(molal, waer, water, temp, cmaq_iso_compat)
     ln_g_km = ln_g_all[_ACT_GAMA_IDX]
 
     return jnp.concatenate([jnp.array([f0 / s0]), ln_g_act - ln_g_km])
@@ -3012,13 +3121,14 @@ def _rev_solve_inner_y(
     )
 
 
-@partial(jax.jit, static_argnums=(3, 4))
+@partial(jax.jit, static_argnums=(3, 4, 5))
 def _eval_rev_G(
     z: jax.Array,
     y_hint: jax.Array,
     theta_tilde: jax.Array,
     include_undissociated_aq: bool,
     n_inner: int = 24,
+    cmaq_iso_compat: bool = True,
 ) -> tuple[jax.Array, jax.Array]:
     """Evaluate Reverse fixed-point map ``G_rev(z) = ln gamma_KM`` on ``f0(y*, z) = 0``.
 
@@ -3028,10 +3138,12 @@ def _eval_rev_G(
         theta_tilde: Augmented reverse parameter vector ``(waer[0..7], rh, temp, water)``, shape ``(11,)``.
         include_undissociated_aq: Whether undissociated aqueous gases are modeled.
         n_inner: Inner 1D safeguarded Newton-bisection iterations.
+        cmaq_iso_compat: If True, match CMAQ v6.0 sulfate-poor ``CALCACT1`` activity dispatch.
 
     Returns:
         Tuple ``(y_star, g_z)`` with ``y_star`` shape ``()`` ``[1]`` and ``g_z`` shape ``(5,)`` ``[1]``.
     """
+    waer = theta_tilde[0:8]
     temp = theta_tilde[9]
     water = jnp.where(theta_tilde[10] > W_MIN, theta_tilde[10], W_MIN)
 
@@ -3040,17 +3152,18 @@ def _eval_rev_G(
     )
     x = jnp.concatenate([jnp.array([y_star]), z])
     molal, _, _, _, _ = _rev_speciate_from_x(x, theta_tilde, include_undissociated_aq)
-    ln_g_all, _ = _calc_log_gama_and_ionic_single(molal, water, temp)
+    ln_g_all, _ = _rev_log_gama_and_ionic_single(molal, waer, water, temp, cmaq_iso_compat)
     return y_star, ln_g_all[_ACT_GAMA_IDX]
 
 
-@partial(jax.jit, static_argnums=(4,))
+@partial(jax.jit, static_argnums=(4, 5))
 def _rev_schur_lm_stage(
     z0: jax.Array,
     y0: jax.Array,
     theta_tilde: jax.Array,
     n_iter: jax.Array,
     include_undissociated_aq: bool,
+    cmaq_iso_compat: bool = True,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Single compiled Schur-LM stage for Reverse mode (shared across all passes).
 
@@ -3060,6 +3173,7 @@ def _rev_schur_lm_stage(
         theta_tilde: Augmented reverse parameters ``(waer[0..7], rh, temp, water)``, shape ``(11,)``.
         n_iter: Number of Schur-LM iterations, scalar int32.
         include_undissociated_aq: Static flag for undissociated aqueous gases.
+        cmaq_iso_compat: Static flag for CMAQ v6.0 ISORROPIA compatibility.
 
     Returns:
         Tuple ``(z_star, y_star, res_inf)`` with shapes ``(5,)``, ``()``, ``()``.
@@ -3068,8 +3182,12 @@ def _rev_schur_lm_stage(
     g_hi = LOG10_GAMA_MAX * LN10
     z_lo = jnp.full((N_ACT_GAMA,), g_lo, dtype=jnp.float64)
     z_hi = jnp.full((N_ACT_GAMA,), g_hi, dtype=jnp.float64)
-    res_fn = lambda xx: _rev_residual(xx, theta_tilde, include_undissociated_aq)
-    eval_G = lambda zz, yh: _eval_rev_G(zz, yh, theta_tilde, include_undissociated_aq, n_inner=24)
+    res_fn = lambda xx: _rev_residual(
+        xx, theta_tilde, include_undissociated_aq, cmaq_iso_compat=cmaq_iso_compat
+    )
+    eval_G = lambda zz, yh: _eval_rev_G(
+        zz, yh, theta_tilde, include_undissociated_aq, n_inner=24, cmaq_iso_compat=cmaq_iso_compat
+    )
     return _schur_lm_loop(z0, y0, res_fn, eval_G, z_lo, z_hi, n_iter=n_iter)
 
 
@@ -3115,6 +3233,7 @@ def _rev_pass1_single(
     theta_tilde: jax.Array,
     include_undissociated_aq: bool,
     x_hint: jax.Array | None = None,
+    cmaq_iso_compat: bool = True,
 ) -> tuple[jax.Array, jax.Array]:
     """Fast Pass-1 Reverse solver (cold: 3 Picard + 7 damped Newton; warm: 3 damped Newton).
 
@@ -3124,6 +3243,7 @@ def _rev_pass1_single(
         x_hint: Optional warm-start state ``(y_hint, ln_g_hint[0..4])``, shape ``(6,)`` ``[1]``.
             When provided, skips cold ``y0`` and Picard warm-start and runs 3 fast Schur-Newton
             iterations before ``_packed_rescue_batch``.
+        cmaq_iso_compat: Whether to match CMAQ v6.0 sulfate-poor ``CALCACT1`` activity dispatch.
 
     Returns:
         Tuple ``(x1, res1)`` where ``x1`` has shape ``(6,)`` ``[1]`` and ``res1``
@@ -3138,9 +3258,13 @@ def _rev_pass1_single(
     g_hi = LOG10_GAMA_MAX * LN10
     z_lo = jnp.full((N_ACT_GAMA,), g_lo, dtype=jnp.float64)
     z_hi = jnp.full((N_ACT_GAMA,), g_hi, dtype=jnp.float64)
-    res_fn = lambda xx: _rev_residual(xx, theta_tilde, include_undissociated_aq)
+    res_fn = lambda xx: _rev_residual(
+        xx, theta_tilde, include_undissociated_aq, cmaq_iso_compat=cmaq_iso_compat
+    )
     if x_hint is None:
-        eval_G = lambda zz, yh: _eval_rev_G(zz, yh, theta_tilde, include_undissociated_aq, n_inner=14)
+        eval_G = lambda zz, yh: _eval_rev_G(
+            zz, yh, theta_tilde, include_undissociated_aq, n_inner=14, cmaq_iso_compat=cmaq_iso_compat
+        )
         z0 = jnp.zeros((N_ACT_GAMA,), dtype=jnp.float64)
         _, ln_aw0, _, _, _, _, _, _ = _rev_effective_log_k(omega, z0, rh, temp)
         y0 = _rev_solve_inner_y(
@@ -3149,7 +3273,9 @@ def _rev_pass1_single(
         z_w1, y_w1 = _picard_warmstart(z0, y0, eval_G, z_lo, z_hi, n_iter=3, alpha=0.75)
         z1, y1, res1 = _schur_newton_fast_loop(z_w1, y_w1, res_fn, eval_G, z_lo, z_hi, n_iter=7)
     else:
-        eval_G = lambda zz, yh: _eval_rev_G(zz, yh, theta_tilde, include_undissociated_aq, n_inner=12)
+        eval_G = lambda zz, yh: _eval_rev_G(
+            zz, yh, theta_tilde, include_undissociated_aq, n_inner=12, cmaq_iso_compat=cmaq_iso_compat
+        )
         xh = jax.lax.stop_gradient(jnp.asarray(x_hint, dtype=jnp.float64))
         z0 = _safe_clip(jnp.where(jnp.isfinite(xh[1:6]), xh[1:6], 0.0), z_lo, z_hi)
         y0 = _safe_clip(jnp.where(jnp.isfinite(xh[0]), xh[0], -10.0), -80.0, 40.0)
@@ -3162,6 +3288,7 @@ def _rev_rescue_single(
     x1: jax.Array,
     res1: jax.Array,
     include_undissociated_aq: bool,
+    cmaq_iso_compat: bool = True,
 ) -> jax.Array:
     """Multi-stage Reverse rescue solver for the <0.5% of cells that miss Pass 1.
 
@@ -3170,6 +3297,7 @@ def _rev_rescue_single(
         x1: Pass-1 state ``(y1, z1)``, shape ``(6,)`` ``[1]``.
         res1: Pass-1 reduced residual infinity norm, shape ``()`` ``[1]``.
         include_undissociated_aq: Whether undissociated aqueous gases are modeled.
+        cmaq_iso_compat: Whether to match CMAQ v6.0 sulfate-poor ``CALCACT1`` activity dispatch.
 
     Returns:
         Converged reverse state ``x_star``, shape ``(6,)`` ``[1]``.
@@ -3184,7 +3312,9 @@ def _rev_rescue_single(
     g_hi = LOG10_GAMA_MAX * LN10
     z_lo = jnp.full((N_ACT_GAMA,), g_lo, dtype=jnp.float64)
     z_hi = jnp.full((N_ACT_GAMA,), g_hi, dtype=jnp.float64)
-    eval_G = lambda zz, yh: _eval_rev_G(zz, yh, theta_tilde, include_undissociated_aq, n_inner=24)
+    eval_G = lambda zz, yh: _eval_rev_G(
+        zz, yh, theta_tilde, include_undissociated_aq, n_inner=24, cmaq_iso_compat=cmaq_iso_compat
+    )
 
     z0 = jnp.zeros((N_ACT_GAMA,), dtype=jnp.float64)
     _, ln_aw0, _, _, _, _, _, _ = _rev_effective_log_k(omega, z0, rh, temp)
@@ -3244,7 +3374,7 @@ def _rev_rescue_single(
             y_seed = y_p2
 
         z_out, y_out, r_out = _rev_schur_lm_stage(
-            z_seed, y_seed, theta_tilde, n_iters[k], include_undissociated_aq
+            z_seed, y_seed, theta_tilde, n_iters[k], include_undissociated_aq, cmaq_iso_compat
         )
         pre_better = (k == 1) & (r_ap3 < r_out)
         z_cand = jnp.where(pre_better, z_ap3, z_out)
@@ -3270,6 +3400,7 @@ def _solve_reverse_raw(
     theta_tilde: jax.Array,
     include_undissociated_aq: bool,
     x_hint: jax.Array | None = None,
+    cmaq_iso_compat: bool = True,
 ) -> jax.Array:
     """Single-cell metastable Reverse equilibrium solver (Pass 1 + conditional rescue).
 
@@ -3277,15 +3408,20 @@ def _solve_reverse_raw(
         theta_tilde: Augmented reverse parameters ``(waer[0..7], rh, temp, water)``, shape ``(11,)``.
         include_undissociated_aq: Whether undissociated aqueous gases are modeled.
         x_hint: Optional warm-start state ``(y, ln_g[0..4])``, shape ``(6,)`` ``[1]``.
+        cmaq_iso_compat: Whether to match CMAQ v6.0 sulfate-poor ``CALCACT1`` activity dispatch.
 
     Returns:
         Converged reverse state ``x_star = (y, ln_g[0..4])``, shape ``(6,)`` ``[1]``.
     """
-    x1, res1 = _rev_pass1_single(theta_tilde, include_undissociated_aq, x_hint=x_hint)
+    x1, res1 = _rev_pass1_single(
+        theta_tilde, include_undissociated_aq, x_hint=x_hint, cmaq_iso_compat=cmaq_iso_compat
+    )
     x_star = jax.lax.cond(
         res1 < 1.0e-10,
         lambda _: x1,
-        lambda _: _rev_rescue_single(theta_tilde, x1, res1, include_undissociated_aq),
+        lambda _: _rev_rescue_single(
+            theta_tilde, x1, res1, include_undissociated_aq, cmaq_iso_compat=cmaq_iso_compat
+        ),
         None,
     )
     return _rev_final_y_sync(x_star, theta_tilde, include_undissociated_aq)
@@ -3295,6 +3431,7 @@ def _solve_reverse_batch_raw(
     theta_tilde_flat: jax.Array,
     include_undissociated_aq: bool,
     x_hint_flat: jax.Array | None = None,
+    cmaq_iso_compat: bool = True,
 ) -> jax.Array:
     """Batched metastable Reverse solver with packed active-subset rescue.
 
@@ -3302,19 +3439,30 @@ def _solve_reverse_batch_raw(
         theta_tilde_flat: Augmented reverse parameter batch, shape ``(N, 11)``.
         include_undissociated_aq: Whether undissociated aqueous gases are modeled.
         x_hint_flat: Optional warm-start state batch ``(N, 6)`` ``[1]``.
+        cmaq_iso_compat: Whether to match CMAQ v6.0 sulfate-poor ``CALCACT1`` activity dispatch.
 
     Returns:
         Converged reverse state batch ``x_star``, shape ``(N, 6)`` ``[1]``.
     """
-    rescue_fn = partial(_rev_rescue_single, include_undissociated_aq=include_undissociated_aq)
+    rescue_fn = partial(
+        _rev_rescue_single,
+        include_undissociated_aq=include_undissociated_aq,
+        cmaq_iso_compat=cmaq_iso_compat,
+    )
     sync_fn = partial(_rev_final_y_sync, include_undissociated_aq=include_undissociated_aq)
 
     if x_hint_flat is None:
-        pass1_fn = partial(_rev_pass1_single, include_undissociated_aq=include_undissociated_aq)
+        pass1_fn = partial(
+            _rev_pass1_single,
+            include_undissociated_aq=include_undissociated_aq,
+            cmaq_iso_compat=cmaq_iso_compat,
+        )
         x1_all, res1_all = jax.vmap(pass1_fn)(theta_tilde_flat)
     else:
         x1_all, res1_all = jax.vmap(
-            lambda th, xh: _rev_pass1_single(th, include_undissociated_aq, x_hint=xh)
+            lambda th, xh: _rev_pass1_single(
+                th, include_undissociated_aq, x_hint=xh, cmaq_iso_compat=cmaq_iso_compat
+            )
         )(theta_tilde_flat, jax.lax.stop_gradient(x_hint_flat))
     x_all = _packed_rescue_batch(theta_tilde_flat, x1_all, res1_all, rescue_fn)
     return jax.vmap(sync_fn)(x_all, theta_tilde_flat)
@@ -3325,6 +3473,7 @@ def _rev_ift_jvp_single(
     theta_tilde: jax.Array,
     theta_dot: jax.Array,
     include_undissociated_aq: bool,
+    cmaq_iso_compat: bool = True,
 ) -> jax.Array:
     """Per-cell Reverse Implicit Function Theorem JVP ``-(dF/dx)^{-1} (dF/dtheta) theta_dot``.
 
@@ -3333,6 +3482,7 @@ def _rev_ift_jvp_single(
         theta_tilde: Augmented parameter vector ``(waer[0..7], rh, temp, water)``, shape ``(11,)``.
         theta_dot: Parameter tangent ``dtheta_tilde``, shape ``(11,)``.
         include_undissociated_aq: Whether undissociated aqueous gases are modeled.
+        cmaq_iso_compat: Whether to match CMAQ v6.0 sulfate-poor ``CALCACT1`` activity dispatch.
 
     Returns:
         State tangent ``dx_star``, shape ``(6,)`` ``[1]``.
@@ -3353,26 +3503,32 @@ def _rev_ift_jvp_single(
     s0 = jax.lax.stop_gradient(jnp.maximum(df0_dy, 1.0e-300))
 
     jx = jax.jacfwd(
-        lambda xx: _rev_residual(xx, theta_tilde, include_undissociated_aq, row0_scale=s0)
+        lambda xx: _rev_residual(
+            xx, theta_tilde, include_undissociated_aq, row0_scale=s0, cmaq_iso_compat=cmaq_iso_compat
+        )
     )(x_star)
     eye6 = jnp.eye(6, dtype=jnp.float64)
     inv_jx = jnp.linalg.solve(jx + 1.0e-14 * eye6, eye6)
     inv_jx = jnp.where(jnp.all(jnp.isfinite(inv_jx)), inv_jx, jnp.zeros_like(eye6))
 
     _, f_th_dot = jax.jvp(
-        lambda th: _rev_residual(x_star, th, include_undissociated_aq, row0_scale=s0),
+        lambda th: _rev_residual(
+            x_star, th, include_undissociated_aq, row0_scale=s0, cmaq_iso_compat=cmaq_iso_compat
+        ),
         (theta_tilde,),
         (theta_dot,),
     )
     return -(inv_jx @ f_th_dot)
 
 
-def _make_reverse_eq_solver(include_undissociated_aq: bool):
-    """Build single-cell and batched ``@jax.custom_jvp`` reverse solvers for the static flag."""
+def _make_reverse_eq_solver(include_undissociated_aq: bool, cmaq_iso_compat: bool):
+    """Build single-cell and batched ``@jax.custom_jvp`` reverse solvers for static flags."""
 
     @jax.custom_jvp
     def _solve_rev(theta_tilde: jax.Array) -> jax.Array:
-        return _solve_reverse_raw(theta_tilde, include_undissociated_aq)
+        return _solve_reverse_raw(
+            theta_tilde, include_undissociated_aq, cmaq_iso_compat=cmaq_iso_compat
+        )
 
     @_solve_rev.defjvp
     def _jvp(
@@ -3383,12 +3539,14 @@ def _make_reverse_eq_solver(include_undissociated_aq: bool):
         (theta_dot,) = tangents
         x_star = _solve_rev(theta_tilde)
         return x_star, _rev_ift_jvp_single(
-            x_star, theta_tilde, theta_dot, include_undissociated_aq
+            x_star, theta_tilde, theta_dot, include_undissociated_aq, cmaq_iso_compat=cmaq_iso_compat
         )
 
     @jax.custom_jvp
     def _solve_rev_batch(theta_tilde_flat: jax.Array) -> jax.Array:
-        return _solve_reverse_batch_raw(theta_tilde_flat, include_undissociated_aq)
+        return _solve_reverse_batch_raw(
+            theta_tilde_flat, include_undissociated_aq, cmaq_iso_compat=cmaq_iso_compat
+        )
 
     @_solve_rev_batch.defjvp
     def _jvp_b(
@@ -3398,13 +3556,20 @@ def _make_reverse_eq_solver(include_undissociated_aq: bool):
         (theta_tilde_flat,) = primals
         (theta_dot,) = tangents
         x_star = _solve_rev_batch(theta_tilde_flat)
-        jvp_fn = partial(_rev_ift_jvp_single, include_undissociated_aq=include_undissociated_aq)
+        jvp_fn = partial(
+            _rev_ift_jvp_single,
+            include_undissociated_aq=include_undissociated_aq,
+            cmaq_iso_compat=cmaq_iso_compat,
+        )
         return x_star, jax.vmap(jvp_fn)(x_star, theta_tilde_flat, theta_dot)
 
     @jax.custom_jvp
     def _solve_rev_warm(theta_tilde: jax.Array, x_hint: jax.Array) -> jax.Array:
         return _solve_reverse_raw(
-            theta_tilde, include_undissociated_aq, x_hint=jax.lax.stop_gradient(x_hint)
+            theta_tilde,
+            include_undissociated_aq,
+            x_hint=jax.lax.stop_gradient(x_hint),
+            cmaq_iso_compat=cmaq_iso_compat,
         )
 
     @_solve_rev_warm.defjvp
@@ -3416,7 +3581,7 @@ def _make_reverse_eq_solver(include_undissociated_aq: bool):
         theta_dot, _ = tangents  # dx*/dx_hint = 0 at the converged root
         x_star = _solve_rev_warm(theta_tilde, jax.lax.stop_gradient(x_hint))
         return x_star, _rev_ift_jvp_single(
-            x_star, theta_tilde, theta_dot, include_undissociated_aq
+            x_star, theta_tilde, theta_dot, include_undissociated_aq, cmaq_iso_compat=cmaq_iso_compat
         )
 
     @jax.custom_jvp
@@ -3427,6 +3592,7 @@ def _make_reverse_eq_solver(include_undissociated_aq: bool):
             theta_tilde_flat,
             include_undissociated_aq,
             x_hint_flat=jax.lax.stop_gradient(x_hint_flat),
+            cmaq_iso_compat=cmaq_iso_compat,
         )
 
     @_solve_rev_batch_warm.defjvp
@@ -3437,38 +3603,58 @@ def _make_reverse_eq_solver(include_undissociated_aq: bool):
         theta_tilde_flat, x_hint_flat = primals
         theta_dot, _ = tangents  # dx*/dx_hint = 0 at the converged root
         x_star = _solve_rev_batch_warm(theta_tilde_flat, jax.lax.stop_gradient(x_hint_flat))
-        jvp_fn = partial(_rev_ift_jvp_single, include_undissociated_aq=include_undissociated_aq)
+        jvp_fn = partial(
+            _rev_ift_jvp_single,
+            include_undissociated_aq=include_undissociated_aq,
+            cmaq_iso_compat=cmaq_iso_compat,
+        )
         return x_star, jax.vmap(jvp_fn)(x_star, theta_tilde_flat, theta_dot)
 
     return _solve_rev, _solve_rev_batch, _solve_rev_warm, _solve_rev_batch_warm
 
 
 (
-    _SOLVE_REV_NO_AQ,
-    _SOLVE_REV_NO_AQ_BATCH,
-    _SOLVE_REV_NO_AQ_WARM,
-    _SOLVE_REV_NO_AQ_BATCH_WARM,
-) = _make_reverse_eq_solver(False)
+    _SOLVE_REV_NO_AQ_EXACT,
+    _SOLVE_REV_NO_AQ_EXACT_BATCH,
+    _SOLVE_REV_NO_AQ_EXACT_WARM,
+    _SOLVE_REV_NO_AQ_EXACT_BATCH_WARM,
+) = _make_reverse_eq_solver(False, False)
 (
-    _SOLVE_REV_WITH_AQ,
-    _SOLVE_REV_WITH_AQ_BATCH,
-    _SOLVE_REV_WITH_AQ_WARM,
-    _SOLVE_REV_WITH_AQ_BATCH_WARM,
-) = _make_reverse_eq_solver(True)
+    _SOLVE_REV_WITH_AQ_EXACT,
+    _SOLVE_REV_WITH_AQ_EXACT_BATCH,
+    _SOLVE_REV_WITH_AQ_EXACT_WARM,
+    _SOLVE_REV_WITH_AQ_EXACT_BATCH_WARM,
+) = _make_reverse_eq_solver(True, False)
+(
+    _SOLVE_REV_NO_AQ_COMPAT,
+    _SOLVE_REV_NO_AQ_COMPAT_BATCH,
+    _SOLVE_REV_NO_AQ_COMPAT_WARM,
+    _SOLVE_REV_NO_AQ_COMPAT_BATCH_WARM,
+) = _make_reverse_eq_solver(False, True)
+(
+    _SOLVE_REV_WITH_AQ_COMPAT,
+    _SOLVE_REV_WITH_AQ_COMPAT_BATCH,
+    _SOLVE_REV_WITH_AQ_COMPAT_WARM,
+    _SOLVE_REV_WITH_AQ_COMPAT_BATCH_WARM,
+) = _make_reverse_eq_solver(True, True)
 
 
 def _rev_postprocess_single(
     x_star: jax.Array,
     theta_tilde: jax.Array,
     include_undissociated_aq: bool,
+    cmaq_iso_compat: bool = True,
 ) -> IsorropiaResult:
     """Explicit Reverse speciation post-processing outside ``custom_vjp``."""
+    waer = theta_tilde[0:8]
     temp = theta_tilde[9]
     water = theta_tilde[10]
     molal, gas, gasaq, oh, caso4 = _rev_speciate_from_x(
         x_star, theta_tilde, include_undissociated_aq
     )
-    ln_g_all, ionic = _calc_log_gama_and_ionic_single(molal, water, temp)
+    ln_g_all, ionic = _rev_log_gama_and_ionic_single(
+        molal, waer, water, temp, cmaq_iso_compat
+    )
     gama = jnp.exp(ln_g_all)
 
     h2o_mol = water * (1.0e3 / 18.0)
@@ -3493,7 +3679,13 @@ def _rev_postprocess_single(
     )
     aersld = jnp.zeros((N_AERSLD,), dtype=jnp.float64).at[9].set(caso4)
     ph = -(x_star[0] - _safe_log(water, W_MIN)) / LN10
-    res_norm = jnp.max(jnp.abs(_rev_residual(x_star, theta_tilde, include_undissociated_aq)))
+    res_norm = jnp.max(
+        jnp.abs(
+            _rev_residual(
+                x_star, theta_tilde, include_undissociated_aq, cmaq_iso_compat=cmaq_iso_compat
+            )
+        )
+    )
 
     return IsorropiaResult(
         gas=gas,
@@ -3514,6 +3706,7 @@ def _isorropia_reverse_single_with_x(
     temp: jax.Array,
     include_undissociated_aq: bool = False,
     x_hint: jax.Array | None = None,
+    cmaq_iso_compat: bool = True,
 ) -> tuple[IsorropiaResult, jax.Array]:
     """Single-cell metastable Reverse ISORROPIA II returning ``(result, stop_gradient(x_star))``."""
     waer_pos = _clip_nonneg(waer)
@@ -3521,13 +3714,26 @@ def _isorropia_reverse_single_with_x(
     water = calc_zsr_water(waer_pos, rh, w_regime=None, mode_reverse=True)
     theta_tilde = jnp.concatenate([waer_pos, jnp.array([rh, temp, water])])
 
-    if x_hint is None:
-        solver = _SOLVE_REV_WITH_AQ if include_undissociated_aq else _SOLVE_REV_NO_AQ
-        x_star = solver(theta_tilde)
+    if cmaq_iso_compat:
+        if x_hint is None:
+            solver = _SOLVE_REV_WITH_AQ_COMPAT if include_undissociated_aq else _SOLVE_REV_NO_AQ_COMPAT
+            x_star = solver(theta_tilde)
+        else:
+            solver_w = _SOLVE_REV_WITH_AQ_COMPAT_WARM if include_undissociated_aq else _SOLVE_REV_NO_AQ_COMPAT_WARM
+            x_star = solver_w(theta_tilde, jax.lax.stop_gradient(jnp.asarray(x_hint, dtype=jnp.float64)))
     else:
-        solver_w = _SOLVE_REV_WITH_AQ_WARM if include_undissociated_aq else _SOLVE_REV_NO_AQ_WARM
-        x_star = solver_w(theta_tilde, jax.lax.stop_gradient(jnp.asarray(x_hint, dtype=jnp.float64)))
-    return _rev_postprocess_single(x_star, theta_tilde, include_undissociated_aq), jax.lax.stop_gradient(x_star)
+        if x_hint is None:
+            solver = _SOLVE_REV_WITH_AQ_EXACT if include_undissociated_aq else _SOLVE_REV_NO_AQ_EXACT
+            x_star = solver(theta_tilde)
+        else:
+            solver_w = _SOLVE_REV_WITH_AQ_EXACT_WARM if include_undissociated_aq else _SOLVE_REV_NO_AQ_EXACT_WARM
+            x_star = solver_w(theta_tilde, jax.lax.stop_gradient(jnp.asarray(x_hint, dtype=jnp.float64)))
+    return (
+        _rev_postprocess_single(
+            x_star, theta_tilde, include_undissociated_aq, cmaq_iso_compat=cmaq_iso_compat
+        ),
+        jax.lax.stop_gradient(x_star),
+    )
 
 
 def _isorropia_reverse_with_x(
@@ -3537,6 +3743,7 @@ def _isorropia_reverse_with_x(
     *,
     include_undissociated_aq: bool = False,
     x_hint: jax.Array | None = None,
+    cmaq_iso_compat: bool = True,
 ) -> tuple[IsorropiaResult, jax.Array]:
     """Differentiable Reverse ISORROPIA II also returning stop-gradient ``x_star: (..., 6)`` for warm-starting."""
     waer = jnp.asarray(waer, dtype=jnp.float64)
@@ -3545,7 +3752,12 @@ def _isorropia_reverse_with_x(
 
     if waer.ndim == 1 and rh.ndim == 0 and temp.ndim == 0:
         return _isorropia_reverse_single_with_x(
-            waer, rh, temp, include_undissociated_aq=include_undissociated_aq, x_hint=x_hint
+            waer,
+            rh,
+            temp,
+            include_undissociated_aq=include_undissociated_aq,
+            x_hint=x_hint,
+            cmaq_iso_compat=cmaq_iso_compat,
         )
 
     batch_shape = jnp.broadcast_shapes(waer.shape[:-1], rh.shape, temp.shape)
@@ -3559,20 +3771,51 @@ def _isorropia_reverse_with_x(
     theta_tilde_flat = jnp.concatenate(
         [wa_pos, rh_b[:, None], t_b[:, None], water_flat[:, None]], axis=-1
     )
-    if x_hint is None:
-        batch_solver = _SOLVE_REV_WITH_AQ_BATCH if include_undissociated_aq else _SOLVE_REV_NO_AQ_BATCH
-        x_star_flat = batch_solver(theta_tilde_flat)
+    if cmaq_iso_compat:
+        if x_hint is None:
+            batch_solver = (
+                _SOLVE_REV_WITH_AQ_COMPAT_BATCH
+                if include_undissociated_aq
+                else _SOLVE_REV_NO_AQ_COMPAT_BATCH
+            )
+            x_star_flat = batch_solver(theta_tilde_flat)
+        else:
+            xh_flat = jax.lax.stop_gradient(
+                jnp.broadcast_to(
+                    jnp.asarray(x_hint, dtype=jnp.float64), batch_shape + (6,)
+                ).reshape(-1, 6)
+            )
+            batch_solver_w = (
+                _SOLVE_REV_WITH_AQ_COMPAT_BATCH_WARM
+                if include_undissociated_aq
+                else _SOLVE_REV_NO_AQ_COMPAT_BATCH_WARM
+            )
+            x_star_flat = batch_solver_w(theta_tilde_flat, xh_flat)
     else:
-        xh_flat = jax.lax.stop_gradient(
-            jnp.broadcast_to(
-                jnp.asarray(x_hint, dtype=jnp.float64), batch_shape + (6,)
-            ).reshape(-1, 6)
-        )
-        batch_solver_w = (
-            _SOLVE_REV_WITH_AQ_BATCH_WARM if include_undissociated_aq else _SOLVE_REV_NO_AQ_BATCH_WARM
-        )
-        x_star_flat = batch_solver_w(theta_tilde_flat, xh_flat)
-    post_fn = partial(_rev_postprocess_single, include_undissociated_aq=include_undissociated_aq)
+        if x_hint is None:
+            batch_solver = (
+                _SOLVE_REV_WITH_AQ_EXACT_BATCH
+                if include_undissociated_aq
+                else _SOLVE_REV_NO_AQ_EXACT_BATCH
+            )
+            x_star_flat = batch_solver(theta_tilde_flat)
+        else:
+            xh_flat = jax.lax.stop_gradient(
+                jnp.broadcast_to(
+                    jnp.asarray(x_hint, dtype=jnp.float64), batch_shape + (6,)
+                ).reshape(-1, 6)
+            )
+            batch_solver_w = (
+                _SOLVE_REV_WITH_AQ_EXACT_BATCH_WARM
+                if include_undissociated_aq
+                else _SOLVE_REV_NO_AQ_EXACT_BATCH_WARM
+            )
+            x_star_flat = batch_solver_w(theta_tilde_flat, xh_flat)
+    post_fn = partial(
+        _rev_postprocess_single,
+        include_undissociated_aq=include_undissociated_aq,
+        cmaq_iso_compat=cmaq_iso_compat,
+    )
     out_flat = jax.vmap(post_fn)(x_star_flat, theta_tilde_flat)
     out = jax.tree_util.tree_map(
         lambda leaf: leaf.reshape(batch_shape + leaf.shape[1:]), out_flat
@@ -3588,6 +3831,7 @@ def isorropia_reverse(
     *,
     include_undissociated_aq: bool = False,
     x_hint: jax.Array | None = None,
+    cmaq_iso_compat: bool = True,
 ) -> IsorropiaResult:
     """Differentiable metastable Reverse ISORROPIA II (``CNTRL = [1, 1]``).
 
@@ -3614,11 +3858,21 @@ def isorropia_reverse(
             ``[dimensionless]``. Wrapped in ``jax.lax.stop_gradient`` with zero
             tangent in the IFT ``custom_jvp`` rule (``dx*/dx_hint = 0`` at the
             converged root).
+        cmaq_iso_compat: If ``True`` (default), reproduces EPA CMAQ v6.0
+            ``ISRP4R`` behavior (sulfate-poor ``CALCV7``/``CALCU8``/``CALCW13``
+            calling ``CALCACT1`` with ``GAMA(5,10,11) = 0.1`` because ``W(1..8)``
+            remains zero from ``INIT4``). If ``False``, evaluates full 8-species
+            ``CALCACT4`` activity coefficients in all reverse-mode regimes.
 
     Returns:
         ``IsorropiaResult`` with matching leading batch shape ``(...,)``.
     """
     out, _ = _isorropia_reverse_with_x(
-        waer, rh, temp, include_undissociated_aq=include_undissociated_aq, x_hint=x_hint
+        waer,
+        rh,
+        temp,
+        include_undissociated_aq=include_undissociated_aq,
+        x_hint=x_hint,
+        cmaq_iso_compat=cmaq_iso_compat,
     )
     return out

@@ -163,8 +163,15 @@ def _coerce_value_for_action(
     if val is None:
         return None
 
-    # Boolean store_true / store_false flags
-    if isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction)):
+    # Boolean store_true / store_false / BooleanOptionalAction flags
+    if isinstance(
+        action,
+        (
+            argparse._StoreTrueAction,
+            argparse._StoreFalseAction,
+            argparse.BooleanOptionalAction,
+        ),
+    ):
         if not isinstance(val, bool):
             raise ValueError(
                 f"Config key {key!r} expects a boolean (true/false), got {val!r} ({type(val).__name__})."

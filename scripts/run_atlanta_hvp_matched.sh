@@ -3,7 +3,7 @@
 # CMAQ-JAX Sample Workflow — Matched Afternoon Atlanta O3 2nd-Order HVP + Sweep
 # =============================================================================
 # Runs a physically consistent 3-stage workflow with full benchmark physics
-# (`cmaq_m8_compat=true`, `enable_sfc_hono=true`, pure `fp64`):
+# (`cmaq_iso_compat=true`, `enable_sfc_hono=true`, pure `fp64`):
 #   1. 15-hour forward spin-up (hours 0..14) -> saves `restart_hour_0015.npz`
 #      (skip automatically if `RESTART_H15` already exists from a 48h forward run).
 #   2. 8-hour matched Atlanta O3 HVP (H * v_NOx) starting from `restart_hour_0015.npz`.
@@ -61,5 +61,5 @@ python scripts/verify_hvp_bruteforce_sweep.py \
   --output-dir "${SWEEP_DIR}" \
   --cache-dir "${CACHE_DIR}" \
   --enable-sfc-hono \
-  --cmaq-m8-compat \
+  --cmaq-iso-compat \
   --aqchem-smooth-ph

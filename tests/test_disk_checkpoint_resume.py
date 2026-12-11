@@ -290,7 +290,7 @@ def test_adjoint_disk_checkpoint_and_reuse_forward_bit_exact(tmp_path: Path) -> 
     meta = {
         "aqchem_smooth_ph": True,
         "mech": "cb6r5_ae7_aq",
-        "cmaq_m8_compat": False,
+        "cmaq_iso_compat": True,
         "enable_sfc_hono": False,
         "enable_cldproc": True,
         "enable_pvo3": False,

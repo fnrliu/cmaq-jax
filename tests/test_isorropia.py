@@ -74,6 +74,11 @@ EVAL_ISO_BIN = FORTRAN_DIR / "build" / "eval_isorropia"
 _FWD_JIT = jax.jit(isorropia_forward)
 _REV_JIT = jax.jit(isorropia_reverse)
 _REV_AQ_JIT = jax.jit(lambda w, r, t: isorropia_reverse(w, r, t, include_undissociated_aq=True))
+_FWD_EXACT_JIT = jax.jit(lambda w, r, t: isorropia_forward(w, r, t, cmaq_iso_compat=False))
+_REV_EXACT_JIT = jax.jit(lambda w, r, t: isorropia_reverse(w, r, t, cmaq_iso_compat=False))
+_REV_AQ_EXACT_JIT = jax.jit(
+    lambda w, r, t: isorropia_reverse(w, r, t, include_undissociated_aq=True, cmaq_iso_compat=False)
+)
 
 
 @dataclass(frozen=True)
@@ -621,8 +626,9 @@ class TestReverseMode:
             )
 
     def test_forward_to_reverse_roundtrip_consistency(self) -> None:
-        """Feeding Forward equilibrium aerosol into Reverse recovers exact Forward
-        gas partial pressures, `H+`, `water`, `gama`, and `aerliq` to `< 1e-10`!"""
+        """Feeding Forward equilibrium aerosol into Reverse (`cmaq_iso_compat=False`)
+        recovers exact Forward gas partial pressures, `H+`, `water`, `gama`, and
+        `aerliq` to `< 1e-10`!"""
         regimes = _benchmark_regimes()
         # Regimes whose equilibrium aerosol phase remains in the same ZSR pairing
         # branch as total `wi` (so `W_rev(waer) == W_fwd(aerliq, w_regime=wi)`).
@@ -640,7 +646,7 @@ class TestReverseMode:
         n_exact_roundtrip = 0
         for name in roundtrip_names:
             wi, rh, temp = regimes[name]
-            fwd = _FWD_JIT(jnp.asarray(wi), jnp.asarray(rh), jnp.asarray(temp))
+            fwd = _FWD_EXACT_JIT(jnp.asarray(wi), jnp.asarray(rh), jnp.asarray(temp))
             # Reconstruct aerosol-phase component totals from Forward equilibrium
             al = fwd.aerliq
             waer = jnp.array(
@@ -655,7 +661,7 @@ class TestReverseMode:
                     al[14],                  # Mg
                 ]
             )
-            rev = _REV_JIT(waer, jnp.asarray(rh), jnp.asarray(temp))
+            rev = _REV_EXACT_JIT(waer, jnp.asarray(rh), jnp.asarray(temp))
 
             # If ZSR water matches (same regime, atol=0.0!), every thermodynamic output matches to 1e-9
             if np.isclose(float(fwd.water), float(rev.water), rtol=1.0e-11, atol=0.0):
@@ -960,7 +966,7 @@ class TestDifferentiability:
         )
 
         def loss_f(w):
-            r = isorropia_forward(w, rh_val, t_val)
+            r = isorropia_forward(w, rh_val, t_val, cmaq_iso_compat=False)
             return 1.0e6 * (jnp.sum(r.gas) + r.water + r.h_plus) + r.ph
 
         def loss_r0(w):
@@ -973,7 +979,7 @@ class TestDifferentiability:
 
         # Reuse module-level JITted solvers for right-FD evaluations (avoid duplicate XLA compiles)
         def lf(w):
-            r = _FWD_JIT(w, rh_val, t_val)
+            r = _FWD_EXACT_JIT(w, rh_val, t_val)
             return 1.0e6 * (jnp.sum(r.gas) + r.water + r.h_plus) + r.ph
 
         def lr0(w):
@@ -1201,11 +1207,12 @@ class TestDifferentiability:
 # ---------------------------------------------------------------------------
 class TestPhysicsInvariantsAnd3D:
     def test_mass_conservation_electroneutrality_and_k_closure(self) -> None:
-        """Exact element conservation, electroneutrality, and all 5 K-product closures."""
+        """Exact element conservation, electroneutrality, and all 5 K-product closures
+        under exact simultaneous equilibrium (`cmaq_iso_compat=False`)."""
         regimes = _benchmark_regimes()
         for name, (wi, rh, temp) in regimes.items():
             wj, rj, tj = jnp.asarray(wi), jnp.asarray(rh), jnp.asarray(temp)
-            res = _FWD_JIT(wj, rj, tj)
+            res = _FWD_EXACT_JIT(wj, rj, tj)
             al = np.asarray(res.aerliq)
             gas = np.asarray(res.gas)
             caso4 = float(res.aersld[9])
@@ -1370,10 +1377,10 @@ class TestPhysicsInvariantsAnd3D:
 
 
 # ---------------------------------------------------------------------------
-# 6. Opt-in CMAQ v6.0 CALCM8 compatibility flag (cmaq_m8_compat=True)
+# 6. Unified CMAQ v6.0 ISORROPIA compatibility flag (cmaq_iso_compat=True default)
 # ---------------------------------------------------------------------------
-def test_cmaq_m8_compat_fortran_parity_and_non_m8_invariance(fortran_iso_bin: Path) -> None:
-    """Verify ``cmaq_m8_compat=True`` matches Fortran ``CALCM8`` and leaves non-M8 bit-identical."""
+def test_cmaq_iso_compat_fortran_parity_and_non_m8_invariance(fortran_iso_bin: Path) -> None:
+    """Verify ``cmaq_iso_compat=True`` matches Fortran ``CALCM8`` and leaves non-M8 forward bit-identical."""
     # Diverse synthetic M8 marine states at exact 1% RH knots (covering chi5=0, chi5>0, chi7=0, chi7>0, crustals)
     m8_cases = [
         # Marine sea-salt + HNO3 with chi5=0 (FRNA > W_NO3) and chi7>0, chi6>0
@@ -1395,11 +1402,11 @@ def test_cmaq_m8_compat_fortran_parity_and_non_m8_invariance(fortran_iso_bin: Pa
     rh_batch = jnp.asarray([c[1] for c in m8_cases], dtype=jnp.float64)
     t_batch = jnp.asarray([c[2] for c in m8_cases], dtype=jnp.float64)
 
-    res_batch = isorropia_forward(wi_batch, rh_batch, t_batch, cmaq_m8_compat=True)
+    res_batch = isorropia_forward(wi_batch, rh_batch, t_batch, cmaq_iso_compat=True)
     for k, (wi, rh, temp, _) in enumerate(m8_cases):
         fo = f_outs[k]
         r_single = isorropia_forward(
-            jnp.asarray(wi), jnp.asarray(rh), jnp.asarray(temp), cmaq_m8_compat=True
+            jnp.asarray(wi), jnp.asarray(rh), jnp.asarray(temp), cmaq_iso_compat=True
         )
         # Single-cell == batched bit-for-bit (within solver tol)
         np.testing.assert_allclose(np.asarray(r_single.aerliq), np.asarray(res_batch.aerliq[k]), rtol=1e-12, atol=1e-18)
@@ -1423,8 +1430,8 @@ def test_cmaq_m8_compat_fortran_parity_and_non_m8_invariance(fortran_iso_bin: Pa
         (np.array([2.0e-9, 5.0e-9, 2.0e-8, 2.0e-8, 1.0e-8, 8.0e-9, 4.0e-9, 4.0e-9]), 0.70, 298.0),     # P13
     ]
     for wi, rh, temp in non_m8:
-        r_def = isorropia_forward(jnp.asarray(wi), jnp.asarray(rh), jnp.asarray(temp), cmaq_m8_compat=False)
-        r_m8 = isorropia_forward(jnp.asarray(wi), jnp.asarray(rh), jnp.asarray(temp), cmaq_m8_compat=True)
+        r_def = isorropia_forward(jnp.asarray(wi), jnp.asarray(rh), jnp.asarray(temp), cmaq_iso_compat=False)
+        r_m8 = isorropia_forward(jnp.asarray(wi), jnp.asarray(rh), jnp.asarray(temp), cmaq_iso_compat=True)
         np.testing.assert_array_equal(np.asarray(r_def.aerliq), np.asarray(r_m8.aerliq))
         np.testing.assert_array_equal(np.asarray(r_def.gas), np.asarray(r_m8.gas))
         np.testing.assert_array_equal(np.asarray(r_def.water), np.asarray(r_m8.water))
@@ -1486,7 +1493,7 @@ def test_cmaq_m8_compat_fortran_parity_and_non_m8_invariance(fortran_iso_bin: Pa
             jnp.asarray([c[0] for c in real_cases]),
             jnp.asarray([c[1] for c in real_cases]),
             jnp.asarray([c[2] for c in real_cases]),
-            cmaq_m8_compat=True,
+            cmaq_iso_compat=True,
         )
         # Allow off-knot ZSR RH-rounding (~2%) + trace pH~7 OH- term (~3%) on real cells
         for k, fo in enumerate(f_real):
@@ -1495,8 +1502,118 @@ def test_cmaq_m8_compat_fortran_parity_and_non_m8_invariance(fortran_iso_bin: Pa
             np.testing.assert_allclose(float(j_real.aerliq[k, 2]), fo.aerliq[2], rtol=0.06, atol=1e-13)
 
 
-def test_cmaq_m8_compat_first_and_second_order_ad() -> None:
-    """Verify 1st- and 2nd-order AD parity vs. FD and zero-NaN edge guards for ``cmaq_m8_compat=True``."""
+def test_cmaq_iso_compat_reverse_calcact1_and_ad() -> None:
+    """Verify ``cmaq_iso_compat=True`` applies CMAQ v6.0 sulfate-poor ``CALCACT1``
+    (`GAMA[4,9,10]=0.1`), leaves sulfate-rich bit-identical, and matches 1st/2nd-order FD."""
+    regimes = _benchmark_regimes()
+    for name in ["so4_poor_urban", "seasalt_m8", "no_crustal_g5"]:
+        waer, rh, temp = regimes[name]
+        r_compat = _REV_JIT(jnp.asarray(waer), jnp.asarray(rh), jnp.asarray(temp))
+        r_exact = _REV_EXACT_JIT(jnp.asarray(waer), jnp.asarray(rh), jnp.asarray(temp))
+        assert float(r_compat.residual_norm) < 1.0e-11
+        # CMAQ v6.0 CALCACT1 leaves GAMA(5,10,11) at dummy 0.1 in sulfate-poor reverse
+        np.testing.assert_allclose(np.asarray(r_compat.gama)[[4, 9, 10]], 0.1, rtol=1e-12, atol=1e-12)
+        # Exact CALCACT4 mode computes physical activity coefficients != 0.1
+        assert not np.allclose(np.asarray(r_exact.gama)[[4, 9, 10]], 0.1, atol=1e-3)
+        # Gas equilibrium shifts significantly between CALCACT1 and CALCACT4
+        assert not np.allclose(np.asarray(r_compat.gas), np.asarray(r_exact.gas), rtol=1e-2)
+
+    # Sulfate-rich reverse regimes must be bit-identical between cmaq_iso_compat=True and False
+    for name in ["so4_rich_noacid", "so4_rich_acid"]:
+        waer, rh, temp = regimes[name]
+        r_t = _REV_JIT(jnp.asarray(waer), jnp.asarray(rh), jnp.asarray(temp))
+        r_f = _REV_EXACT_JIT(jnp.asarray(waer), jnp.asarray(rh), jnp.asarray(temp))
+        np.testing.assert_array_equal(np.asarray(r_t.aerliq), np.asarray(r_f.aerliq))
+        np.testing.assert_array_equal(np.asarray(r_t.gas), np.asarray(r_f.gas))
+        np.testing.assert_array_equal(np.asarray(r_t.gama), np.asarray(r_f.gama))
+
+    # 1st- and 2nd-order AD vs central FD on sulfate-poor reverse with cmaq_iso_compat=True
+    waer0, rh0, t0 = regimes["so4_poor_urban"]
+    w0 = jnp.asarray(waer0, dtype=jnp.float64)
+    r0 = jnp.asarray(rh0 + 0.0037, dtype=jnp.float64)
+    t0j = jnp.asarray(t0, dtype=jnp.float64)
+
+    def rev_obj(w, r, t):
+        out = isorropia_reverse(w, r, t, cmaq_iso_compat=True)
+        return (
+            0.1 * jnp.sum(jnp.log(out.gas + 1.0e-40))
+            + 1.0e6 * (out.aerliq[4] + out.aerliq[5] + out.water)
+            + 0.2 * out.ph
+        )
+
+    grad_fn = jax.jit(jax.grad(rev_obj, argnums=(0, 1, 2)))
+    gw, gr, gt = grad_fn(w0, r0, t0j)
+    gw_fd, gr_fd, gt_fd = _centered_fd_grad(jax.jit(rev_obj), waer0, float(r0), t0)
+    np.testing.assert_allclose(np.asarray(gw), gw_fd, rtol=2e-5, atol=1e-5)
+    np.testing.assert_allclose(float(gr), gr_fd, rtol=2e-5, atol=1e-5)
+    np.testing.assert_allclose(float(gt), gt_fd, rtol=2e-5, atol=1e-5)
+
+    dw = 0.01 * w0
+    dr = jnp.asarray(1.0e-3, dtype=jnp.float64)
+    dt = jnp.asarray(0.1, dtype=jnp.float64)
+    _, (hw, hr_ad, ht_ad) = jax.jvp(grad_fn, (w0, r0, t0j), (dw, dr, dt))
+    eps = 1.0e-4
+    gp = grad_fn(w0 + eps * dw, r0 + eps * dr, t0j + eps * dt)
+    gm = grad_fn(w0 - eps * dw, r0 - eps * dr, t0j - eps * dt)
+    np.testing.assert_allclose(np.asarray(hw), (np.asarray(gp[0]) - np.asarray(gm[0])) / (2.0 * eps), rtol=1e-3, atol=1e-5)
+    np.testing.assert_allclose(float(hr_ad), (float(gp[1]) - float(gm[1])) / (2.0 * eps), rtol=1e-3, atol=1e-5)
+    np.testing.assert_allclose(float(ht_ad), (float(gp[2]) - float(gm[2])) / (2.0 * eps), rtol=1e-3, atol=1e-5)
+
+
+def test_cmaq_iso_compat_reverse_fortran_parity(fortran_iso_bin: Path) -> None:
+    """Verify ``cmaq_iso_compat=True`` reverse sulfate-poor mode matches Fortran ``eval_isorropia``."""
+    acidic_poor = [
+        (
+            "so4_poor_acidic",
+            np.array([2.0e-8, 1.5e-7, 3.0e-7, 1.0e-7, 5.0e-8, 5.0e-9, 5.0e-9, 5.0e-9]),
+            0.70,
+            298.15,
+        ),
+        (
+            "seasalt_u8_acidic",
+            np.array([3.5e-7, 1.0e-7, 5.0e-8, 1.5e-7, 2.0e-7, 1.0e-8, 1.0e-8, 1.0e-8]),
+            0.80,
+            298.15,
+        ),
+    ]
+    ftn_acidic = run_fortran_isorropia(
+        fortran_iso_bin,
+        [(w, r, t, 1.0) for _, w, r, t in acidic_poor],
+        iacalc=0,
+        nsweep=30,
+        maxit=200,
+        eps=1.0e-10,
+        epsact=1.0e-6,
+    )
+    for (name, waer, rh, temp), fo in zip(acidic_poor, ftn_acidic):
+        r_compat = _REV_JIT(jnp.asarray(waer), jnp.asarray(rh), jnp.asarray(temp))
+        np.testing.assert_allclose(fo.gama[[4, 9, 10]], 0.1, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(np.asarray(r_compat.gama)[[4, 9, 10]], 0.1, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(float(r_compat.water), fo.water, rtol=1e-6)
+        np.testing.assert_allclose(float(r_compat.h_plus), float(fo.aerliq[0]), rtol=1e-2, err_msg=f"H+ {name}")
+        for gi in range(3):
+            if fo.gas[gi] > 1.0e-20:
+                np.testing.assert_allclose(float(r_compat.gas[gi]), float(fo.gas[gi]), rtol=1e-2, err_msg=f"gas[{gi}] {name}")
+
+    # Alkaline sulfate-poor case: both Fortran and JAX keep GAMA[4,9,10]==0.1 and match ZSR water
+    waer_alk, rh_alk, t_alk = _benchmark_regimes()["so4_poor_urban"]
+    fo_alk = run_fortran_isorropia(
+        fortran_iso_bin,
+        [(waer_alk, rh_alk, t_alk, 1.0)],
+        iacalc=0,
+        nsweep=30,
+        maxit=200,
+        eps=1.0e-10,
+        epsact=1.0e-6,
+    )[0]
+    r_alk = _REV_JIT(jnp.asarray(waer_alk), jnp.asarray(rh_alk), jnp.asarray(t_alk))
+    np.testing.assert_allclose(fo_alk.gama[[4, 9, 10]], 0.1, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(r_alk.gama)[[4, 9, 10]], 0.1, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(float(r_alk.water), fo_alk.water, rtol=1e-6)
+
+
+def test_cmaq_iso_compat_first_and_second_order_ad() -> None:
+    """Verify 1st- and 2nd-order AD parity vs. FD and zero-NaN edge guards for ``cmaq_iso_compat=True``."""
     # Interior marine M8 cell with active Cl- and NH4+ partitioning and smooth RH away from 1% knot
     wi0 = jnp.array(
         [1.185e-8, 2.0e-9, 1.5e-8, 5.2e-9, 1.2e-8, 2.0e-10, 3.0e-10, 4.0e-10],
@@ -1506,7 +1623,7 @@ def test_cmaq_m8_compat_first_and_second_order_ad() -> None:
     t0 = jnp.asarray(298.0, dtype=jnp.float64)
 
     def obj_fn(wi, rh, temp):
-        res = isorropia_forward(wi, rh, temp, cmaq_m8_compat=True)
+        res = isorropia_forward(wi, rh, temp, cmaq_iso_compat=True)
         return (
             1.0e9 * res.aerliq[6]
             + 1.0e9 * res.aerliq[3]
@@ -1571,7 +1688,7 @@ def test_cmaq_m8_compat_first_and_second_order_ad() -> None:
     edge_t = jnp.full((4,), 298.0, dtype=jnp.float64)
 
     def batch_obj(wb, rb, tb):
-        out = isorropia_forward(wb, rb, tb, cmaq_m8_compat=True)
+        out = isorropia_forward(wb, rb, tb, cmaq_iso_compat=True)
         return jnp.sum(out.aerliq) + jnp.sum(out.gas) + jnp.sum(out.water)
 
     b_grad = jax.grad(batch_obj, argnums=(0, 1, 2))
@@ -1585,8 +1702,8 @@ def test_cmaq_m8_compat_first_and_second_order_ad() -> None:
         assert np.all(np.isfinite(np.asarray(arr)))
 
 
-def test_cmaq_m8_compat_volinorg_and_aero_3d_wiring() -> None:
-    """Verify ``cmaq_m8_compat`` flows cleanly through ``volinorg_step`` and ``aero_3d_step``."""
+def test_cmaq_iso_compat_volinorg_and_aero_3d_wiring() -> None:
+    """Verify ``cmaq_iso_compat`` flows cleanly through ``volinorg_step`` and ``aero_3d_step``."""
     from cmaq_jax.aero import aero_3d_step, build_aero_mech_map
     from cmaq_jax.aero_data import AeroState
     from cmaq_jax.box import CB6r5Model
@@ -1626,16 +1743,16 @@ def test_cmaq_m8_compat_volinorg_and_aero_3d_wiring() -> None:
 
     c_def, nr_def, a_def = aero_3d_step(
         amap, jnp.asarray(conc), jnp.asarray(nr_conc), aero0, temp, pres, h2o, 300.0,
-        volinorg_n_substeps=4, cmaq_m8_compat=False,
+        volinorg_n_substeps=4, cmaq_iso_compat=False,
     )
     c_m8, nr_m8, a_m8 = aero_3d_step(
         amap, jnp.asarray(conc), jnp.asarray(nr_conc), aero0, temp, pres, h2o, 300.0,
-        volinorg_n_substeps=4, cmaq_m8_compat=True,
+        volinorg_n_substeps=4, cmaq_iso_compat=True,
     )
     assert np.all(np.isfinite(np.asarray(a_m8.mass)))
     i_no3 = atab.species_index["ANO3"]
     i_cl = atab.species_index["ACL"]
-    # Marine M8 cell 0: cmaq_m8_compat=True yields higher fine NO3 and lower fine Cl
+    # Marine M8 cell 0: cmaq_iso_compat=True yields higher fine NO3 and lower fine Cl
     assert float(a_m8.mass[0, 0, 0, i_no3, 1]) > float(a_def.mass[0, 0, 0, i_no3, 1]) * 1.2
     assert float(a_m8.mass[0, 0, 0, i_cl, 1]) < float(a_def.mass[0, 0, 0, i_cl, 1]) * 0.6
     # Continental O7 cell 1: identical
