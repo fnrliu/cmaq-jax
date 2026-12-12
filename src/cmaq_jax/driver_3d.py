@@ -4178,6 +4178,7 @@ def _validate_checkpoint_meta(
     allow_mismatch: bool = False,
     label: str = "checkpoint",
     ignore_keys: Sequence[str] = (),
+    require_all_expected: bool = False,
 ) -> None:
     """Validate ``checkpoint_meta.json`` against ``expected_meta`` and ``n_hours``."""
     if not meta_path.is_file():
@@ -4195,7 +4196,10 @@ def _validate_checkpoint_meta(
         for key, cur_val in expected_meta.items():
             if key == "n_hours" or key in ignored:
                 continue
-            if key in existing and existing[key] != cur_val:
+            if key not in existing:
+                if require_all_expected:
+                    mismatches.append(f"{key}: missing in checkpoint (current={cur_val!r})")
+            elif existing[key] != cur_val:
                 mismatches.append(f"{key}: checkpoint={existing[key]!r} != current={cur_val!r}")
 
     if mismatches:
@@ -4370,7 +4374,22 @@ def run_hourly_adjoint(
             n_hours=n_h,
             allow_mismatch=allow_checkpoint_mismatch,
             label="reuse_forward_dir",
-            ignore_keys=("volinorg_stop_grad_coarse_rev",),
+            ignore_keys=(
+                "volinorg_stop_grad_coarse_rev",
+                "mode",
+                "objective",
+                "objective_species",
+                "receptor",
+                "vertical",
+                "objective_hours",
+                "ctrl_species",
+                "spatial_controls",
+                "emis_layer_mode",
+                "aero_emis_scale_moments",
+                "tangent_fingerprint",
+                "state0_tangent_fingerprint",
+            ),
+            require_all_expected=False,
         )
         missing_fwd = [
             str(reuse_path / f"fwd_state_h{h:04d}.npz")
@@ -4393,6 +4412,7 @@ def run_hourly_adjoint(
                 n_hours=n_h,
                 allow_mismatch=allow_checkpoint_mismatch,
                 label="checkpoint_dir",
+                require_all_expected=True,
             )
         else:
             if not resume:
@@ -4808,6 +4828,7 @@ def run_hourly_hvp(
                 n_hours=n_h,
                 allow_mismatch=allow_checkpoint_mismatch,
                 label="checkpoint_dir",
+                require_all_expected=True,
             )
         else:
             if not resume:

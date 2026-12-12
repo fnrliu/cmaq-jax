@@ -29,6 +29,7 @@ import argparse
 from datetime import datetime
 import json
 from pathlib import Path
+import re
 from typing import Sequence
 
 import numpy as np
@@ -158,16 +159,40 @@ def _find_daily_ref_files(ref_dir: Path, prefix: str, dates: Sequence[str]) -> l
     return found
 
 
+def _parse_hour_files(jax_dir: Path) -> tuple[list[Path], list[int]]:
+    """Parse and sort ``aconc_aelmo_hour_<H>.npz`` files by explicit integer hour index."""
+    raw_files = list(Path(jax_dir).glob("aconc_aelmo_hour_*.npz"))
+    if not raw_files:
+        raise FileNotFoundError(f"No aconc_aelmo_hour_*.npz files found in {jax_dir}")
+    indexed: dict[int, Path] = {}
+    for fp in raw_files:
+        m = re.fullmatch(r"aconc_aelmo_hour_(\d+)\.npz", fp.name)
+        if m is None:
+            raise ValueError(
+                f"Invalid hourly output filename {fp.name!r} in {jax_dir}: "
+                "expected 'aconc_aelmo_hour_<digits>.npz'."
+            )
+        h_idx = int(m.group(1))
+        if h_idx in indexed:
+            raise ValueError(
+                f"Duplicate hour index {h_idx} in {jax_dir}: {indexed[h_idx].name!r} and {fp.name!r}."
+            )
+        indexed[h_idx] = fp
+    sorted_hours = sorted(indexed)
+    return [indexed[h] for h in sorted_hours], sorted_hours
+
+
 def _concat_ref_var(
     paths: Sequence[Path],
     var_candidates: Sequence[str],
-    n_hours: int,
+    hour_indices: int | Sequence[int],
     *,
     layer: int | None = 0,
 ) -> tuple[str | None, np.ndarray | None]:
-    """Read and concatenate a variable across daily EPA IOAPI NetCDF files."""
+    """Read and concatenate a variable across daily EPA IOAPI NetCDF files at ``hour_indices``."""
     import netCDF4
 
+    idx = list(range(hour_indices)) if isinstance(hour_indices, int) else [int(h) for h in hour_indices]
     chunks: list[np.ndarray] = []
     chosen: str | None = None
     for p in paths:
@@ -184,14 +209,22 @@ def _concat_ref_var(
             chunks.append(raw)
     if not chunks:
         return None, None
-    out = np.concatenate(chunks, axis=0)[:n_hours]
+    combined = np.concatenate(chunks, axis=0)
+    if idx and (min(idx) < 0 or max(idx) >= combined.shape[0]):
+        raise IndexError(
+            f"Requested hour indices {idx} out of range for EPA reference variable {chosen!r} "
+            f"with {combined.shape[0]} available hour(s)."
+        )
+    out = combined[idx]
     return chosen, out
 
 
 def _load_surface_rho1(
-    bundle_dir: Path | None, n_hours: int, ny: int, nx: int
+    bundle_dir: Path | None, hour_indices: int | Sequence[int], ny: int, nx: int
 ) -> tuple[np.ndarray, str]:
     """Load hourly layer-1 air density ``(H, ny, nx)`` ``[kg m^-3]`` from bundle, or fallback ``1.18``."""
+    idx = list(range(hour_indices)) if isinstance(hour_indices, int) else [int(h) for h in hour_indices]
+    n_hours = len(idx)
     if bundle_dir is None:
         print(
             "WARNING: --bundle-dir was not provided; falling back to constant layer-1 air density "
@@ -202,7 +235,7 @@ def _load_surface_rho1(
     hourly_dir = Path(bundle_dir) / "hourly"
     out: list[np.ndarray] = []
     n_fallback = 0
-    for h in range(n_hours):
+    for h in idx:
         hp = hourly_dir / f"hour_{h:04d}.npz"
         if not hp.is_file():
             out.append(np.full((ny, nx), 1.18, dtype=np.float64))
@@ -218,7 +251,7 @@ def _load_surface_rho1(
         print(
             f"WARNING: --bundle-dir '{bundle_dir}' was missing 'airdens' for {n_fallback}/{n_hours} "
             f"hours under '{hourly_dir}'; fell back to constant rho1=1.18 kg/m^3 for gas DRYDEP "
-            f"conversion. Verify that '{hourly_dir}/hour_0000.npz' exists."
+            f"conversion. Verify that '{hourly_dir}/hour_{idx[0]:04d}.npz' exists."
         )
         source = (
             "constant_fallback_1.18"
@@ -392,10 +425,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
     save_resolved_config(out_dir, section="evaluate", args=args)
     dates = [d.strip() for d in args.dates.split(",") if d.strip()]
 
-    hour_files = sorted(Path(args.jax_dir).glob("aconc_aelmo_hour_*.npz"))
-    if not hour_files:
-        raise FileNotFoundError(f"No aconc_aelmo_hour_*.npz files found in {args.jax_dir}")
-
+    hour_files, hour_indices = _parse_hour_files(Path(args.jax_dir))
     n_hours = len(hour_files)
     bundle_mech = load_bundle_mech_name(args.bundle_dir) if args.bundle_dir is not None else None
     if args.mech is not None and bundle_mech is not None:
@@ -463,44 +493,58 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
 
             if "wdep" in d:
                 wd = np.asarray(d["wdep"], dtype=np.float64)
+                non_finite_count += int(np.size(wd) - np.count_nonzero(np.isfinite(wd)))
                 for s in _WETDEP_GAS_SPECIES:
                     if s in spc_map:
                         wdep_gas[s].append(wd[:, :, spc_map[s]])
             if "nr_wdep" in d:
                 nr_wd = np.asarray(d["nr_wdep"], dtype=np.float64)
+                non_finite_count += int(np.size(nr_wd) - np.count_nonzero(np.isfinite(nr_wd)))
                 for s in _WETDEP_NR_SPECIES:
                     if s in nr_map and s not in spc_map:
                         wdep_gas[s].append(nr_wd[:, :, nr_map[s]])
             if "aero_wdep_mass" in d:
                 awd = np.asarray(d["aero_wdep_mass"], dtype=np.float64)
+                non_finite_count += int(np.size(awd) - np.count_nonzero(np.isfinite(awd)))
                 for lbl, bulk, mode in _WETDEP_AERO_SPECIES:
                     if bulk in aero_idx:
                         wdep_aero[lbl].append(awd[:, :, aero_idx[bulk], mode])
             if "hp_wdep" in d:
                 # Raw [mm mol L^-1] matching EPA CCTM_WETDEP1 HPLUS (rescld.F / convcld_acm.F)
-                wdep_hplus.append(np.asarray(d["hp_wdep"], dtype=np.float64))
+                hp_arr = np.asarray(d["hp_wdep"], dtype=np.float64)
+                non_finite_count += int(np.size(hp_arr) - np.count_nonzero(np.isfinite(hp_arr)))
+                wdep_hplus.append(hp_arr)
 
             if "ddep" in d:
                 dd = np.asarray(d["ddep"], dtype=np.float64)
+                non_finite_count += int(np.size(dd) - np.count_nonzero(np.isfinite(dd)))
                 for s in _DRYDEP_GAS_SPECIES:
                     if s in spc_map:
                         ddep_gas_raw[s].append(dd[:, :, spc_map[s]])
             if "nr_ddep" in d:
                 nr_dd = np.asarray(d["nr_ddep"], dtype=np.float64)
+                non_finite_count += int(np.size(nr_dd) - np.count_nonzero(np.isfinite(nr_dd)))
                 for s in _DRYDEP_NR_SPECIES:
                     if s in nr_map and s not in spc_map:
                         ddep_gas_raw[s].append(nr_dd[:, :, nr_map[s]])
             if "aero_ddep_mass" in d:
                 add = np.asarray(d["aero_ddep_mass"], dtype=np.float64)
+                non_finite_count += int(np.size(add) - np.count_nonzero(np.isfinite(add)))
                 for lbl, bulk, mode in _DRYDEP_AERO_SPECIES:
                     if bulk in aero_idx:
                         ddep_aero_raw[lbl].append(add[:, :, aero_idx[bulk], mode] * _UG_M2_TO_KG_HA)
             if "nh3_bidi_emis" in d:
-                ddep_nh3_bidi_emis_raw.append(np.asarray(d["nh3_bidi_emis"], dtype=np.float64))
+                arr_be = np.asarray(d["nh3_bidi_emis"], dtype=np.float64)
+                non_finite_count += int(np.size(arr_be) - np.count_nonzero(np.isfinite(arr_be)))
+                ddep_nh3_bidi_emis_raw.append(arr_be)
             if "nh3_bidi_emis_ag" in d:
-                ddep_nh3_bidi_emis_ag_raw.append(np.asarray(d["nh3_bidi_emis_ag"], dtype=np.float64))
+                arr_ag = np.asarray(d["nh3_bidi_emis_ag"], dtype=np.float64)
+                non_finite_count += int(np.size(arr_ag) - np.count_nonzero(np.isfinite(arr_ag)))
+                ddep_nh3_bidi_emis_ag_raw.append(arr_ag)
             if "nh3_bidi_emis_bio" in d:
-                ddep_nh3_bidi_emis_bio_raw.append(np.asarray(d["nh3_bidi_emis_bio"], dtype=np.float64))
+                arr_bio = np.asarray(d["nh3_bidi_emis_bio"], dtype=np.float64)
+                non_finite_count += int(np.size(arr_bio) - np.count_nonzero(np.isfinite(arr_bio)))
+                ddep_nh3_bidi_emis_bio_raw.append(arr_bio)
 
     ref_dir = Path(args.ref_dir)
     aconc_files = _find_daily_ref_files(ref_dir, "CCTM_ACONC", dates)
@@ -516,6 +560,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         "bundle_dir": str(args.bundle_dir) if args.bundle_dir is not None else None,
         "drydep_rho1_source": None,
         "n_hours": n_hours,
+        "hours": hour_indices,
         "grid_2d": [ny, nx],
         "non_finite_count": non_finite_count,
         "surface_gas_ppb": {},
@@ -535,7 +580,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         jm = np.stack(gas_sfc[s], axis=0)
         if s in plot_jax:
             plot_jax[s] = jm
-        _, rm = _concat_ref_var(aconc_files, (s,), n_hours, layer=0)
+        _, rm = _concat_ref_var(aconc_files, (s,), hour_indices, layer=0)
         if rm is not None:
             rm_ppb = rm * 1.0e3
             if s in plot_refs:
@@ -552,7 +597,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         jm = np.stack(elmo_sfc[akey], axis=0)
         if disp == "PM25_TOT":
             plot_jax["PM25"] = jm
-        _, rm = _concat_ref_var(elmo_files, ref_cands, n_hours, layer=0)
+        _, rm = _concat_ref_var(elmo_files, ref_cands, hour_indices, layer=0)
         if rm is not None:
             if disp == "PM25_TOT":
                 plot_refs["PM25"] = rm
@@ -566,7 +611,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         if not wdep_gas[s]:
             continue
         jm_tot = np.sum(np.stack(wdep_gas[s], axis=0), axis=0)
-        _, rm = _concat_ref_var(wetdep_files, (s,), n_hours, layer=0)
+        _, rm = _concat_ref_var(wetdep_files, (s,), hour_indices, layer=0)
         if rm is not None:
             rm_tot = np.sum(rm, axis=0)
             m = compute_error_metrics(jm_tot, rm_tot)
@@ -576,7 +621,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         if not wdep_aero[lbl]:
             continue
         jm_tot = np.sum(np.stack(wdep_aero[lbl], axis=0), axis=0)
-        _, rm = _concat_ref_var(wetdep_files, (lbl,), n_hours, layer=0)
+        _, rm = _concat_ref_var(wetdep_files, (lbl,), hour_indices, layer=0)
         if rm is not None:
             rm_tot = np.sum(rm, axis=0)
             m = compute_error_metrics(jm_tot, rm_tot)
@@ -584,7 +629,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             wdep_rows.append((lbl, m))
     if wdep_hplus:
         jm_tot = np.sum(np.stack(wdep_hplus, axis=0), axis=0)
-        _, rm = _concat_ref_var(wetdep_files, ("HPLUS",), n_hours, layer=0)
+        _, rm = _concat_ref_var(wetdep_files, ("HPLUS",), hour_indices, layer=0)
         if rm is not None:
             rm_tot = np.sum(rm, axis=0)
             m = compute_error_metrics(jm_tot, rm_tot)
@@ -592,7 +637,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             wdep_rows.append(("HPLUS", m))
 
     # 4. Accumulated DRYDEP [kg ha^-1]
-    rho1, rho1_source = _load_surface_rho1(args.bundle_dir, n_hours, ny, nx)
+    rho1, rho1_source = _load_surface_rho1(args.bundle_dir, hour_indices, ny, nx)
     summary["drydep_rho1_source"] = rho1_source
     ddep_rows: list[tuple[str, dict[str, float]]] = []
     for s in dict.fromkeys((*_DRYDEP_GAS_SPECIES, *_DRYDEP_NR_SPECIES)):
@@ -602,7 +647,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         # Convert [ppmV * m] -> [kg ha^-1] via (MW / MWAIR) * rho1 * 1e-2
         jm_hr = np.stack(ddep_gas_raw[s], axis=0) * (mw_s / _MWAIR_G_MOL) * rho1 * 1.0e-2
         jm_tot = np.sum(jm_hr, axis=0)
-        _, rm = _concat_ref_var(drydep_files, (s,), n_hours, layer=0)
+        _, rm = _concat_ref_var(drydep_files, (s,), hour_indices, layer=0)
         if rm is not None:
             rm_tot = np.sum(rm, axis=0)
             m = compute_error_metrics(jm_tot, rm_tot)
@@ -613,7 +658,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         nh3_scale = (mw_nh3 / _MWAIR_G_MOL) * rho1 * 1.0e-2
         jm_emis_hr = np.stack(ddep_nh3_bidi_emis_raw, axis=0) * nh3_scale
         jm_emis_tot = np.sum(jm_emis_hr, axis=0)
-        _, rm_emis = _concat_ref_var(drydep_files, ("NH3_Emis",), n_hours, layer=0)
+        _, rm_emis = _concat_ref_var(drydep_files, ("NH3_Emis",), hour_indices, layer=0)
         if rm_emis is not None:
             m = compute_error_metrics(jm_emis_tot, np.sum(rm_emis, axis=0))
             summary["drydep_kg_ha"]["NH3_Emis"] = m  # type: ignore[index]
@@ -624,7 +669,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         ):
             if raw_list:
                 jm_comp_tot = np.sum(np.stack(raw_list, axis=0) * nh3_scale, axis=0)
-                _, rm_comp = _concat_ref_var(drydep_files, (disp_lbl,), n_hours, layer=0)
+                _, rm_comp = _concat_ref_var(drydep_files, (disp_lbl,), hour_indices, layer=0)
                 if rm_comp is not None:
                     m = compute_error_metrics(jm_comp_tot, np.sum(rm_comp, axis=0))
                     summary["drydep_kg_ha"][disp_lbl] = m  # type: ignore[index]
@@ -635,7 +680,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
                 axis=0,
             )
             jm_flux_tot = jm_nh3_dep - jm_emis_tot
-            _, rm_flux = _concat_ref_var(drydep_files, ("NH3_Flux",), n_hours, layer=0)
+            _, rm_flux = _concat_ref_var(drydep_files, ("NH3_Flux",), hour_indices, layer=0)
             if rm_flux is not None:
                 m = compute_error_metrics(jm_flux_tot, np.sum(rm_flux, axis=0))
                 summary["drydep_kg_ha"]["NH3_Flux"] = m  # type: ignore[index]
@@ -644,7 +689,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         if not ddep_aero_raw[lbl]:
             continue
         jm_tot = np.sum(np.stack(ddep_aero_raw[lbl], axis=0), axis=0)
-        _, rm = _concat_ref_var(drydep_files, (lbl,), n_hours, layer=0)
+        _, rm = _concat_ref_var(drydep_files, (lbl,), hour_indices, layer=0)
         if rm is not None:
             rm_tot = np.sum(rm, axis=0)
             m = compute_error_metrics(jm_tot, rm_tot)
@@ -724,10 +769,10 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             for s in ("O3", "NO2", "SO2", "HNO3", mech_spec.isop_species):
                 bkey = f"gas_{s}"
                 if bkey in bd and s in summary["surface_gas_ppb"]:  # type: ignore[operator]
-                    _, rm = _concat_ref_var(aconc_files, (s,), n_hours, layer=0)
+                    _, rm = _concat_ref_var(aconc_files, (s,), hour_indices, layer=0)
                     if rm is not None:
                         bm = compute_error_metrics(
-                            np.asarray(bd[bkey][: len(rm)], dtype=np.float64) * 1.0e3,
+                            np.asarray(bd[bkey][hour_indices], dtype=np.float64) * 1.0e3,
                             rm * 1.0e3,
                         )
                         cur = summary["surface_gas_ppb"][s]  # type: ignore[index]
@@ -739,10 +784,10 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
                         }
             for disp, akey, ref_cands in _SURFACE_ELMO_SPECIES[:8]:
                 if akey in bd and disp in summary["surface_elmo_ugm3"]:  # type: ignore[operator]
-                    _, rm = _concat_ref_var(elmo_files, ref_cands, n_hours, layer=0)
+                    _, rm = _concat_ref_var(elmo_files, ref_cands, hour_indices, layer=0)
                     if rm is not None:
                         bm = compute_error_metrics(
-                            np.asarray(bd[akey][: len(rm)], dtype=np.float64), rm
+                            np.asarray(bd[akey][hour_indices], dtype=np.float64), rm
                         )
                         cur = summary["surface_elmo_ugm3"][disp]  # type: ignore[index]
                         baseline_delta[disp] = {
@@ -776,7 +821,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
     if not args.no_plots:
         saved_plots = _save_diagnostic_plots(
             out_dir,
-            hours=np.arange(n_hours, dtype=np.float64),
+            hours=np.asarray(hour_indices, dtype=np.float64),
             jax_o3=plot_jax["O3"],
             ref_o3=plot_refs["O3"],
             jax_pm25=plot_jax["PM25"],

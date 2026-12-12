@@ -17,6 +17,7 @@ from __future__ import annotations
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+import json
 from pathlib import Path
 import re
 from typing import Callable, Mapping, Sequence
@@ -731,8 +732,9 @@ def save_init_state_bundle(
     *,
     aero_state: AeroState | None = None,
     dtype: np.dtype | type = np.float32,
+    metadata: Mapping[str, object] | None = None,
 ) -> Path:
-    """Save initial ``State3D`` (including optional ``aero`` and ``nr_conc``) to ``.npz``."""
+    """Save initial ``State3D`` (including optional ``aero``, ``nr_conc``, and optional metadata) to ``.npz``."""
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     payload: dict[str, np.ndarray] = {
@@ -773,8 +775,22 @@ def save_init_state_bundle(
         payload["abflux_nh3_bidi_emis_bio"] = np.asarray(
             state.abflux_state.nh3_bidi_emis_bio, dtype=dtype
         )
+    if metadata is not None:
+        payload["_meta_json"] = np.asarray(json.dumps(dict(metadata), sort_keys=True))
     np.savez(out_path, **payload)
     return out_path
+
+
+def load_init_state_metadata(path: str | Path) -> dict[str, object]:
+    """Load optional JSON metadata stored in an initial/restart state ``.npz`` bundle."""
+    with np.load(path) as data:
+        if "_meta_json" not in data:
+            return {}
+        raw = data["_meta_json"].item()
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8")
+        parsed = json.loads(str(raw))
+        return dict(parsed) if isinstance(parsed, dict) else {}
 
 
 def load_init_state_bundle(path: str | Path) -> tuple[State3D, AeroState | None]:
@@ -1420,13 +1436,49 @@ class HourlyBundleLoader:
         self.init_state, self.init_aero = load_init_state_bundle(
             self.bundle_dir / "init_state.npz"
         )
-        self.hourly_files = sorted((self.bundle_dir / "hourly").glob("hour_*.npz"))
+        raw_hourly_files = list((self.bundle_dir / "hourly").glob("hour_*.npz"))
+        indexed_files: dict[int, Path] = {}
+        for hp in raw_hourly_files:
+            m = re.fullmatch(r"hour_(\d+)\.npz", hp.name)
+            if m is None:
+                raise ValueError(
+                    f"Invalid hourly bundle filename {hp.name!r} in {self.bundle_dir / 'hourly'}: "
+                    "expected 'hour_<digits>.npz'."
+                )
+            h_idx = int(m.group(1))
+            if h_idx in indexed_files:
+                raise ValueError(
+                    f"Duplicate hourly bundle index {h_idx} in {self.bundle_dir / 'hourly'}: "
+                    f"{indexed_files[h_idx].name!r} and {hp.name!r}."
+                )
+            indexed_files[h_idx] = hp
+        sorted_indices = sorted(indexed_files)
+        expected_indices = list(range(len(sorted_indices)))
+        if sorted_indices != expected_indices:
+            raise ValueError(
+                f"Non-contiguous hourly bundle indices in {self.bundle_dir / 'hourly'}: "
+                f"found {sorted_indices}, expected contiguous 0..{len(sorted_indices) - 1}."
+            )
+        self.hourly_files = [indexed_files[i] for i in sorted_indices]
         self._seawater = self.static_extras.get("seawater")
 
-        # Scan hourly emis_vals headers once to enforce uniform desid_lays for 4D bundles
+        # Scan hourly headers once to enforce uniform desid_lays and grid/species consistency
+        expected_shape_3d = tuple(int(v) for v in self.init_state.conc.shape[:3])
         max_lays = 0
         for hp in self.hourly_files:
             with np.load(hp) as d:
+                if "temp" in d and tuple(int(v) for v in d["temp"].shape) != expected_shape_3d:
+                    raise ValueError(
+                        f"Grid shape mismatch in {hp}: temp.shape={d['temp'].shape} != "
+                        f"init_state shape {expected_shape_3d}."
+                    )
+                if "emis_idx" in d:
+                    eidx = np.asarray(d["emis_idx"])
+                    if eidx.size > 0 and (int(np.min(eidx)) < 0 or int(np.max(eidx)) >= self.n_spc):
+                        raise ValueError(
+                            f"Emission species index out of range [0, {self.n_spc}) in {hp}: "
+                            f"min={int(np.min(eidx))}, max={int(np.max(eidx))}."
+                        )
                 ev = d["emis_vals"]
                 if ev.ndim == 4:
                     max_lays = max(max_lays, int(ev.shape[0]))

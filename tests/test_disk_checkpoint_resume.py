@@ -732,3 +732,237 @@ def test_cli_checkpoint_and_aqchem_smooth_ph_parser_flags() -> None:
     assert args_explicit.reverse_checkpoint_every == 4
     assert args_explicit.resume is True
     assert args_explicit.allow_checkpoint_mismatch is True
+
+
+def test_resume_rejects_missing_or_changed_experiment_metadata(tmp_path: Path) -> None:
+    """Resume must reject missing or modified experiment identity keys, while forward reuse ignores reverse-only keys."""
+    n_hours = 2
+    (
+        state0,
+        state0_dot,
+        hour_inputs,
+        hour_tangents,
+        hour_statics,
+        hour_weights,
+        hour_step_fn,
+        hour_loss_fn,
+        terminal_loss_fn,
+    ) = _make_synthetic_problem(n_hours=n_hours)
+
+    ckpt_dir = tmp_path / "adj_meta_strict"
+    base_meta = {
+        "mech": "cb6r5_ae7_aq",
+        "mode": "adjoint",
+        "objective": "o3_mean",
+        "ctrl_species": ["NO", "NO2"],
+        "state0_fingerprint": "aaa",
+    }
+    run_hourly_adjoint(
+        hour_step_fn,
+        state0,
+        hour_inputs,
+        n_hours,
+        hour_static=hour_statics,
+        hour_loss_fn=hour_loss_fn,
+        hour_loss_aux=hour_weights,
+        terminal_loss_fn=terminal_loss_fn,
+        checkpoint_dir=ckpt_dir,
+        checkpoint_meta=base_meta,
+    )
+
+    # Missing key in existing checkpoint_meta.json must fail on resume
+    with pytest.raises(ValueError, match="missing in checkpoint"):
+        run_hourly_adjoint(
+            hour_step_fn,
+            state0,
+            hour_inputs,
+            n_hours,
+            hour_static=hour_statics,
+            hour_loss_fn=hour_loss_fn,
+            hour_loss_aux=hour_weights,
+            terminal_loss_fn=terminal_loss_fn,
+            checkpoint_dir=ckpt_dir,
+            resume=True,
+            checkpoint_meta={**base_meta, "receptor": {"name": "atlanta"}},
+        )
+
+    # Changed objective must fail on resume
+    with pytest.raises(ValueError, match="objective"):
+        run_hourly_adjoint(
+            hour_step_fn,
+            state0,
+            hour_inputs,
+            n_hours,
+            hour_static=hour_statics,
+            hour_loss_fn=hour_loss_fn,
+            hour_loss_aux=hour_weights,
+            terminal_loss_fn=terminal_loss_fn,
+            checkpoint_dir=ckpt_dir,
+            resume=True,
+            checkpoint_meta={**base_meta, "objective": "pm25_mean"},
+        )
+
+    # Forward-state reuse ignores reverse-only keys (e.g., objective/receptor/ctrl_species)
+    reused = run_hourly_adjoint(
+        hour_step_fn,
+        state0,
+        hour_inputs,
+        n_hours,
+        hour_static=hour_statics,
+        hour_loss_fn=hour_loss_fn,
+        hour_loss_aux=hour_weights,
+        terminal_loss_fn=terminal_loss_fn,
+        reuse_forward_dir=ckpt_dir,
+        checkpoint_meta={
+            "mech": "cb6r5_ae7_aq",
+            "state0_fingerprint": "aaa",
+            "mode": "adjoint",
+            "objective": "pm25_mean",
+            "receptor": {"name": "atlanta"},
+            "ctrl_species": ["SO2"],
+        },
+    )
+    assert np.isfinite(float(reused.loss))
+
+    # HVP resume rejects changed tangent_fingerprint
+    hvp_dir = tmp_path / "hvp_meta_strict"
+    hvp_meta = {
+        "mech": "cb6r5_ae7_aq",
+        "mode": "hvp",
+        "tangent_fingerprint": "fp_v1",
+        "state0_tangent_fingerprint": "s0_v1",
+    }
+    run_hourly_hvp(
+        hour_step_fn,
+        state0,
+        state0_dot,
+        hour_inputs,
+        hour_tangents,
+        n_hours,
+        hour_static=hour_statics,
+        hour_loss_fn=hour_loss_fn,
+        hour_loss_aux=hour_weights,
+        terminal_loss_fn=terminal_loss_fn,
+        checkpoint_dir=hvp_dir,
+        checkpoint_meta=hvp_meta,
+    )
+    with pytest.raises(ValueError, match="tangent_fingerprint"):
+        run_hourly_hvp(
+            hour_step_fn,
+            state0,
+            state0_dot,
+            hour_inputs,
+            hour_tangents,
+            n_hours,
+            hour_static=hour_statics,
+            hour_loss_fn=hour_loss_fn,
+            hour_loss_aux=hour_weights,
+            terminal_loss_fn=terminal_loss_fn,
+            checkpoint_dir=hvp_dir,
+            resume=True,
+            checkpoint_meta={**hvp_meta, "tangent_fingerprint": "fp_v2"},
+        )
+
+
+def test_init_state_metadata_roundtrip_and_legacy_compat(tmp_path: Path) -> None:
+    """`save_init_state_bundle` stores optional JSON metadata; legacy files without it return `{}`."""
+    from cmaq_jax.io_cmaq import load_init_state_metadata, save_init_state_bundle
+
+    st = State3D(
+        conc=jnp.ones((2, 2, 2, 3), dtype=jnp.float64),
+        ddep=jnp.zeros((2, 2, 3), dtype=jnp.float64),
+        xy_first=jnp.asarray(True),
+    )
+    meta_file = tmp_path / "restart_hour_0015.npz"
+    save_init_state_bundle(
+        meta_file,
+        st,
+        dtype=np.float64,
+        metadata={"restart_hour": 15, "mech": "cb6r5_ae7_aq", "grid_shape": [2, 2, 2]},
+    )
+    loaded_meta = load_init_state_metadata(meta_file)
+    assert loaded_meta == {"restart_hour": 15, "mech": "cb6r5_ae7_aq", "grid_shape": [2, 2, 2]}
+
+    legacy_file = tmp_path / "legacy_init.npz"
+    save_init_state_bundle(legacy_file, st, dtype=np.float32)
+    assert load_init_state_metadata(legacy_file) == {}
+
+
+def test_hourly_bundle_loader_enforces_contiguous_hours(tmp_path: Path) -> None:
+    """`HourlyBundleLoader` rejects non-contiguous hour indices (e.g. hour_0000 + hour_0017)."""
+    from cmaq_jax.driver_3d import Grid3D
+    from cmaq_jax.io_cmaq import HourlyBundleLoader, save_grid_bundle, save_init_state_bundle
+
+    bdir = tmp_path / "bundle_bad_hours"
+    (bdir / "hourly").mkdir(parents=True)
+    nz, ny, nx, n_spc = 2, 2, 2, 3
+    grid = Grid3D(
+        dx1=12000.0,
+        dx2=12000.0,
+        x3face=jnp.linspace(1.0, 0.0, nz + 1, dtype=jnp.float64),
+        msfd2=jnp.ones((ny, nx), dtype=jnp.float64),
+    )
+    st = State3D(
+        conc=jnp.ones((nz, ny, nx, n_spc), dtype=jnp.float64),
+        ddep=jnp.zeros((ny, nx, n_spc), dtype=jnp.float64),
+        xy_first=jnp.asarray(True),
+    )
+    save_grid_bundle(bdir / "grid.npz", grid)
+    save_init_state_bundle(bdir / "init_state.npz", st)
+
+    for h in (0, 17):
+        np.savez(
+            bdir / "hourly" / f"hour_{h:04d}.npz",
+            temp=np.full((nz, ny, nx), 298.15, dtype=np.float32),
+            emis_idx=np.array([0], dtype=np.int32),
+            emis_vals=np.zeros((ny, nx, 1), dtype=np.float32),
+        )
+
+    with pytest.raises(ValueError, match="Non-contiguous hourly bundle indices"):
+        HourlyBundleLoader(bdir, n_spc=n_spc, prefetch=False)
+
+
+def test_evaluate_12se1_explicit_hour_indices_and_deposition_nan_count(tmp_path: Path) -> None:
+    """`evaluate_12se1` parses explicit hour indices and counts NaNs in deposition arrays."""
+    import importlib.util
+
+    eval_path = Path(__file__).resolve().parents[1] / "scripts" / "evaluate_12se1.py"
+    spec = importlib.util.spec_from_file_location("evaluate_12se1_test_mod", eval_path)
+    assert spec is not None and spec.loader is not None
+    eval_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(eval_mod)
+
+    jax_dir = tmp_path / "jax_out"
+    jax_dir.mkdir()
+    for h in (15, 16):
+        ddep = np.zeros((2, 2, 2), dtype=np.float64)
+        if h == 16:
+            ddep[0, 0, 0] = np.nan
+        np.savez(
+            jax_dir / f"aconc_aelmo_hour_{h:04d}.npz",
+            gas_species=np.array(["O3", "NO2"]),
+            gas_aconc=np.full((1, 2, 2, 2), 0.04, dtype=np.float64),
+            ddep=ddep,
+        )
+
+    files, hours = eval_mod._parse_hour_files(jax_dir)
+    assert hours == [15, 16]
+    assert [f.name for f in files] == ["aconc_aelmo_hour_0015.npz", "aconc_aelmo_hour_0016.npz"]
+
+    ref_dir = tmp_path / "empty_ref"
+    ref_dir.mkdir()
+    out_dir = tmp_path / "eval_out"
+    summary = eval_mod.main(
+        [
+            "--jax-dir",
+            str(jax_dir),
+            "--ref-dir",
+            str(ref_dir),
+            "--output-dir",
+            str(out_dir),
+            "--no-plots",
+        ]
+    )
+    assert summary["hours"] == [15, 16]
+    assert summary["non_finite_count"] == 1
+

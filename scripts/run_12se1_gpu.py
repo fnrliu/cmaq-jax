@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 import json
 from pathlib import Path
 import time
@@ -56,6 +57,7 @@ from cmaq_jax.io_cmaq import (
     HourlyBundleLoader,
     load_bundle_mech_name,
     load_init_state_bundle,
+    load_init_state_metadata,
     save_init_state_bundle,
 )
 from cmaq_jax.mechanisms import (
@@ -66,6 +68,50 @@ from cmaq_jax.mechanisms import (
 )
 from cmaq_jax.phot_data import load_csqy_data, load_optics_data
 from cmaq_jax.solvers.ros3 import ROS3Config
+
+
+def _fingerprint_arrays(arrays: Sequence[object]) -> str:
+    """Return a deterministic SHA-256 hex digest over a sequence of array-like leaves."""
+    h = hashlib.sha256()
+    for arr in arrays:
+        if arr is None:
+            h.update(b"<None>")
+            continue
+        np_arr = np.ascontiguousarray(np.asarray(arr))
+        h.update(str(np_arr.dtype).encode("utf-8"))
+        h.update(repr(np_arr.shape).encode("utf-8"))
+        h.update(np_arr.tobytes())
+    return h.hexdigest()
+
+
+def _fingerprint_state3d(state: State3D) -> str:
+    """Return a deterministic SHA-256 hex digest for a ``State3D`` pytree."""
+    leaves = jax.tree_util.tree_leaves(state)
+    return _fingerprint_arrays(leaves)
+
+
+def _fingerprint_bundle(bundle_dir: str | Path) -> str:
+    """Return a fast, content-sensitive SHA-256 fingerprint for a preprocessed bundle."""
+    bdir = Path(bundle_dir)
+    h = hashlib.sha256()
+    for rel in ("grid.npz", "init_state.npz"):
+        p = bdir / rel
+        h.update(rel.encode("utf-8"))
+        if p.is_file():
+            h.update(p.read_bytes())
+    hourly_dir = bdir / "hourly"
+    if hourly_dir.is_dir():
+        for hp in sorted(hourly_dir.glob("hour_*.npz")):
+            st = hp.stat()
+            h.update(hp.name.encode("utf-8"))
+            h.update(str(st.st_size).encode("utf-8"))
+            with hp.open("rb") as f:
+                head = f.read(65536)
+                h.update(head)
+                if st.st_size > 65536:
+                    f.seek(max(0, st.st_size - 65536))
+                    h.update(f.read(65536))
+    return h.hexdigest()
 
 
 def _peak_vram_gb() -> float | None:
@@ -1024,12 +1070,53 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             "for a physically matched trajectory.",
             flush=True,
         )
+    bundle_fp = _fingerprint_bundle(args.bundle_dir)
     if args.resume_from is not None:
+        restart_meta = load_init_state_metadata(args.resume_from)
+        if restart_meta:
+            rm_mismatches: list[str] = []
+            if "restart_hour" in restart_meta and int(restart_meta["restart_hour"]) != int(args.start_hour):
+                rm_mismatches.append(
+                    f"restart_hour: file={restart_meta['restart_hour']!r} != --start-hour={args.start_hour!r}"
+                )
+            if "mech" in restart_meta and str(restart_meta["mech"]) != mech_spec.name:
+                rm_mismatches.append(
+                    f"mech: file={restart_meta['mech']!r} != current={mech_spec.name!r}"
+                )
+            expected_grid = [int(v) for v in loader.init_state.conc.shape[:3]]
+            if "grid_shape" in restart_meta and list(restart_meta["grid_shape"]) != expected_grid:
+                rm_mismatches.append(
+                    f"grid_shape: file={restart_meta['grid_shape']!r} != current={expected_grid!r}"
+                )
+            if "bundle_fingerprint" in restart_meta and str(restart_meta["bundle_fingerprint"]) != bundle_fp:
+                rm_mismatches.append(
+                    "bundle_fingerprint: restart file was generated from a different input bundle"
+                )
+            if rm_mismatches:
+                msg = (
+                    f"--resume-from={args.resume_from} metadata mismatch: "
+                    + "; ".join(rm_mismatches)
+                )
+                if args.allow_checkpoint_mismatch:
+                    print(f"WARNING: {msg} (continuing due to --allow-checkpoint-mismatch)", flush=True)
+                else:
+                    raise ValueError(msg + ". Pass --allow-checkpoint-mismatch to override.")
         state0, _ = load_init_state_bundle(args.resume_from)
     else:
         state0 = loader.init_state
     if args.disable_aero:
         state0 = dataclasses.replace(state0, aero=None, nr_conc=None, aero_ddep=None, nr_ddep=None)
+    state0_fp = _fingerprint_state3d(state0)
+
+    hour_duration_s = float(args.dt_sec) * int(args.steps_per_hour)
+    hour_duration_mismatch = abs(hour_duration_s - 3600.0) > 1e-6
+    if hour_duration_mismatch:
+        print(
+            f"WARNING: dt_sec * steps_per_hour = {args.dt_sec} * {args.steps_per_hour} = "
+            f"{hour_duration_s:.3f}s != 3600s; simulated duration per hour differs from "
+            "hourly forcing interpolation and output hour labels.",
+            flush=True,
+        )
 
     n_avail = len(loader)
     if args.start_hour < 0 or args.start_hour >= n_avail:
@@ -1157,6 +1244,21 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         "phot_use_acm_cloud": bool(phot_use_acm_cloud),
         "enable_online_aero_depv": bool(online_aero_depv_enabled),
         "enable_abflux": bool(abflux_enabled),
+        "rtol": float(args.rtol),
+        "atol": float(args.atol),
+        "ros3_max_steps": int(args.ros3_max_steps),
+        "vdiff_max_substeps": int(args.vdiff_max_substeps),
+        "hadv_max_substeps": int(args.hadv_max_substeps),
+        "hdiff_max_substeps": int(args.hdiff_max_substeps),
+        "grav_setl_max_substeps": int(args.grav_setl_max_substeps),
+        "vdiff_n_substeps": args.vdiff_n_substeps,
+        "hadv_n_substeps": args.hadv_n_substeps,
+        "hdiff_n_substeps": args.hdiff_n_substeps,
+        "grav_setl_n_substeps": args.grav_setl_n_substeps,
+        "volinorg_n_substeps": int(args.volinorg_n_substeps),
+        "aqchem_max_substeps": int(args.aqchem_max_substeps),
+        "state0_fingerprint": state0_fp,
+        "bundle_fingerprint": bundle_fp,
     }
 
     def _strip_disabled_met(m: Met3D) -> Met3D:
@@ -1261,6 +1363,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         "ic_start_hour_mismatch": ic_start_hour_mismatch,
         "dt_sec": args.dt_sec,
         "steps_per_hour": args.steps_per_hour,
+        "hour_duration_s": hour_duration_s,
+        "hour_duration_mismatch": hour_duration_mismatch,
         "grav_setl_enabled": grav_setl_enabled,
         "cldproc_enabled": cldproc_enabled,
         "phot_cloud_optics_enabled": phot_cloud_optics_enabled,
@@ -1394,7 +1498,17 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
                 or (done_hours == n_hours)
             ):
                 ckpt_path = out_dir / f"restart_hour_{h + 1:04d}.npz"
-                save_init_state_bundle(ckpt_path, state, dtype=np.float64)
+                save_init_state_bundle(
+                    ckpt_path,
+                    state,
+                    dtype=np.float64,
+                    metadata={
+                        "restart_hour": int(h + 1),
+                        "mech": mech_spec.name,
+                        "grid_shape": [nz, ny, nx],
+                        "bundle_fingerprint": bundle_fp,
+                    },
+                )
                 print(f"  -> Saved float64 restart checkpoint: {ckpt_path}", flush=True)
 
             met_curr = met_next
@@ -1653,6 +1767,20 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             "aero_emis_scale_moments": bool(args.aero_emis_scale_moments),
         }
     )
+    ckpt_meta.update(
+        {
+            "mode": str(args.mode),
+            "objective": args.objective,
+            "objective_species": list(obj_species_names) if obj_species_names else None,
+            "receptor": receptor_meta,
+            "vertical": vertical_meta,
+            "objective_hours": list(active_obj_hours),
+            "ctrl_species": list(ctrl_names),
+            "spatial_controls": bool(args.spatial_controls),
+            "emis_layer_mode": args.emis_layer_mode,
+            "aero_emis_scale_moments": bool(args.aero_emis_scale_moments),
+        }
+    )
 
     if args.mode == "adjoint":
         hour_controls = [jnp.ones(ctrl_shape, dtype=jnp.float64) for _ in range(n_hours)]
@@ -1849,6 +1977,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
                 if args.state0_tangent is not None
                 else zero_state_typed
             )
+            ckpt_meta["tangent_fingerprint"] = _fingerprint_arrays(hour_tangents_jnp)
+            ckpt_meta["state0_tangent_fingerprint"] = _fingerprint_state3d(init_state_dot)
             hour_controls = [jnp.ones(ctrl_shape, dtype=jnp.float64) for _ in range(n_hours)]
             res = run_hourly_hvp(
                 _hour_step_ctrl,
