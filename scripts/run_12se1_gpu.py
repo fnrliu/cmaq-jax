@@ -1255,7 +1255,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         "hadv_n_substeps": args.hadv_n_substeps,
         "hdiff_n_substeps": args.hdiff_n_substeps,
         "grav_setl_n_substeps": args.grav_setl_n_substeps,
-        "volinorg_n_substeps": int(args.volinorg_n_substeps),
+        "volinorg_n_substeps": (
+            None if args.volinorg_n_substeps is None else int(args.volinorg_n_substeps)
+        ),
         "aqchem_max_substeps": int(args.aqchem_max_substeps),
         "state0_fingerprint": state0_fp,
         "bundle_fingerprint": bundle_fp,
@@ -1774,6 +1776,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             "objective_species": list(obj_species_names) if obj_species_names else None,
             "receptor": receptor_meta,
             "vertical": vertical_meta,
+            "vertical_weights_fingerprint": _fingerprint_arrays([vertical_weights_np]),
             "objective_hours": list(active_obj_hours),
             "ctrl_species": list(ctrl_names),
             "spatial_controls": bool(args.spatial_controls),

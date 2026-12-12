@@ -4179,9 +4179,19 @@ def _validate_checkpoint_meta(
     label: str = "checkpoint",
     ignore_keys: Sequence[str] = (),
     require_all_expected: bool = False,
+    require_meta_file: bool = False,
 ) -> None:
     """Validate ``checkpoint_meta.json`` against ``expected_meta`` and ``n_hours``."""
     if not meta_path.is_file():
+        if require_meta_file:
+            msg = (
+                f"Missing checkpoint metadata file {meta_path} ({label}); "
+                "cannot verify checkpoint compatibility."
+            )
+            if allow_mismatch:
+                warnings.warn(msg, UserWarning, stacklevel=3)
+            else:
+                raise ValueError(msg)
         return
     existing = json.loads(meta_path.read_text(encoding="utf-8"))
     if not isinstance(existing, dict):
@@ -4213,12 +4223,8 @@ def _validate_checkpoint_meta(
             raise ValueError(msg)
 
 
-def _cleanup_stale_checkpoint_files(
-    ckpt_dir: Path,
-    *,
-    include_forward: bool,
-) -> None:
-    """Remove stale checkpoint ``.npz`` files before starting a fresh (non-resumed) run."""
+def _checkpoint_file_patterns(*, include_forward: bool) -> list[str]:
+    """Glob patterns for hourly forward/reverse checkpoint ``.npz`` artifacts."""
     patterns = [
         "rev_state_bar_h*.npz",
         "rev_state_bar_dot_h*.npz",
@@ -4227,7 +4233,28 @@ def _cleanup_stale_checkpoint_files(
     ]
     if include_forward:
         patterns.extend(["fwd_state_h*.npz", "fwd_state_dot_h*.npz"])
-    for pat in patterns:
+    return patterns
+
+
+def _has_existing_checkpoint_files(
+    ckpt_dir: Path,
+    *,
+    include_forward: bool,
+) -> bool:
+    """Return True if ``ckpt_dir`` contains any existing checkpoint ``.npz`` files."""
+    return any(
+        any(ckpt_dir.glob(pat))
+        for pat in _checkpoint_file_patterns(include_forward=include_forward)
+    )
+
+
+def _cleanup_stale_checkpoint_files(
+    ckpt_dir: Path,
+    *,
+    include_forward: bool,
+) -> None:
+    """Remove stale checkpoint ``.npz`` files before starting a fresh (non-resumed) run."""
+    for pat in _checkpoint_file_patterns(include_forward=include_forward):
         for p in ckpt_dir.glob(pat):
             try:
                 p.unlink()
@@ -4381,6 +4408,7 @@ def run_hourly_adjoint(
                 "objective_species",
                 "receptor",
                 "vertical",
+                "vertical_weights_fingerprint",
                 "objective_hours",
                 "ctrl_species",
                 "spatial_controls",
@@ -4390,6 +4418,7 @@ def run_hourly_adjoint(
                 "state0_tangent_fingerprint",
             ),
             require_all_expected=False,
+            require_meta_file=True,
         )
         missing_fwd = [
             str(reuse_path / f"fwd_state_h{h:04d}.npz")
@@ -4413,7 +4442,21 @@ def run_hourly_adjoint(
                 allow_mismatch=allow_checkpoint_mismatch,
                 label="checkpoint_dir",
                 require_all_expected=True,
+                require_meta_file=True,
             )
+        elif resume and _has_existing_checkpoint_files(
+            ckpt_path, include_forward=(reuse_path is None)
+        ):
+            _validate_checkpoint_meta(
+                ckpt_meta_file,
+                meta_payload,
+                n_hours=n_h,
+                allow_mismatch=allow_checkpoint_mismatch,
+                label="checkpoint_dir",
+                require_all_expected=True,
+                require_meta_file=True,
+            )
+            _atomic_write_json(ckpt_meta_file, meta_payload)
         else:
             if not resume:
                 _cleanup_stale_checkpoint_files(
@@ -4829,7 +4872,19 @@ def run_hourly_hvp(
                 allow_mismatch=allow_checkpoint_mismatch,
                 label="checkpoint_dir",
                 require_all_expected=True,
+                require_meta_file=True,
             )
+        elif resume and _has_existing_checkpoint_files(ckpt_path, include_forward=True):
+            _validate_checkpoint_meta(
+                ckpt_meta_file,
+                meta_payload,
+                n_hours=n_h,
+                allow_mismatch=allow_checkpoint_mismatch,
+                label="checkpoint_dir",
+                require_all_expected=True,
+                require_meta_file=True,
+            )
+            _atomic_write_json(ckpt_meta_file, meta_payload)
         else:
             if not resume:
                 _cleanup_stale_checkpoint_files(ckpt_path, include_forward=True)

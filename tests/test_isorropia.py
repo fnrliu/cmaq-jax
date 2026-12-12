@@ -1712,7 +1712,7 @@ def test_cmaq_iso_compat_volinorg_and_aero_3d_wiring() -> None:
     amap = build_aero_mech_map(mech)
     atab = amap.aero_table
 
-    nz, ny, nx = 1, 1, 2
+    nz, ny, nx = 1, 1, 3
     n_spc = len(mech.species)
     n_nr = len(amap.nr_names)
     conc = np.zeros((nz, ny, nx, n_spc), dtype=np.float64)
@@ -1720,7 +1720,8 @@ def test_cmaq_iso_compat_volinorg_and_aero_3d_wiring() -> None:
     mass = np.zeros((nz, ny, nx, atab.n_aerospc, 3), dtype=np.float64)
 
     # Cell 0: Marine M8 (Na-rich, SO4-poor, HNO3 + HCl present) -> should lock more NO3- & displace Cl-
-    # Cell 1: Continental O7 (SO4 + NH4 dominated) -> should be unchanged
+    # Cell 1: Continental O7 (SO4 + NH4 dominated, zero coarse) -> should be unchanged
+    # Cell 2: Sulfate-poor coarse sea-salt + HNO3/HCl -> tests coarse-mode reverse CALCACT1 wiring
     mass[0, 0, 0, atab.species_index["ANA"], 1] = 0.28   # ug/m3 (~1.22e-8 mol/m3)
     mass[0, 0, 0, atab.species_index["ASO4"], 1] = 0.19  # ug/m3 (~2.0e-9 mol/m3)
     mass[0, 0, 0, atab.species_index["ACL"], 1] = 0.42   # ug/m3 (~1.18e-8 mol/m3)
@@ -1733,6 +1734,17 @@ def test_cmaq_iso_compat_volinorg_and_aero_3d_wiring() -> None:
     mass[0, 0, 1, atab.species_index["ANO3"], 1] = 0.8
     conc[0, 0, 1, mech.species.index("HNO3")] = 3.0e-4
     nr_conc[0, 0, 1, amap.nr_names.index("NH3")] = 2.0e-3
+
+    mass[0, 0, 2, atab.species_index["ASEACAT"], 2] = 4.0
+    mass[0, 0, 2, atab.species_index["ACL"], 2] = 5.0
+    mass[0, 0, 2, atab.species_index["ASO4"], 2] = 0.5
+    mass[0, 0, 2, atab.species_index["ANO3"], 2] = 1.5
+    mass[0, 0, 2, atab.species_index["ANH4"], 2] = 0.05
+    mass[0, 0, 2, atab.species_index["ASO4"], 1] = 2.0
+    mass[0, 0, 2, atab.species_index["ANH4"], 1] = 0.8
+    conc[0, 0, 2, mech.species.index("HNO3")] = 5.0e-4
+    conc[0, 0, 2, mech.species.index("HCL")] = 2.0e-4
+    nr_conc[0, 0, 2, amap.nr_names.index("NH3")] = 1.0e-3
 
     num = np.broadcast_to(np.array([1.0e9, 1.5e9, 1.0e6]), (nz, ny, nx, 3)).copy()
     srf = np.broadcast_to(np.array([5.0e-6, 1.2e-4, 2.0e-5]), (nz, ny, nx, 3)).copy()
@@ -1759,3 +1771,8 @@ def test_cmaq_iso_compat_volinorg_and_aero_3d_wiring() -> None:
     np.testing.assert_allclose(
         np.asarray(a_m8.mass[0, 0, 1]), np.asarray(a_def.mass[0, 0, 1]), rtol=1e-12, atol=1e-15
     )
+    # Coarse sea-salt cell 2: cmaq_iso_compat=True suppresses coarse HCl/HNO3 vapor pressure (CALCACT1),
+    # retaining more coarse ACL/ANO3 and leaving lower gas HCL than exact CALCACT4.
+    i_hcl_gas = mech.species.index("HCL")
+    assert float(a_m8.mass[0, 0, 2, i_cl, 2]) > float(a_def.mass[0, 0, 2, i_cl, 2])
+    assert float(c_m8[0, 0, 2, i_hcl_gas]) < float(c_def[0, 0, 2, i_hcl_gas])

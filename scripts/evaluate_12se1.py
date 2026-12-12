@@ -464,6 +464,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
     ny = nx = 0
     for hf in hour_files:
         with np.load(hf) as d:
+            for k in d.files:
+                arr_k = np.asarray(d[k])
+                if np.issubdtype(arr_k.dtype, np.number):
+                    non_finite_count += int(arr_k.size - np.count_nonzero(np.isfinite(arr_k)))
+
             spcs = [str(s).upper() for s in d["gas_species"]]
             spc_map = {s: i for i, s in enumerate(spcs)}
             nr_map = (
@@ -473,14 +478,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             )
             ga = np.asarray(d["gas_aconc"], dtype=np.float64)
             ny, nx = int(ga.shape[1]), int(ga.shape[2])
-            non_finite_count += int(np.size(ga) - np.count_nonzero(np.isfinite(ga)))
 
             for s in _SURFACE_GAS_SPECIES:
                 if s in spc_map:
                     gas_sfc[s].append(ga[0, :, :, spc_map[s]] * 1.0e3)  # [ppbV]
             if "nr_aconc" in d:
                 nra = np.asarray(d["nr_aconc"], dtype=np.float64)
-                non_finite_count += int(np.size(nra) - np.count_nonzero(np.isfinite(nra)))
                 for s in _SURFACE_NR_SPECIES:
                     if s in nr_map and s not in spc_map:
                         gas_sfc[s].append(nra[0, :, :, nr_map[s]] * 1.0e3)  # [ppbV]
@@ -488,63 +491,48 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             for _, akey, _ in _SURFACE_ELMO_SPECIES:
                 if akey in d:
                     arr = np.asarray(d[akey], dtype=np.float64)
-                    non_finite_count += int(np.size(arr) - np.count_nonzero(np.isfinite(arr)))
                     elmo_sfc[akey].append(arr[0] if arr.ndim == 3 else arr)
 
             if "wdep" in d:
                 wd = np.asarray(d["wdep"], dtype=np.float64)
-                non_finite_count += int(np.size(wd) - np.count_nonzero(np.isfinite(wd)))
                 for s in _WETDEP_GAS_SPECIES:
                     if s in spc_map:
                         wdep_gas[s].append(wd[:, :, spc_map[s]])
             if "nr_wdep" in d:
                 nr_wd = np.asarray(d["nr_wdep"], dtype=np.float64)
-                non_finite_count += int(np.size(nr_wd) - np.count_nonzero(np.isfinite(nr_wd)))
                 for s in _WETDEP_NR_SPECIES:
                     if s in nr_map and s not in spc_map:
                         wdep_gas[s].append(nr_wd[:, :, nr_map[s]])
             if "aero_wdep_mass" in d:
                 awd = np.asarray(d["aero_wdep_mass"], dtype=np.float64)
-                non_finite_count += int(np.size(awd) - np.count_nonzero(np.isfinite(awd)))
                 for lbl, bulk, mode in _WETDEP_AERO_SPECIES:
                     if bulk in aero_idx:
                         wdep_aero[lbl].append(awd[:, :, aero_idx[bulk], mode])
             if "hp_wdep" in d:
                 # Raw [mm mol L^-1] matching EPA CCTM_WETDEP1 HPLUS (rescld.F / convcld_acm.F)
-                hp_arr = np.asarray(d["hp_wdep"], dtype=np.float64)
-                non_finite_count += int(np.size(hp_arr) - np.count_nonzero(np.isfinite(hp_arr)))
-                wdep_hplus.append(hp_arr)
+                wdep_hplus.append(np.asarray(d["hp_wdep"], dtype=np.float64))
 
             if "ddep" in d:
                 dd = np.asarray(d["ddep"], dtype=np.float64)
-                non_finite_count += int(np.size(dd) - np.count_nonzero(np.isfinite(dd)))
                 for s in _DRYDEP_GAS_SPECIES:
                     if s in spc_map:
                         ddep_gas_raw[s].append(dd[:, :, spc_map[s]])
             if "nr_ddep" in d:
                 nr_dd = np.asarray(d["nr_ddep"], dtype=np.float64)
-                non_finite_count += int(np.size(nr_dd) - np.count_nonzero(np.isfinite(nr_dd)))
                 for s in _DRYDEP_NR_SPECIES:
                     if s in nr_map and s not in spc_map:
                         ddep_gas_raw[s].append(nr_dd[:, :, nr_map[s]])
             if "aero_ddep_mass" in d:
                 add = np.asarray(d["aero_ddep_mass"], dtype=np.float64)
-                non_finite_count += int(np.size(add) - np.count_nonzero(np.isfinite(add)))
                 for lbl, bulk, mode in _DRYDEP_AERO_SPECIES:
                     if bulk in aero_idx:
                         ddep_aero_raw[lbl].append(add[:, :, aero_idx[bulk], mode] * _UG_M2_TO_KG_HA)
             if "nh3_bidi_emis" in d:
-                arr_be = np.asarray(d["nh3_bidi_emis"], dtype=np.float64)
-                non_finite_count += int(np.size(arr_be) - np.count_nonzero(np.isfinite(arr_be)))
-                ddep_nh3_bidi_emis_raw.append(arr_be)
+                ddep_nh3_bidi_emis_raw.append(np.asarray(d["nh3_bidi_emis"], dtype=np.float64))
             if "nh3_bidi_emis_ag" in d:
-                arr_ag = np.asarray(d["nh3_bidi_emis_ag"], dtype=np.float64)
-                non_finite_count += int(np.size(arr_ag) - np.count_nonzero(np.isfinite(arr_ag)))
-                ddep_nh3_bidi_emis_ag_raw.append(arr_ag)
+                ddep_nh3_bidi_emis_ag_raw.append(np.asarray(d["nh3_bidi_emis_ag"], dtype=np.float64))
             if "nh3_bidi_emis_bio" in d:
-                arr_bio = np.asarray(d["nh3_bidi_emis_bio"], dtype=np.float64)
-                non_finite_count += int(np.size(arr_bio) - np.count_nonzero(np.isfinite(arr_bio)))
-                ddep_nh3_bidi_emis_bio_raw.append(arr_bio)
+                ddep_nh3_bidi_emis_bio_raw.append(np.asarray(d["nh3_bidi_emis_bio"], dtype=np.float64))
 
     ref_dir = Path(args.ref_dir)
     aconc_files = _find_daily_ref_files(ref_dir, "CCTM_ACONC", dates)
