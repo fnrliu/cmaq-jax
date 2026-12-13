@@ -624,25 +624,30 @@ def test_cli_precision_flags_metadata_and_second_order_warning(
     save_hourly_met_bundle(bundle_dir / "hourly" / "hour_0000.npz", met)
     save_hourly_met_bundle(bundle_dir / "hourly" / "hour_0001.npz", met)
 
-    # Forward run with --precision mixed --save-forward-checkpoints
+    # Forward run with precision=mixed and save_forward_checkpoints
     fwd_out = tmp_path / "out_fwd"
     fwd_ckpt = tmp_path / "fwd_ckpt"
-    summary_fwd = runner_mod.main(
-        [
-            "--bundle-dir", str(bundle_dir),
-            "--output-dir", str(fwd_out),
-            "--mode", "forward",
-            "--precision", "mixed",
-            "--hours", "1",
-            "--steps-per-hour", "1",
-            "--dt-sec", "60",
-            "--disable-aero",
-            "--no-checkpoint-chunks",
-            "--no-checkpoint-operators",
-            "--no-prefetch",
-            "--save-forward-checkpoints", str(fwd_ckpt),
-        ]
+    fwd_cfg = tmp_path / "run_fwd_mixed.json"
+    fwd_cfg.write_text(
+        json.dumps(
+            {
+                "bundle_dir": str(bundle_dir),
+                "output_dir": str(fwd_out),
+                "mode": "forward",
+                "precision": "mixed",
+                "hours": 1,
+                "steps_per_hour": 1,
+                "dt_sec": 60,
+                "aero": False,
+                "checkpoint_chunks": False,
+                "checkpoint_operators": False,
+                "prefetch": False,
+                "save_forward_checkpoints": str(fwd_ckpt),
+            }
+        ),
+        encoding="utf-8",
     )
+    summary_fwd = runner_mod.main([str(fwd_cfg)])
     assert summary_fwd["precision"] == "mixed"
     summary_disk = json.loads((fwd_out / "run_summary.json").read_text())
     assert summary_disk["precision"] == "mixed"
@@ -652,29 +657,34 @@ def test_cli_precision_flags_metadata_and_second_order_warning(
         assert f1["conc"].dtype == np.float32
         assert f1["ddep"].dtype == np.float64
 
-    # 2nd-order HDDM run with --precision mixed emits explicit warning and records precision
+    # 2nd-order HDDM run with precision=mixed emits explicit warning and records precision
     capsys.readouterr()
     hddm_out = tmp_path / "out_hddm"
-    summary_hddm = runner_mod.main(
-        [
-            "--bundle-dir", str(bundle_dir),
-            "--output-dir", str(hddm_out),
-            "--mode", "hddm",
-            "--precision", "mixed",
-            "--hours", "1",
-            "--steps-per-hour", "1",
-            "--dt-sec", "60",
-            "--vdiff-n-substeps", "2",
-            "--hadv-n-substeps", "1",
-            "--hdiff-n-substeps", "1",
-            "--ctrl-species", "NO",
-            "--objective", "o3",
-            "--disable-aero",
-            "--no-checkpoint-chunks",
-            "--no-checkpoint-operators",
-            "--no-prefetch",
-        ]
+    hddm_cfg = tmp_path / "run_hddm_mixed.json"
+    hddm_cfg.write_text(
+        json.dumps(
+            {
+                "bundle_dir": str(bundle_dir),
+                "output_dir": str(hddm_out),
+                "mode": "hddm",
+                "precision": "mixed",
+                "hours": 1,
+                "steps_per_hour": 1,
+                "dt_sec": 60,
+                "vdiff_n_substeps": 2,
+                "hadv_n_substeps": 1,
+                "hdiff_n_substeps": 1,
+                "ctrl_species": "NO",
+                "objective": "o3",
+                "aero": False,
+                "checkpoint_chunks": False,
+                "checkpoint_operators": False,
+                "prefetch": False,
+            }
+        ),
+        encoding="utf-8",
     )
+    summary_hddm = runner_mod.main([str(hddm_cfg)])
     captured = capsys.readouterr().out
     assert "WARNING:" in captured and "--precision mixed" in captured and "hddm" in captured
     assert summary_hddm["precision"] == "mixed"

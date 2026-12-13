@@ -337,6 +337,8 @@ def test_cracmm_hetchem_fortran_parity_and_ad(mech_name, binary, tmp_path):
     if not EXTERNAL_CMAQ_DIR.is_dir():
         pytest.skip("external/CMAQ not present")
     if not binary.is_file():
+        if not FORTRAN_HET_CRACMM_DIR.is_dir():
+            pytest.skip("Fortran reference harness not present")
         subprocess.run(["make", "-C", str(FORTRAN_HET_CRACMM_DIR)], check=True)
     assert binary.is_file()
 
@@ -827,19 +829,23 @@ def test_cli_mechanism_selection_and_bundle_mismatch_guard(tmp_path):
         dx2=jnp.asarray(12000.0),
         x3face=jnp.asarray([1.0, 0.99, 0.95], dtype=jnp.float64),
     )
+    import json
+
     bundle_dir = tmp_path / "bundle_c2"
     save_grid_bundle(bundle_dir / "grid.npz", grid, mech_name="cracmm2")
+    mismatch_cfg = tmp_path / "run_mismatch.json"
+    mismatch_cfg.write_text(
+        json.dumps(
+            {
+                "bundle_dir": str(bundle_dir),
+                "output_dir": str(tmp_path / "out"),
+                "mech": "cracmm3",
+            }
+        ),
+        encoding="utf-8",
+    )
     with pytest.raises(ValueError, match="Mechanism mismatch"):
-        run_12se1_gpu.main(
-            [
-                "--bundle-dir",
-                str(bundle_dir),
-                "--output-dir",
-                str(tmp_path / "out"),
-                "--mech",
-                "cracmm3",
-            ]
-        )
+        run_12se1_gpu.main([str(mismatch_cfg)])
 
 
 # ---------------------------------------------------------------------------
@@ -1109,21 +1115,23 @@ def test_evaluate_12se1_no_duplicate_hcl_and_cracmm_species(mech_name, tmp_path,
     _write_ref("CCTM_WETDEP1_20220701.nc", ref_wdep)
     _write_ref("CCTM_DRYDEP_20220701.nc", ref_ddep)
 
-    summary = evaluate_12se1.main(
-        [
-            "--jax-dir",
-            str(jax_dir),
-            "--ref-dir",
-            str(ref_dir),
-            "--output-dir",
-            str(out_dir),
-            "--dates",
-            "2022-07-01",
-            "--mech",
-            mech_name,
-            "--no-plots",
-        ]
+    import json
+
+    eval_cfg = tmp_path / f"eval_{mech_name}.json"
+    eval_cfg.write_text(
+        json.dumps(
+            {
+                "jax_dir": str(jax_dir),
+                "ref_dir": str(ref_dir),
+                "output_dir": str(out_dir),
+                "dates": "2022-07-01",
+                "mech": mech_name,
+                "plots": False,
+            }
+        ),
+        encoding="utf-8",
     )
+    summary = evaluate_12se1.main([str(eval_cfg)])
     out_txt = capsys.readouterr().out
     assert summary["mech"] == mech_name
     assert "HCL" in summary["surface_gas_ppb"]
