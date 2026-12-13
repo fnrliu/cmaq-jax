@@ -392,6 +392,61 @@ def test_ros3_reports_step_budget_exhaustion_and_preserves_ad(model, midday_rj):
         )
         return y_end[spc["O3"]]
 
-    g_plain = jax.jit(jax.grad(_o3_plain))(y0)
-    g_diag = jax.jit(jax.grad(_o3_diag))(y0)
-    np.testing.assert_allclose(np.asarray(g_diag), np.asarray(g_plain), rtol=1e-14, atol=1e-15)
+    g_plain = np.asarray(jax.jit(jax.grad(_o3_plain))(y0))
+    g_diag = np.asarray(jax.jit(jax.grad(_o3_diag))(y0))
+    # All non-O1D species match to ~1e-14; O1D (lifetime ~1 ns, k ~ 5.3e10 min^-1)
+    # undergoes ~28-bit float64 cancellation (+8.5e7 - 8.5e7) in reverse mode, so
+    # 1-ULP GPU scatter-VJP reordering produces ~1e-7 variance on O1D alone.
+    o1d_idx = spc["O1D"]
+    non_o1d = np.arange(len(g_plain)) != o1d_idx
+    np.testing.assert_allclose(g_diag[non_o1d], g_plain[non_o1d], rtol=1e-14, atol=1e-15)
+    np.testing.assert_allclose(g_diag[o1d_idx], g_plain[o1d_idx], rtol=1e-6, atol=1e-10)
+
+
+def test_ros3_stiff_hetero_so2o_finishes_and_differentiates(model, midday_rj):
+    """Ultra-fast HETERO_SO2O (lambda ~ 2e13 min^-1) finishes cleanly under default dt_min=1e-15."""
+    spc = model.mech.species_index
+    so2_idx = spc["SO2"]
+    o3_idx = spc["O3"]
+    het_idx = next(i for i, r in enumerate(model.mech.reactions) if r.label == "HET_SO2_O3")
+
+    y0 = model.make_conc({"O3": 0.050, "NO2": 0.010, "NO": 0.002, "SO2": 1.0e-5})
+    het = jnp.zeros((len(model.mech.hetero),), dtype=jnp.float64)
+    rki = calc_rconst(model.rtab, 298.15, 1.0, 15000.0, midday_rj, het, 0.0, True)
+    # k_so2o * O3 = 4e14 * 0.05 = 2e13 min^-1
+    rki_stiff = rki.at[het_idx].set(4.0e14)
+
+    # Legacy dt_min=1e-8 stalls at t=0
+    cfg_old = ROS3Config(rtol=1.0e-3, atol=1.0e-7, dt_min=1.0e-8, max_steps=128)
+    _, diag_old = jax.jit(
+        lambda y: ros3_integrate(
+            model.ktab, y, rki_stiff, 5.0, config=cfg_old, sparse_pattern=model.sparse_lu, return_diagnostics=True
+        )
+    )(y0)
+    assert bool(diag_old.unfinished) is True
+    assert int(diag_old.n_steps) == 0
+
+    # Default dt_min=1e-15 with max_steps=128 finishes cleanly with stoichiometric SO2 depletion & finite AD
+    cfg_new = ROS3Config(rtol=1.0e-3, atol=1.0e-7, max_steps=128)
+    assert cfg_new.dt_min == 1.0e-15
+
+    def _o3_end(y):
+        yf, _ = ros3_integrate(
+            model.ktab, y, rki_stiff, 5.0, config=cfg_new, sparse_pattern=model.sparse_lu, return_diagnostics=True
+        )
+        return yf[o3_idx]
+
+    y_new, diag_new = jax.jit(
+        lambda y: ros3_integrate(
+            model.ktab, y, rki_stiff, 5.0, config=cfg_new, sparse_pattern=model.sparse_lu, return_diagnostics=True
+        )
+    )(y0)
+    assert bool(diag_new.unfinished) is False
+    np.testing.assert_allclose(float(diag_new.t_final), 5.0, rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(float(diag_new.time_shortfall_min), 0.0, rtol=0.0, atol=0.0)
+    assert float(y_new[so2_idx]) < 1.0e-20
+
+    g_new = np.asarray(jax.jit(jax.grad(_o3_end))(y0))
+    assert np.all(np.isfinite(g_new))
+    # 1:1 stoichiometric SO2 + O3 -> ASO4J consumes ~1 mol O3 per mol SO2
+    assert -1.05 < float(g_new[so2_idx]) < -0.95

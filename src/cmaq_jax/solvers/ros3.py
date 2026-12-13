@@ -46,14 +46,22 @@ _CONMIN = 1.0e-30
 
 @dataclass(frozen=True)
 class ROS3Config:
-    """Configuration for the adaptive ROS3 integrator (CMAQ defaults)."""
+    """Configuration for the adaptive ROS3 integrator.
+
+    Note:
+        ``dt_min`` defaults to ``1.0e-15`` min (rather than legacy CMAQ
+        ``DTMIN = 1.0e-8`` min) so cells with ultra-fast EPA ``HETERO_SO2O``
+        loss rates (up to ``~2e13 min^-1`` in high-pH wet aerosol) can step down
+        past the transient and finish within ``max_steps`` instead of stalling
+        at ``t = 0``.
+    """
 
     rtol: float = 1.0e-3
     atol: float = 1.0e-7  # ppm
     dt_start: float = 0.05  # min
-    dt_min: float = 1.0e-8  # min
+    dt_min: float = 1.0e-15  # min
     dt_max: float = 10.0  # min
-    max_steps: int = 512
+    max_steps: int = 128
     checkpoints: int | None = None  # None -> sqrt(max_steps) binomial checkpointing
 
 
@@ -66,12 +74,16 @@ class ROS3Diagnostics(NamedTuple):
         unfinished: ``True`` if ``t_final < chemstep`` (step budget ``max_steps`` exhausted).
         time_shortfall_min: Remaining unintegrated interval ``max(0, chemstep - t_final)``
             ``[min]`` (wrapped in ``stop_gradient``).
+        clamped_mass: Per-species accumulated positivity-clamped concentration
+            ``sum(max(CONMIN - yp, 0))`` over **accepted** steps only, shape
+            ``(n_species,)`` ``[ppmV]`` (wrapped in ``stop_gradient``).
     """
 
     n_steps: jax.Array
     t_final: jax.Array
     unfinished: jax.Array
     time_shortfall_min: jax.Array
+    clamped_mass: jax.Array
 
 
 def ros3_integrate(
@@ -83,6 +95,7 @@ def ros3_integrate(
     sparse_pattern: SparseLUPattern | None = None,
     *,
     return_diagnostics: bool = False,
+    track_clamped_mass: bool | None = None,
 ) -> tuple[jax.Array, jax.Array | ROS3Diagnostics]:
     """Integrate `dC/dt = f(C, rki)` over `[0, chemstep]` (minutes) with ROS3.
 
@@ -97,6 +110,11 @@ def ros3_integrate(
         return_diagnostics: If ``True``, return ``(y_final, ROS3Diagnostics(...))``
             reporting accepted steps, final time reached, whether ``max_steps``
             was exhausted before ``chemstep``, and the remaining time shortfall.
+        track_clamped_mass: Static flag controlling whether per-species positivity-
+            clamped mass is carried through the ``while_loop``. Defaults to
+            ``return_diagnostics`` when ``None``; set ``False`` to omit the
+            ``(n_species,)`` accumulator from the loop carry and save reverse-mode
+            checkpoint VRAM.
 
     Returns:
         `(y_final, n_steps)` by default, or `(y_final, ROS3Diagnostics)` when
@@ -111,29 +129,42 @@ def ros3_integrate(
     eye = jnp.eye(n_spec, dtype=jnp.float64)
     atol = jnp.asarray(config.atol, dtype=jnp.float64)
     rtol = jnp.asarray(config.rtol, dtype=jnp.float64)
+    do_clamp_track = bool(return_diagnostics if track_clamped_mass is None else track_clamped_mass)
 
     dt0 = jnp.maximum(jnp.asarray(config.dt_min, dtype=jnp.float64), config.dt_start)
     t0 = jnp.asarray(0.0, dtype=jnp.float64)
     lpass0 = jnp.asarray(False, dtype=jnp.bool_)
     nsteps0 = jnp.asarray(0, dtype=jnp.int32)
 
-    init_carry = (y0, t0, dt0, lpass0, nsteps0)
+    if do_clamp_track:
+        init_carry = (y0, t0, dt0, lpass0, nsteps0, jnp.zeros((n_spec,), dtype=jnp.float64))
+    else:
+        init_carry = (y0, t0, dt0, lpass0, nsteps0)
 
     def cond_fn(carry):
-        _, tnow, _, _, _ = carry
+        tnow = carry[1]
         return tnow < chemstep
 
     def body_fn(carry):
-        y, tnow, dt, lpass, nsteps = carry
+        if do_clamp_track:
+            y, tnow, dt, lpass, nsteps, clamped = carry
+        else:
+            y, tnow, dt, lpass, nsteps = carry
 
         ydot0 = tendencies(ktab, y, rki)
 
         active = tnow < chemstep
+        # Keep the step-size floor strictly above float64 ULP at tnow so
+        # tnow + dt_floor > tnow even when dt_min = 1e-15 min and tnow > 1 min.
+        dt_floor = jnp.maximum(
+            jnp.asarray(config.dt_min, dtype=jnp.float64),
+            4.0 * jnp.finfo(jnp.float64).eps * tnow,
+        )
         tend = tnow + dt
         hit_end = tend > chemstep
         dt_eff = jnp.where(hit_end, chemstep - tnow, dt)
         # Guard against dt_eff == 0 for already-finished cells under vmap + grad
-        dt_eff_safe = jnp.maximum(dt_eff, config.dt_min)
+        dt_eff_safe = jnp.maximum(dt_eff, dt_floor)
         tend = jnp.where(hit_end, chemstep, tend)
 
         dtinv = 1.0 / dt_eff_safe
@@ -191,8 +222,8 @@ def ros3_integrate(
         dtfac_raw = 0.9 / (maxerr ** _GROW)
         fac_hi = jnp.where(lpass, _FACMAX, _FACONE)
         dtfac_acc = jnp.clip(dtfac_raw, _FACMIN, fac_hi)
-        dt_acc = jnp.clip(dtfac_acc * dt_eff_sg, config.dt_min, config.dt_max)
-        dt_rej = jnp.maximum(_FACMIN * dt_eff_sg, config.dt_min)
+        dt_acc = jnp.clip(dtfac_acc * dt_eff_sg, dt_floor, config.dt_max)
+        dt_rej = jnp.maximum(_FACMIN * dt_eff_sg, dt_floor)
 
         y_next = jnp.where(accept, jnp.maximum(yp, _CONMIN), y)
         t_next = jax.lax.stop_gradient(jnp.where(accept, tend, tnow))
@@ -200,9 +231,13 @@ def ros3_integrate(
         lpass_next = accept
         nsteps_next = nsteps + jnp.where(accept, 1, 0)
 
+        if do_clamp_track:
+            clamp_inc = jnp.where(accept, jnp.maximum(_CONMIN - yp_sg, 0.0), 0.0)
+            clamped_next = jax.lax.stop_gradient(clamped + clamp_inc)
+            return (y_next, t_next, dt_next, lpass_next, nsteps_next, clamped_next)
         return (y_next, t_next, dt_next, lpass_next, nsteps_next)
 
-    y_final, t_final, _, _, n_steps = eqxi.while_loop(
+    final_carry = eqxi.while_loop(
         cond_fn,
         body_fn,
         init_carry,
@@ -210,6 +245,11 @@ def ros3_integrate(
         max_steps=config.max_steps,
         checkpoints=config.checkpoints,
     )
+    if do_clamp_track:
+        y_final, t_final, _, _, n_steps, clamped_final = final_carry
+    else:
+        y_final, t_final, _, _, n_steps = final_carry
+        clamped_final = jnp.zeros((n_spec,), dtype=jnp.float64)
     if return_diagnostics:
         t_fin_sg = jax.lax.stop_gradient(t_final)
         chemstep_sg = jax.lax.stop_gradient(chemstep)
@@ -220,5 +260,6 @@ def ros3_integrate(
             t_final=t_fin_sg,
             unfinished=unfinished,
             time_shortfall_min=shortfall,
+            clamped_mass=jax.lax.stop_gradient(clamped_final),
         )
     return y_final, n_steps

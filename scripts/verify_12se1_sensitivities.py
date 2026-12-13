@@ -200,9 +200,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--cld-res-batch-size", type=int, default=None, help="Optional active-cell batch size for RESCLD.")
     p.add_argument("--cld-conv-batch-size", type=int, default=None, help="Optional active-column batch size for CONVCLD_ACM.")
     p.add_argument("--aqchem-max-substeps", type=int, default=256, help="Bounded I20C substep budget in aqchem.")
-    p.add_argument("--rtol", type=float, default=1.0e-3, help="ROS3 relative tolerance.")
-    p.add_argument("--atol", type=float, default=1.0e-7, help="ROS3 absolute tolerance.")
-    p.add_argument("--ros3-max-steps", type=int, default=32, help="ROS3 max substeps.")
+    _ros3_def = ROS3Config()
+    p.add_argument("--rtol", type=float, default=_ros3_def.rtol, help="ROS3 relative tolerance.")
+    p.add_argument("--atol", type=float, default=_ros3_def.atol, help="ROS3 absolute tolerance.")
+    p.add_argument("--ros3-dt-min", type=float, default=_ros3_def.dt_min, help="ROS3 minimum substep [min].")
+    p.add_argument("--ros3-max-steps", type=int, default=_ros3_def.max_steps, help="ROS3 max substeps.")
     p.add_argument("--vdiff-n-substeps", type=int, default=None, help="Optional fixed static VDIFF substeps.")
     p.add_argument("--hadv-n-substeps", type=int, default=None, help="Optional fixed static HADV substeps.")
     p.add_argument("--hdiff-n-substeps", type=int, default=None, help="Optional fixed static HDIFF substeps.")
@@ -385,7 +387,12 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
     cld_chunk = chunk_profile.cld_chunk_y
     ckpt_chunks = chunk_profile.checkpoint_chunks
     ckpt_ops = chunk_profile.checkpoint_operators
-    ros3_cfg = ROS3Config(rtol=args.rtol, atol=args.atol, max_steps=args.ros3_max_steps)
+    ros3_cfg = ROS3Config(
+        rtol=args.rtol,
+        atol=args.atol,
+        dt_min=args.ros3_dt_min,
+        max_steps=args.ros3_max_steps,
+    )
 
     aero_enabled = (not args.disable_aero) and (state0.aero is not None)
     grav_setl_enabled = aero_enabled and (not args.disable_grav_setl)

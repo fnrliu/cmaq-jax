@@ -1126,6 +1126,7 @@ def test_evaluate_12se1_no_duplicate_hcl_and_cracmm_species(mech_name, tmp_path,
                 "output_dir": str(out_dir),
                 "dates": "2022-07-01",
                 "mech": mech_name,
+                "allow_constant_rho1": True,
                 "plots": False,
             }
         ),

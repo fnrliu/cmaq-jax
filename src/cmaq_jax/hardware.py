@@ -14,12 +14,16 @@ takes precedence over the auto-tuned value.
 
 from __future__ import annotations
 
+import ctypes
 from dataclasses import dataclass
+import importlib.util
 import math
 import os
+from pathlib import Path
 import re
 import subprocess
 from typing import Any
+import warnings
 
 
 @dataclass(frozen=True)
@@ -31,6 +35,9 @@ class HardwareInfo:
     vram_gb: float | None  # Total/usable GPU VRAM [GiB], or None on CPU
     cpu_ram_gb: float | None
     cpu_count: int
+    vram_free_gb: float | None = None  # Reported free GPU VRAM [GiB] from cudart/nvidia-smi
+    jax_in_use_gb: float = 0.0  # Current JAX device reserved/in-use bytes [GiB] (avoids double-counting)
+    vram_source: str | None = None  # "cudart" | "nvidia-smi" | "memory_stats" | "device_kind" | None
 
 
 @dataclass(frozen=True)
@@ -109,22 +116,148 @@ def _parse_vram_gb_from_device_kind(device_kind: str) -> float | None:
     return None
 
 
-def _query_nvidia_smi_vram_gb() -> float | None:
-    """Fallback GPU memory query via ``nvidia-smi`` (returns GiB for device 0, or None)."""
+def _candidate_cudart_libs() -> list[str]:
+    """Return candidate ``libcudart`` names and wheel/toolkit paths to probe via ``ctypes``."""
+    candidates: list[str] = ["libcudart.so", "libcudart.so.12", "libcudart.so.11.0"]
+    seen: set[str] = set(candidates)
+
+    def _add_dir(lib_dir: Path) -> None:
+        if not lib_dir.is_dir():
+            return
+        for pattern in ("libcudart.so.12", "libcudart.so", "libcudart.so.*"):
+            for p in sorted(lib_dir.glob(pattern)):
+                s = str(p)
+                if s not in seen and p.is_file():
+                    seen.add(s)
+                    candidates.append(s)
+
+    try:
+        spec = importlib.util.find_spec("nvidia.cuda_runtime")
+        if spec is not None:
+            locs = list(spec.submodule_search_locations or ())
+            if spec.origin:
+                locs.append(str(Path(spec.origin).parent))
+            for loc in locs:
+                _add_dir(Path(loc) / "lib")
+    except Exception:
+        pass
+
+    for env_var in ("CUDA_HOME", "CUDA_PATH"):
+        root = os.environ.get(env_var, "").strip()
+        if root:
+            _add_dir(Path(root) / "lib64")
+    _add_dir(Path("/usr/local/cuda/lib64"))
+    return candidates
+
+
+def _resolve_local_hardware_id(device: Any | None = None) -> int:
+    """Return the process-local CUDA device ordinal for ``device`` (default ``0``)."""
+    raw_idx = getattr(device, "local_hardware_id", None) if device is not None else None
+    if raw_idx is None and device is not None:
+        raw_idx = getattr(device, "id", 0)
+    try:
+        return max(0, int(raw_idx)) if raw_idx is not None else 0
+    except Exception:
+        return 0
+
+
+def _query_cuda_mem_get_info_gb(
+    device: Any | None = None,
+) -> tuple[float | None, float | None]:
+    """Query ``(total_gib, free_gib)`` directly from CUDA via ``cudaMemGetInfo``.
+
+    Calls ``cudaSetDevice(local_hardware_id)`` first so multi-GPU processes query
+    the target JAX device (restoring the previous CUDA device afterward). Respects
+    ``CUDA_VISIBLE_DEVICES``, ``CUDA_DEVICE_ORDER``, UUIDs, and MIG slices
+    automatically without relying on ``nvidia-smi``'s PCI-bus device numbering.
+    """
+    dev_id = _resolve_local_hardware_id(device)
+    for libname in _candidate_cudart_libs():
+        try:
+            cudart = ctypes.CDLL(libname)
+            prev_dev = ctypes.c_int(-1)
+            got_prev = False
+            try:
+                got_prev = cudart.cudaGetDevice(ctypes.byref(prev_dev)) == 0
+            except Exception:
+                got_prev = False
+            try:
+                if cudart.cudaSetDevice(ctypes.c_int(dev_id)) != 0:
+                    continue
+                free_b = ctypes.c_size_t(0)
+                total_b = ctypes.c_size_t(0)
+                rc = cudart.cudaMemGetInfo(ctypes.byref(free_b), ctypes.byref(total_b))
+                if rc == 0 and total_b.value > 0:
+                    return (
+                        float(total_b.value) / (1024.0 ** 3),
+                        float(free_b.value) / (1024.0 ** 3),
+                    )
+            finally:
+                if got_prev and prev_dev.value >= 0 and prev_dev.value != dev_id:
+                    try:
+                        cudart.cudaSetDevice(prev_dev)
+                    except Exception:
+                        pass
+        except Exception:
+            continue
+    return None, None
+
+
+def _resolve_nvidia_smi_gpu_id(device: Any | None = None) -> str:
+    """Resolve the physical GPU index/UUID for ``nvidia-smi -i`` respecting ``CUDA_VISIBLE_DEVICES``."""
+    raw_idx = getattr(device, "local_hardware_id", None)
+    if raw_idx is None:
+        raw_idx = getattr(device, "id", 0)
+    try:
+        local_idx = max(0, int(raw_idx))
+    except Exception:
+        local_idx = 0
+
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if cvd:
+        tokens = [t.strip() for t in cvd.split(",") if t.strip()]
+        chosen = tokens[local_idx] if (tokens and local_idx < len(tokens)) else (tokens[0] if tokens else str(local_idx))
+        if chosen.isdigit() and os.environ.get("CUDA_DEVICE_ORDER", "").strip().upper() != "PCI_BUS_ID":
+            warnings.warn(
+                f"CUDA_VISIBLE_DEVICES={cvd!r} uses integer GPU index {chosen!r} without "
+                "CUDA_DEVICE_ORDER=PCI_BUS_ID; nvidia-smi -i uses PCI bus order which can "
+                "differ from CUDA's fastest-first numbering on heterogeneous multi-GPU nodes.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return chosen
+    return str(local_idx)
+
+
+def _query_nvidia_smi_vram_total_and_free_gb(
+    gpu_id: str | None = None,
+) -> tuple[float | None, float | None]:
+    """Query ``nvidia-smi`` for ``(total_gib, free_gib)`` on the target GPU, or ``(None, None)``."""
+    cmd = ["nvidia-smi"]
+    if gpu_id is not None and str(gpu_id).strip():
+        cmd.extend(["-i", str(gpu_id).strip()])
+    cmd.extend(["--query-gpu=memory.total,memory.free", "--format=csv,noheader,nounits"])
     try:
         out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            cmd,
             stderr=subprocess.DEVNULL,
             text=True,
             timeout=2.0,
         )
         first = out.strip().splitlines()[0].strip()
-        mib = float(first)
-        if mib > 0.0:
-            return mib / 1024.0
+        parts = [p.strip() for p in first.split(",")]
+        tot = float(parts[0]) / 1024.0 if len(parts) >= 1 and float(parts[0]) > 0.0 else None
+        free = float(parts[1]) / 1024.0 if len(parts) >= 2 and float(parts[1]) >= 0.0 else None
+        return tot, free
     except Exception:
         pass
-    return None
+    return None, None
+
+
+def _query_nvidia_smi_vram_gb(gpu_id: str | None = None) -> float | None:
+    """Fallback GPU memory query via ``nvidia-smi`` (returns total GiB for target GPU, or None)."""
+    tot, _ = _query_nvidia_smi_vram_total_and_free_gb(gpu_id=gpu_id)
+    return tot
 
 
 def _detect_cpu_ram_gb() -> float | None:
@@ -161,6 +294,9 @@ def detect_hardware(device: Any | None = None) -> HardwareInfo:
     platform = str(getattr(device, "platform", "cpu")).lower()
     device_kind = str(getattr(device, "device_kind", platform))
     vram_gb: float | None = None
+    vram_free_gb: float | None = None
+    jax_in_use_gb: float = 0.0
+    vram_source: str | None = None
 
     if platform == "gpu":
         try:
@@ -169,12 +305,36 @@ def detect_hardware(device: Any | None = None) -> HardwareInfo:
                 blim = stats.get("bytes_limit")
                 if blim is not None and float(blim) > 0.0:
                     vram_gb = float(blim) / (1024.0 ** 3)
+                    vram_source = "memory_stats"
+                # Prefer allocator-reserved pool bytes over bytes_in_use so JAX's own
+                # cached free blocks are not misattributed to other processes.
+                b_held = (
+                    stats.get("pool_bytes")
+                    or stats.get("bytes_reserved")
+                    or stats.get("bytes_in_use")
+                )
+                if b_held is not None and float(b_held) > 0.0:
+                    jax_in_use_gb = float(b_held) / (1024.0 ** 3)
         except Exception:
             vram_gb = None
-        if vram_gb is None:
-            vram_gb = _query_nvidia_smi_vram_gb()
+        cu_tot, cu_free = _query_cuda_mem_get_info_gb(device)
+        if cu_tot is not None or cu_free is not None:
+            vram_free_gb = cu_free
+            vram_source = "cudart"
+            if vram_gb is None:
+                vram_gb = cu_tot
+        else:
+            gpu_id = _resolve_nvidia_smi_gpu_id(device)
+            smi_tot, smi_free = _query_nvidia_smi_vram_total_and_free_gb(gpu_id=gpu_id)
+            if smi_tot is not None or smi_free is not None:
+                vram_free_gb = smi_free
+                vram_source = "nvidia-smi"
+                if vram_gb is None:
+                    vram_gb = smi_tot
         if vram_gb is None:
             vram_gb = _parse_vram_gb_from_device_kind(device_kind)
+            if vram_gb is not None:
+                vram_source = "device_kind"
 
     return HardwareInfo(
         platform=platform,
@@ -182,6 +342,9 @@ def detect_hardware(device: Any | None = None) -> HardwareInfo:
         vram_gb=vram_gb,
         cpu_ram_gb=cpu_ram_gb,
         cpu_count=cpu_count,
+        vram_free_gb=vram_free_gb,
+        jax_in_use_gb=jax_in_use_gb,
+        vram_source=vram_source,
     )
 
 
@@ -280,6 +443,8 @@ def resolve_auto_chunk_profile(
     cld_chunk_y: int | str | None = "auto",
     checkpoint_chunks: bool | str | None = "auto",
     checkpoint_operators: bool | str | None = "auto",
+    vram_headroom_gb: float = 0.0,
+    max_vram_gb: float | None = None,
 ) -> AutoChunkProfile:
     """Compute memory-safe chunk sizes and rematerialization flags from a continuous memory budget.
 
@@ -288,7 +453,20 @@ def resolve_auto_chunk_profile(
     mode (``forward``, ``ddm``, ``hddm``, ``adjoint``, ``hvp``), and precision
     (``fp64``, ``mixed``). Explicit user overrides (non-``None``, non-``"auto"``)
     always take precedence.
+
+    Shared-GPU headroom controls:
+        - ``vram_headroom_gb``: Extra GiB reserved before chunk sizing (default ``0.0``).
+        - ``max_vram_gb``: Optional hard cap ``[GiB]`` on assumed GPU VRAM capacity.
+        - When ``XLA_PYTHON_CLIENT_PREALLOCATE`` is disabled (``false``/``0``) and
+          ``hardware.vram_free_gb`` is available, the assumed GPU capacity is also
+          bounded by ``hardware.vram_free_gb`` so co-located processes do not cause OOM.
     """
+    headroom_gb = float(vram_headroom_gb)
+    if headroom_gb < 0.0:
+        raise ValueError(f"vram_headroom_gb must be >= 0, got {vram_headroom_gb}")
+    if max_vram_gb is not None and float(max_vram_gb) <= 0.0:
+        raise ValueError(f"max_vram_gb must be > 0, got {max_vram_gb}")
+
     hw = hardware if hardware is not None else detect_hardware()
     nz_i, ny_i, nx_i = max(1, int(nz)), max(1, int(ny)), max(1, int(nx))
     n_cells = nz_i * ny_i * nx_i
@@ -302,10 +480,22 @@ def resolve_auto_chunk_profile(
 
     if hw.platform == "gpu":
         total_mem_gb = hw.vram_gb if hw.vram_gb is not None else 24.0
-        usable_mem_gb = _GPU_USABLE_FRAC * total_mem_gb
+        prealloc_off = os.environ.get("XLA_PYTHON_CLIENT_PREALLOCATE", "true").strip().lower() in (
+            "false",
+            "0",
+            "no",
+        )
+        if prealloc_off and hw.vram_free_gb is not None and hw.vram_free_gb > 0.0:
+            # Add back JAX's own bytes_in_use (e.g. already-loaded state0) so base_state_gb
+            # is not subtracted twice while co-located processes' VRAM usage still caps total.
+            available_for_process_gb = float(hw.vram_free_gb) + max(0.0, float(hw.jax_in_use_gb))
+            total_mem_gb = min(total_mem_gb, available_for_process_gb)
+        if max_vram_gb is not None:
+            total_mem_gb = min(total_mem_gb, float(max_vram_gb))
+        usable_mem_gb = max(1.0, _GPU_USABLE_FRAC * total_mem_gb - headroom_gb)
     else:
         total_mem_gb = hw.cpu_ram_gb if hw.cpu_ram_gb is not None else 16.0
-        usable_mem_gb = _CPU_USABLE_FRAC * total_mem_gb
+        usable_mem_gb = max(1.0, _CPU_USABLE_FRAC * total_mem_gb - headroom_gb)
 
     base_state_gb = n_cells * _BASE_STATE_GB_PER_CELL_FP64 * prec_mult * state_mult
     work_budget_gb = max(1.0, usable_mem_gb - base_state_gb)

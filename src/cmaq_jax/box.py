@@ -77,6 +77,7 @@ def chem_step(
     sparse_pattern: SparseLUPattern | None = None,
     *,
     return_diagnostics: bool = False,
+    track_clamped_mass: bool | None = None,
 ) -> jax.Array | tuple[jax.Array, ROS3Diagnostics]:
     """Advance gas-phase chemistry by `dt` minutes for a single grid cell.
 
@@ -92,6 +93,7 @@ def chem_step(
         config=config,
         sparse_pattern=sparse_pattern,
         return_diagnostics=return_diagnostics,
+        track_clamped_mass=track_clamped_mass,
     )
     if return_diagnostics:
         assert isinstance(diag, ROS3Diagnostics)

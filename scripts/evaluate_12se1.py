@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -126,13 +127,16 @@ def compute_error_metrics(mod: np.ndarray, ref: np.ndarray) -> dict[str, float]:
             "nmb_pct": float("nan"),
             "nme_pct": float("nan"),
             "r2": float("nan"),
+            "p95_abs_diff": float("nan"),
+            "p99_abs_diff": float("nan"),
             "max_abs_diff": float("nan"),
         }
     diff = m - r
+    abs_diff = np.abs(diff)
     ref_sum = float(np.sum(r))
     denom = ref_sum if abs(ref_sum) > 1.0e-30 else float("nan")
     nmb = 100.0 * float(np.sum(diff)) / denom if np.isfinite(denom) else float("nan")
-    nme = 100.0 * float(np.sum(np.abs(diff))) / abs(denom) if np.isfinite(denom) else float("nan")
+    nme = 100.0 * float(np.sum(abs_diff)) / abs(denom) if np.isfinite(denom) else float("nan")
     if np.std(m) > 1.0e-30 and np.std(r) > 1.0e-30:
         r2 = float(np.corrcoef(m, r)[0, 1] ** 2)
     else:
@@ -145,7 +149,72 @@ def compute_error_metrics(mod: np.ndarray, ref: np.ndarray) -> dict[str, float]:
         "nmb_pct": nmb,
         "nme_pct": nme,
         "r2": r2,
-        "max_abs_diff": float(np.max(np.abs(diff))),
+        "p95_abs_diff": float(np.percentile(abs_diff, 95.0)),
+        "p99_abs_diff": float(np.percentile(abs_diff, 99.0)),
+        "max_abs_diff": float(np.max(abs_diff)),
+    }
+
+
+def _sha256_file(path: Path) -> str:
+    """Compute SHA-256 hex digest of a file in streaming chunks."""
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _collect_ref_provenance(
+    *,
+    aconc_files: Sequence[Path],
+    elmo_files: Sequence[Path],
+    wetdep_files: Sequence[Path],
+    drydep_files: Sequence[Path],
+    cgrid_files: Sequence[Path],
+    ref_solver: str | None,
+    ref_sync_step: str | None,
+) -> dict[str, object]:
+    """Record EPA CMAQ reference metadata, solver/sync-step labels, and file checksums."""
+    import netCDF4
+
+    all_files: list[Path] = []
+    seen: set[Path] = set()
+    for grp in (aconc_files, elmo_files, wetdep_files, drydep_files, cgrid_files):
+        for p in grp:
+            if p not in seen and p.is_file():
+                seen.add(p)
+                all_files.append(p)
+
+    file_checksums: dict[str, dict[str, object]] = {}
+    for p in all_files:
+        file_checksums[p.name] = {
+            "sha256": _sha256_file(p),
+            "size_bytes": int(p.stat().st_size),
+        }
+
+    nc_attrs: dict[str, object] = {}
+    if aconc_files and aconc_files[0].is_file():
+        with netCDF4.Dataset(aconc_files[0], "r") as ds:
+            for attr in (
+                "EXEC_ID", "UPNAM", "SDATE", "STIME", "TSTEP",
+                "NCOLS", "NROWS", "NLAYS", "GDTYP", "XCELL", "YCELL", "FILEDESC",
+            ):
+                if attr in ds.ncattrs():
+                    val = ds.getncattr(attr)
+                    if isinstance(val, (np.generic,)):
+                        val = val.item()
+                    elif isinstance(val, str):
+                        val = val.strip()[:240]
+                    nc_attrs[attr] = val
+
+    return {
+        "ref_solver": ref_solver,
+        "ref_sync_step": ref_sync_step,
+        "aconc_global_attrs": nc_attrs,
+        "files": file_checksums,
     }
 
 
@@ -266,13 +335,13 @@ def _load_surface_rho1(
 def _format_table(title: str, rows: list[tuple[str, dict[str, float]]], unit: str) -> str:
     lines = [
         f"\n### {title} ({unit})",
-        f"{'Species':<14s} | {'Mean Ref':>9s} | {'Mean JAX':>9s} | {'NMB [%]':>8s} | {'NME [%]':>8s} | {'RMSE':>9s} | {'R2':>6s}",
-        "-" * 79,
+        f"{'Species':<14s} | {'Mean Ref':>9s} | {'Mean JAX':>9s} | {'NMB [%]':>8s} | {'NME [%]':>8s} | {'RMSE':>9s} | {'P99':>9s} | {'R2':>6s}",
+        "-" * 91,
     ]
     for name, m in rows:
         lines.append(
             f"{name:<14s} | {m['mean_ref']:9.4g} | {m['mean_jax']:9.4g} | "
-            f"{m['nmb_pct']:+8.2f} | {m['nme_pct']:8.2f} | {m['rmse']:9.4g} | {m['r2']:6.3f}"
+            f"{m['nmb_pct']:+8.2f} | {m['nme_pct']:8.2f} | {m['rmse']:9.4g} | {m['p99_abs_diff']:9.4g} | {m['r2']:6.3f}"
         )
     return "\n".join(lines)
 
@@ -399,7 +468,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--jax-dir", type=Path, default=None, help="Directory with aconc_aelmo_hour_*.npz and optional restart_hour_*.npz.")
     p.add_argument("--ref-dir", type=Path, default=None, help="Directory with official EPA CCTM_ACONC/ELMO1/WETDEP1/DRYDEP/CGRID NetCDFs.")
     p.add_argument("--output-dir", type=Path, default=None, help="Directory for eval_summary.json and diagnostic PNGs.")
-    p.add_argument("--bundle-dir", type=Path, default=None, help="Optional preprocessed bundle dir (for exact layer-1 airdens in DRYDEP unit conversion).")
+    p.add_argument(
+        "--bundle-dir",
+        type=Path,
+        default=None,
+        help="Required preprocessed bundle dir (for exact layer-1 airdens in DRYDEP unit conversion).",
+    )
+    p.add_argument(
+        "--allow-constant-rho1",
+        action="store_true",
+        help="Explicitly allow omitting --bundle-dir and falling back to constant rho1=1.18 kg/m^3 for gas DRYDEP.",
+    )
+    p.add_argument(
+        "--ref-solver",
+        type=str,
+        default=None,
+        help="Optional EPA CMAQ reference gas solver label recorded in eval_summary.json (e.g. 'ebi' or 'ros3').",
+    )
+    p.add_argument(
+        "--ref-sync-step",
+        type=str,
+        default=None,
+        help="Optional EPA CMAQ reference sync-step setting recorded in eval_summary.json (e.g. 'advstep' or '300s').",
+    )
     p.add_argument(
         "--mech",
         type=str,
@@ -422,6 +513,25 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         description="Evaluate CMAQ-JAX hourly outputs against EPA CMAQ NetCDFs (YAML config driven).",
         template_hint="configs/12se1_cmaq_v6.0_benchmark_parity.yaml",
     )
+    if args.bundle_dir is None and not args.allow_constant_rho1:
+        raise ValueError(
+            "evaluate_12se1.py requires 'bundle_dir' for exact layer-1 air density in gas DRYDEP "
+            "unit conversion (omitting it uses rho1=1.18 kg/m^3, ~5.6% higher than July SE US "
+            "surface air density, biasing gas DRYDEP by ~5-6% and up to +10% NMB for NH3). "
+            "Pass bundle_dir, or set allow_constant_rho1: true to explicitly opt in to the fallback."
+        )
+    if args.ref_solver is None or args.ref_sync_step is None:
+        missing_ref_meta = [
+            k
+            for k, v in (("ref_solver", args.ref_solver), ("ref_sync_step", args.ref_sync_step))
+            if v is None
+        ]
+        print(
+            f"WARNING: {', '.join(missing_ref_meta)} not set; recording null in eval_summary.json "
+            "ref_provenance. Set ref_solver (e.g. 'ebi'/'ros3') and ref_sync_step (e.g. 'advstep'/'300s') "
+            "for reproducible CMAQ comparisons.",
+            flush=True,
+        )
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     save_resolved_config(out_dir, section="evaluate", args=args)
@@ -543,10 +653,34 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
     drydep_files = _find_daily_ref_files(ref_dir, "CCTM_DRYDEP", dates)
     cgrid_files = _find_daily_ref_files(ref_dir, "CCTM_CGRID", dates)
 
+    ref_provenance = _collect_ref_provenance(
+        aconc_files=aconc_files,
+        elmo_files=elmo_files,
+        wetdep_files=wetdep_files,
+        drydep_files=drydep_files,
+        cgrid_files=cgrid_files,
+        ref_solver=args.ref_solver,
+        ref_sync_step=args.ref_sync_step,
+    )
+
+    jax_run_provenance: dict[str, object] = {"git_sha": None, "git_dirty": None}
+    jax_run_summary_path = Path(args.jax_dir) / "run_summary.json"
+    if jax_run_summary_path.is_file():
+        try:
+            jax_rs = json.loads(jax_run_summary_path.read_text(encoding="utf-8"))
+            if isinstance(jax_rs, dict):
+                for key in ("git_sha", "git_dirty", "precision", "rtol", "atol", "ros3_dt_min", "ros3_max_steps"):
+                    if key in jax_rs:
+                        jax_run_provenance[key] = jax_rs[key]
+        except Exception:
+            pass
+
     summary: dict[str, object] = {
         "mech": mech_spec.name,
         "jax_dir": str(args.jax_dir),
+        "jax_run_provenance": jax_run_provenance,
         "ref_dir": str(ref_dir),
+        "ref_provenance": ref_provenance,
         "bundle_dir": str(args.bundle_dir) if args.bundle_dir is not None else None,
         "drydep_rho1_source": None,
         "n_hours": n_hours,

@@ -960,6 +960,7 @@ def test_evaluate_12se1_explicit_hour_indices_and_deposition_nan_count(tmp_path:
                 "ref_dir": str(ref_dir),
                 "output_dir": str(out_dir),
                 "no_plots": True,
+                "allow_constant_rho1": True,
             }
         ),
         encoding="utf-8",

@@ -103,6 +103,10 @@ def test_evaluate_12se1_smoke(tmp_path: Path) -> None:
 
     st_end = State3D.from_conc(gas_aconc, aero=ae_state)
     save_init_state_bundle(jax_dir / "restart_hour_0024.npz", st_end)
+    (jax_dir / "run_summary.json").write_text(
+        json.dumps({"git_sha": "deadbeef1234", "git_dirty": False, "atol": 1e-7, "ros3_max_steps": 128}),
+        encoding="utf-8",
+    )
 
     # Create matching synthetic official EPA NetCDF files
     def _mk_nc(path: Path, n_t: int, n_l: int, data_map: dict[str, np.ndarray]) -> None:
@@ -175,8 +179,6 @@ def test_evaluate_12se1_smoke(tmp_path: Path) -> None:
         aelmo_PM25_TOT=np.full((2, ny, nx), pm25_ref * 0.8, dtype=np.float32),
     )
 
-    import json
-
     cfg_ev1 = tmp_path / "eval_smoke.json"
     cfg_ev1.write_text(
         json.dumps(
@@ -187,6 +189,9 @@ def test_evaluate_12se1_smoke(tmp_path: Path) -> None:
                 "baseline_npz": str(base_npz),
                 "dates": "2022-07-01",
                 "no_plots": True,
+                "allow_constant_rho1": True,
+                "ref_solver": "ebi",
+                "ref_sync_step": "advstep",
             }
         ),
         encoding="utf-8",
@@ -194,6 +199,13 @@ def test_evaluate_12se1_smoke(tmp_path: Path) -> None:
     summary = eval_mod.main([str(cfg_ev1)])
     assert summary["non_finite_count"] == 0
     assert "O3" in summary["surface_gas_ppb"]
+    assert "p95_abs_diff" in summary["surface_gas_ppb"]["O3"]
+    assert "p99_abs_diff" in summary["surface_gas_ppb"]["O3"]
+    assert summary["ref_provenance"]["ref_solver"] == "ebi"
+    assert summary["ref_provenance"]["ref_sync_step"] == "advstep"
+    assert "CCTM_ACONC_v6_20220701.nc" in summary["ref_provenance"]["files"]
+    assert summary["jax_run_provenance"]["git_sha"] == "deadbeef1234"
+    assert summary["jax_run_provenance"]["git_dirty"] is False
     assert "PM25_TOT" in summary["surface_elmo_ugm3"]
     assert "SO2" in summary["wetdep_kg_ha"]
     assert "HPLUS" in summary["wetdep_kg_ha"]
@@ -341,6 +353,7 @@ def test_evaluate_12se1_hplus_units_and_nh3_hcl(tmp_path: Path) -> None:
                 "output_dir": str(out_dir),
                 "dates": "2022-07-01",
                 "no_plots": True,
+                "allow_constant_rho1": True,
             }
         ),
         encoding="utf-8",

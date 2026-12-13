@@ -891,24 +891,23 @@ def load_init_state_bundle(path: str | Path) -> tuple[State3D, AeroState | None]
         if "abflux_gamma1" in data and "abflux_gamma2" in data:
             g1 = jnp.asarray(data["abflux_gamma1"], dtype=jnp.float64)
             g2 = jnp.asarray(data["abflux_gamma2"], dtype=jnp.float64)
-            z_ab = jnp.zeros_like(g1)
             abflux_state = AbfluxState(
                 gamma1=g1,
                 gamma2=g2,
                 nh3_bidi_emis=(
                     jnp.asarray(data["abflux_nh3_bidi_emis"], dtype=jnp.float64)
                     if "abflux_nh3_bidi_emis" in data
-                    else z_ab
+                    else jnp.zeros_like(g1)
                 ),
                 nh3_bidi_emis_ag=(
                     jnp.asarray(data["abflux_nh3_bidi_emis_ag"], dtype=jnp.float64)
                     if "abflux_nh3_bidi_emis_ag" in data
-                    else z_ab
+                    else jnp.zeros_like(g1)
                 ),
                 nh3_bidi_emis_bio=(
                     jnp.asarray(data["abflux_nh3_bidi_emis_bio"], dtype=jnp.float64)
                     if "abflux_nh3_bidi_emis_bio" in data
-                    else z_ab
+                    else jnp.zeros_like(g1)
                 ),
             )
         state = State3D(
@@ -1724,6 +1723,11 @@ class HourlyBundleLoader:
 
     def __len__(self) -> int:
         return len(self.hourly_files)
+
+    def release_init_state(self) -> None:
+        """Drop references to cached ``init_state`` / ``init_aero`` so GPU VRAM can be reclaimed."""
+        self.init_state = None  # type: ignore[assignment]
+        self.init_aero = None  # type: ignore[assignment]
 
     def load_hour(self, hour_idx: int) -> Met3D:
         return load_hourly_met_bundle(

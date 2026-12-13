@@ -135,9 +135,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=True,
         help="Enable CMAQ v6.0 ISORROPIA II compatibility mode (default: True).",
     )
-    p.add_argument("--rtol", type=float, default=1.0e-3, help="ROS3 relative tolerance (default: 1e-3).")
-    p.add_argument("--atol", type=float, default=1.0e-7, help="ROS3 absolute tolerance (default: 1e-7).")
-    p.add_argument("--ros3-max-steps", type=int, default=32, help="ROS3 max steps (default: 32).")
+    _ros3_def = ROS3Config()
+    p.add_argument("--rtol", type=float, default=_ros3_def.rtol, help="ROS3 relative tolerance.")
+    p.add_argument("--atol", type=float, default=_ros3_def.atol, help="ROS3 absolute tolerance.")
+    p.add_argument("--ros3-dt-min", type=float, default=_ros3_def.dt_min, help="ROS3 minimum substep [min].")
+    p.add_argument("--ros3-max-steps", type=int, default=_ros3_def.max_steps, help="ROS3 max steps.")
     p.add_argument("--chem-chunk-size", type=int, default=4096, help="Chemistry chunk size (default: 4096 for L4).")
     p.add_argument("--aero-chunk-z", type=int, default=3, help="Aerosol vertical chunk size (default: 3).")
     p.add_argument("--phot-chunk-y", type=int, default=16, help="Photolysis y chunk size (default: 16).")
@@ -296,7 +298,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         args.objective_hours, args.start_hour, n_hours
     )
 
-    ros3_cfg = ROS3Config(rtol=args.rtol, atol=args.atol, max_steps=args.ros3_max_steps)
+    ros3_cfg = ROS3Config(
+        rtol=args.rtol,
+        atol=args.atol,
+        dt_min=args.ros3_dt_min,
+        max_steps=args.ros3_max_steps,
+    )
     chem_chunk = min(args.chem_chunk_size, nz * ny * nx) if args.chem_chunk_size > 0 else None
     aero_chunk = min(args.aero_chunk_z, nz) if args.aero_chunk_z > 0 else None
     phot_chunk = min(args.phot_chunk_y, ny) if args.phot_chunk_y > 0 else None

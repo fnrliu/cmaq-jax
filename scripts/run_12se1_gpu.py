@@ -24,10 +24,13 @@ Supported ``--mode`` values:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 import dataclasses
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import time
 from typing import Sequence
 
@@ -51,9 +54,14 @@ from cmaq_jax.driver_3d import (
     Grid3D,
     HourlyStepOutput,
     Met3D,
+    ROS3StepDiagnostics,
+    ROS3UnfinishedError,
     State3D,
     _atomic_write_json,
+    _mark_checkpoint_aborted,
+    _merge_opt_ros3_step_diagnostics,
     _normalize_state3d,
+    _save_ros3_diag_npz_atomic,
     _save_state3d_npz_atomic,
     cast_state3d_for_precision,
     run_3d_hour,
@@ -80,6 +88,97 @@ from cmaq_jax.mechanisms import (
 )
 from cmaq_jax.phot_data import load_csqy_data, load_optics_data
 from cmaq_jax.solvers.ros3 import ROS3Config
+
+_DEFAULT_ROS3 = ROS3Config()
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+# Species families for per-family ROS3 positivity-clamp diagnostics
+_N_FAMILY_SPECIES: frozenset[str] = frozenset(
+    {
+        "NO", "NO2", "NO3", "N2O5", "HONO", "HNO3", "PNA", "HNO4",
+        "PAN", "PANX", "OPAN", "MPAN", "NTR1", "NTR2", "INTR", "CRON",
+        "CLNO2", "CLNO3", "BRNO2", "BRNO3", "INO2", "INO3", "NH3",
+    }
+)
+_S_FAMILY_SPECIES: frozenset[str] = frozenset(
+    {"SO2", "SULF", "SULRXN", "DMS", "DMSO", "MSA", "H2S"}
+)
+
+
+def _get_git_provenance(repo_root: Path = _REPO_ROOT) -> tuple[str | None, bool | None]:
+    """Return ``(git_sha, git_dirty)`` for ``repo_root``, or ``(None, None)`` if unavailable."""
+    try:
+        sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(repo_root),
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2.0,
+        ).strip()
+        status = subprocess.check_output(
+            ["git", "status", "--porcelain"],
+            cwd=str(repo_root),
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2.0,
+        ).strip()
+        return (sha or None), bool(status)
+    except Exception:
+        return None, None
+
+
+def _summarize_ros3_diag(
+    diag: ROS3StepDiagnostics | None,
+    species_names: Sequence[str],
+    *,
+    top_k: int = 20,
+) -> dict[str, object] | None:
+    """Convert a :class:`ROS3StepDiagnostics` PyTree into a JSON-serializable summary."""
+    if diag is None:
+        return None
+    clamped = np.asarray(jax.device_get(diag.clamped_mass_by_species), dtype=np.float64).ravel()
+    names = [str(s).upper() for s in species_names]
+    by_spc: dict[str, float] = {}
+    n_fam = 0.0
+    s_fam = 0.0
+    if clamped.size == len(names):
+        nonzero_idx = np.flatnonzero(clamped > 0.0)
+        order = nonzero_idx[np.argsort(-clamped[nonzero_idx])]
+        for idx in order[:top_k]:
+            by_spc[names[int(idx)]] = float(clamped[int(idx)])
+        for idx, nm in enumerate(names):
+            val = float(clamped[idx])
+            if val <= 0.0:
+                continue
+            if nm in _N_FAMILY_SPECIES:
+                n_fam += val
+            if nm in _S_FAMILY_SPECIES:
+                s_fam += val
+    return {
+        "unfinished_cells": int(diag.unfinished_cells),
+        "max_shortfall_s": float(diag.max_shortfall_s),
+        "max_steps_used": int(diag.max_steps_used),
+        "clamped_mass_by_species_ppm": by_spc,
+        "clamped_mass_families_ppm": {
+            "N_species_ppm": float(n_fam),
+            "S_species_ppm": float(s_fam),
+        },
+    }
+
+
+def _check_ros3_unfinished_guard(
+    *,
+    fail_on_unfinished: bool,
+    unfinished_cells: int,
+    max_shortfall_s: float,
+    mode: str,
+) -> None:
+    if fail_on_unfinished and unfinished_cells > 0:
+        raise RuntimeError(
+            f"ROS3 exhausted max_steps in {unfinished_cells} (step, cell) evaluation(s) "
+            f"(max_shortfall={max_shortfall_s:.3f}s) during mode={mode!r} with "
+            "--fail-on-ros3-unfinished enabled."
+        )
 
 
 def _fingerprint_arrays(arrays: Sequence[object]) -> str:
@@ -894,9 +993,63 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Warn instead of raising ValueError when checkpoint_meta.json differs from current physics/aqchem_smooth_ph settings.",
     )
-    p.add_argument("--rtol", type=float, default=1.0e-3, help="ROS3 relative tolerance (default: 1e-3).")
-    p.add_argument("--atol", type=float, default=1.0e-9, help="ROS3 absolute tolerance (default: 1e-9).")
-    p.add_argument("--ros3-max-steps", type=int, default=128, help="ROS3 maximum internal substeps (default: 128).")
+    p.add_argument(
+        "--rtol",
+        type=float,
+        default=_DEFAULT_ROS3.rtol,
+        help=f"ROS3 relative tolerance (default: {_DEFAULT_ROS3.rtol:g}).",
+    )
+    p.add_argument(
+        "--atol",
+        type=float,
+        default=_DEFAULT_ROS3.atol,
+        help=f"ROS3 absolute tolerance [ppm] (default: {_DEFAULT_ROS3.atol:g}).",
+    )
+    p.add_argument(
+        "--ros3-dt-min",
+        type=float,
+        default=_DEFAULT_ROS3.dt_min,
+        help=f"ROS3 minimum internal substep in minutes (default: {_DEFAULT_ROS3.dt_min:g}).",
+    )
+    p.add_argument(
+        "--ros3-max-steps",
+        type=int,
+        default=_DEFAULT_ROS3.max_steps,
+        help=f"ROS3 maximum internal substeps (default: {_DEFAULT_ROS3.max_steps}).",
+    )
+    p.add_argument(
+        "--fail-on-ros3-unfinished",
+        action="store_true",
+        help="Raise RuntimeError if any cell exhausts ros3_max_steps (checked in all modes; fails fast after forward sweep in adjoint/hvp).",
+    )
+    p.add_argument(
+        "--track-ros3-clamped-mass",
+        type=parse_bool_or_auto,
+        default="auto",
+        help=(
+            "Track per-species ROS3 positivity-clamped mass inside the while_loop carry: "
+            "'auto' (True in forward/ddm/hddm, False in adjoint/hvp to save reverse checkpoint VRAM), "
+            "or explicit true/false."
+        ),
+    )
+    p.add_argument(
+        "--profile-dir",
+        type=Path,
+        default=None,
+        help="Optional directory for jax.profiler.trace wrapping the first warm hour (hour 2, or hour 1 if hours==1).",
+    )
+    p.add_argument(
+        "--vram-headroom-gb",
+        type=float,
+        default=0.0,
+        help="Extra GPU/CPU memory headroom [GiB] reserved before auto-chunking (default: 0.0).",
+    )
+    p.add_argument(
+        "--max-vram-gb",
+        type=float,
+        default=None,
+        help="Optional cap [GiB] on assumed GPU VRAM for auto-chunking on shared GPUs.",
+    )
     p.add_argument("--vdiff-max-substeps", type=int, default=64, help="Bounded ACM2 VDIFF substep budget (default: 64).")
     p.add_argument("--hadv-max-substeps", type=int, default=16, help="Bounded HADV substep budget (default: 16).")
     p.add_argument("--hdiff-max-substeps", type=int, default=32, help="Bounded HDIFF substep budget (default: 32).")
@@ -1105,6 +1258,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
     )
 
     jax.config.update("jax_enable_x64", True)
+    if args.precision == "mixed":
+        jax.config.update("jax_default_matmul_precision", "highest")
     if args.cache_dir is not None:
         args.cache_dir.mkdir(parents=True, exist_ok=True)
         jax.config.update("jax_compilation_cache_dir", str(args.cache_dir))
@@ -1355,7 +1510,12 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
     if n_hours <= 0:
         raise ValueError(f"Requested hours={args.hours} leaves 0 runnable hours.")
 
-    ros3_cfg = ROS3Config(rtol=args.rtol, atol=args.atol, max_steps=args.ros3_max_steps)
+    ros3_cfg = ROS3Config(
+        rtol=args.rtol,
+        atol=args.atol,
+        dt_min=args.ros3_dt_min,
+        max_steps=args.ros3_max_steps,
+    )
     nz, ny, nx, _ = state0.conc.shape
     n_cells = nz * ny * nx
     chunk_profile = resolve_auto_chunk_profile(
@@ -1370,6 +1530,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         cld_chunk_y=args.cld_chunk_y,
         checkpoint_chunks=args.checkpoint_chunks,
         checkpoint_operators=args.checkpoint_operators,
+        vram_headroom_gb=args.vram_headroom_gb,
+        max_vram_gb=args.max_vram_gb,
     )
     chem_chunk = chunk_profile.chem_chunk_size
     aero_chunk = chunk_profile.aero_chunk_z
@@ -1426,12 +1588,15 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
     if cldproc_enabled:
         state0 = _normalize_state3d(state0, init_wdep=True)
     state0 = cast_state3d_for_precision(state0, args.precision)
+    # Release loader's cached init_state/init_aero references now that state0 is finalized
+    loader.release_init_state()
 
-    if args.precision == "mixed" and args.mode in ("hvp", "hddm"):
+    if args.precision == "mixed" and args.mode != "forward":
         print(
-            f"WARNING: --precision mixed combined with 2nd-order --mode {args.mode}. "
-            "Tier-1 float32 transport rounding can degrade 2nd-order sensitivities; "
-            "prefer --precision fp64 for production HVP/HDDM runs.",
+            f"WARNING: --precision mixed combined with sensitivity --mode {args.mode}. "
+            "Tier-1 float32 transport rounding propagates into cotangents/tangents and can "
+            "degrade 1st- and 2nd-order sensitivities; prefer --precision fp64 for production "
+            "adjoint/DDM/HDDM/HVP runs.",
             flush=True,
         )
 
@@ -1448,6 +1613,11 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         volinorg_stop_grad_coarse_rev = True
     else:
         volinorg_stop_grad_coarse_rev = False
+
+    if isinstance(args.track_ros3_clamped_mass, str) and args.track_ros3_clamped_mass == "auto":
+        track_ros3_clamped_mass = args.mode not in ("adjoint", "hvp")
+    else:
+        track_ros3_clamped_mass = bool(args.track_ros3_clamped_mass)
 
     if args.save_forward_checkpoints is not None and args.mode != "forward":
         raise ValueError("--save-forward-checkpoints is only supported in --mode forward.")
@@ -1486,6 +1656,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "enable_abflux": bool(abflux_enabled),
         "rtol": float(args.rtol),
         "atol": float(args.atol),
+        "ros3_dt_min": float(args.ros3_dt_min),
         "ros3_max_steps": int(args.ros3_max_steps),
         "vdiff_max_substeps": int(args.vdiff_max_substeps),
         "hadv_max_substeps": int(args.hadv_max_substeps),
@@ -1586,7 +1757,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             aqchem_max_substeps=args.aqchem_max_substeps,
             aqchem_smooth_ph=aqchem_smooth_ph,
             precision=args.precision,
-            return_ros3_diagnostics=(args.mode == "forward"),
+            return_ros3_diagnostics=True,
+            track_ros3_clamped_mass=track_ros3_clamped_mass,
         )
 
     init_state_source = (
@@ -1628,10 +1800,19 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
     if args.cache_dir is not None:
         print(f"XLA cache    : {args.cache_dir}", flush=True)
 
+    git_sha, git_dirty = _get_git_provenance()
     summary: dict[str, object] = {
         "mode": args.mode,
         "precision": str(args.precision),
+        "jax_default_matmul_precision": jax.config.jax_default_matmul_precision,
         "mech": mech_spec.name,
+        "git_sha": git_sha,
+        "git_dirty": git_dirty,
+        "rtol": float(args.rtol),
+        "atol": float(args.atol),
+        "ros3_dt_min": float(args.ros3_dt_min),
+        "ros3_max_steps": int(args.ros3_max_steps),
+        "ros3_clamped_mass_tracked": bool(track_ros3_clamped_mass),
         "config_file": str(args.config) if getattr(args, "config", None) is not None else None,
         "bundle_dir": str(args.bundle_dir),
         "output_dir": str(out_dir),
@@ -1639,6 +1820,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "media_conc": str(args.media_conc) if args.media_conc is not None else None,
         "resolved_config_file": str(resolved_cfg_path),
         "device": str(dev),
+        "vram_source": chunk_profile.hardware.vram_source,
         "hardware_work_budget_gb": round(chunk_profile.work_budget_gb, 2),
         "grid_shape": [nz, ny, nx],
         "start_hour": args.start_hour,
@@ -1670,14 +1852,19 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
     }
 
     if args.mode == "forward":
-        step_hour_jit = jax.jit(_run_hour_core)
-        state = _normalize_state3d(state0, init_wdep=cldproc_enabled)
+        step_hour_jit = jax.jit(_run_hour_core, donate_argnums=(0,))
+        # Copy each leaf into a distinct buffer so donating `state` cannot alias two
+        # internal fields, then immediately drop `state0` so peak VRAM holds only one state.
+        state = jax.tree_util.tree_map(
+            lambda x: jnp.array(x, copy=True),
+            _normalize_state3d(state0, init_wdep=cldproc_enabled),
+        )
+        del state0
         hour_times: list[float] = []
         hourly_diag: list[dict[str, float | int]] = []
         cold_compile_and_h0: float | None = None
-        ros3_unfinished_total = 0
-        ros3_max_shortfall_s_all = 0.0
-        ros3_max_steps_all = 0
+        ros3_diag_total: ROS3StepDiagnostics | None = None
+        ros3_diag_hours = 0
         explicit_restart_hours: set[int] = set()
         if args.restart_hours:
             for tok in str(args.restart_hours).split(","):
@@ -1700,119 +1887,238 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             _save_state3d_npz_atomic(fwd_ckpt_dir / "fwd_state_h0000.npz", state)
             print(f"Fwd ckpts    : {fwd_ckpt_dir}", flush=True)
 
-        t_run_start = time.perf_counter()
-        met_curr = _strip_disabled_met(met_peek, hour_idx=args.start_hour)
-        for offset in range(n_hours):
-            h = args.start_hour + offset
-            met_next = (
-                _strip_disabled_met(loader.load_hour(h + 1), hour_idx=h + 1)
-                if (h + 1) < n_avail
-                else met_curr
-            )
-
-            t0 = time.perf_counter()
-            hr_out = step_hour_jit(state, met_curr, met_next)
-            jax.block_until_ready(hr_out.state_end.conc)
-            elapsed = time.perf_counter() - t0
-            if offset == 0:
-                cold_compile_and_h0 = elapsed
-            hour_times.append(elapsed)
-
-            state = hr_out.state_end
-            if fwd_ckpt_dir is not None:
-                _save_state3d_npz_atomic(
-                    fwd_ckpt_dir / f"fwd_state_h{offset + 1:04d}.npz", state
-                )
-            aelmo = (
-                compute_aelmo(aero_table, hr_out.aero_aconc)
-                if hr_out.aero_aconc is not None
-                else None
-            )
-            out_npz = out_dir / f"aconc_aelmo_hour_{h:04d}.npz"
-            save_aconc_and_aelmo_npz(
-                out_npz,
-                gas_aconc=hr_out.aconc,
-                nr_aconc=hr_out.nr_aconc,
-                aelmo=aelmo,
-                ddep=hr_out.ddep_hour,
-                nr_ddep=hr_out.nr_ddep_hour,
-                aero_ddep=hr_out.aero_ddep_hour,
-                wdep=hr_out.wdep_hour,
-                nr_wdep=hr_out.nr_wdep_hour,
-                aero_wdep=hr_out.aero_wdep_hour,
-                hp_wdep=hr_out.hp_wdep_hour,
-                nh3_bidi_emis=hr_out.nh3_bidi_emis_hour,
-                nh3_bidi_emis_ag=hr_out.nh3_bidi_emis_ag_hour,
-                nh3_bidi_emis_bio=hr_out.nh3_bidi_emis_bio_hour,
-                gas_species=model.mech.species,
-                nr_species=aero_map.nr_names,
-            )
-
-            o3_ppb = float(jnp.mean(hr_out.aconc[0, :, :, o3_idx]) * 1.0e3)
-            pm25_ug = float(jnp.mean(aelmo["PM25_TOT"][0])) if aelmo is not None else 0.0
-            vram_gb = _peak_vram_gb()
-            ros3_unfin_h = 0
-            ros3_short_h = 0.0
-            ros3_steps_h = 0
-            if hr_out.ros3_diag is not None:
-                ros3_unfin_h = int(hr_out.ros3_diag.unfinished_cells)
-                ros3_short_h = float(hr_out.ros3_diag.max_shortfall_s)
-                ros3_steps_h = int(hr_out.ros3_diag.max_steps_used)
-                ros3_unfinished_total += ros3_unfin_h
-                ros3_max_shortfall_s_all = max(ros3_max_shortfall_s_all, ros3_short_h)
-                ros3_max_steps_all = max(ros3_max_steps_all, ros3_steps_h)
-            hourly_diag.append(
-                {
-                    "hour": float(h),
-                    "wall_s": elapsed,
-                    "o3_sfc_ppb": o3_ppb,
-                    "pm25_sfc_ugm3": pm25_ug,
-                    "ros3_unfinished_cells": ros3_unfin_h,
-                    "ros3_max_shortfall_s": ros3_short_h,
-                    "ros3_max_steps_used": ros3_steps_h,
-                }
-            )
-            vram_str = f" | peak_vram={vram_gb:.2f} GB" if vram_gb is not None else ""
-            ros3_str = (
-                f" | WARNING: ros3_unfinished={ros3_unfin_h} (max_shortfall={ros3_short_h:.2f}s)"
-                if ros3_unfin_h > 0
-                else ""
-            )
+        profile_offset: int | None = None
+        if args.profile_dir is not None:
+            Path(args.profile_dir).mkdir(parents=True, exist_ok=True)
+            profile_offset = 1 if n_hours >= 2 else 0
             print(
-                f"[Hour {h:04d}] wall={elapsed:6.2f}s | sfc O3={o3_ppb:6.2f} ppb | "
-                f"sfc PM2.5={pm25_ug:6.2f} ug/m3{vram_str}{ros3_str}",
+                f"Profiler     : {args.profile_dir} (tracing hour offset {profile_offset})",
                 flush=True,
             )
 
-            # Write exact float64 restart checkpoint every --restart-every hours, at --restart-hours, and at final hour
-            done_hours = offset + 1
-            if (
-                (args.restart_every > 0 and done_hours % args.restart_every == 0)
-                or ((h + 1) in explicit_restart_hours)
-                or (done_hours == n_hours)
-            ):
-                ckpt_path = out_dir / f"restart_hour_{h + 1:04d}.npz"
-                ckpt_ts = resolve_bundle_hour_timestamp(grid_meta, h + 1)
-                restart_meta_out: dict[str, object] = {
-                    "restart_hour": int(h + 1),
-                    "mech": mech_spec.name,
-                    "grid_shape": [nz, ny, nx],
-                    "bundle_fingerprint": bundle_fp,
-                }
-                if ckpt_ts is not None:
-                    restart_meta_out["restart_timestamp"] = [int(ckpt_ts[0]), int(ckpt_ts[1])]
-                save_init_state_bundle(
-                    ckpt_path,
-                    state,
-                    dtype=np.float64,
-                    metadata=restart_meta_out,
-                )
-                print(f"  -> Saved float64 restart checkpoint: {ckpt_path}", flush=True)
+        t_run_start = time.perf_counter()
+        met_curr = _strip_disabled_met(met_peek, hour_idx=args.start_hour)
+        pending_io: list[Future[object]] = []
+        _MAX_PENDING_IO = 3
 
-            met_curr = met_next
+        def _drain_pending_io(*, max_keep: int) -> None:
+            # Propagate completed background write errors immediately (don't wait until hour 48)
+            still_running: list[Future[object]] = []
+            for fut in pending_io:
+                if fut.done():
+                    fut.result()
+                else:
+                    still_running.append(fut)
+            pending_io[:] = still_running
+            # Bound queued host arrays on slow disks by waiting on the oldest pending write(s)
+            while len(pending_io) > max_keep:
+                pending_io.pop(0).result()
+
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="cmaq_jax_io") as io_pool:
+            try:
+                for offset in range(n_hours):
+                    _drain_pending_io(max_keep=_MAX_PENDING_IO - 1)
+                    h = args.start_hour + offset
+                    met_next = (
+                        _strip_disabled_met(loader.load_hour(h + 1), hour_idx=h + 1)
+                        if (h + 1) < n_avail
+                        else met_curr
+                    )
+
+                    prof_ctx = (
+                        jax.profiler.trace(str(args.profile_dir))
+                        if (args.profile_dir is not None and offset == profile_offset)
+                        else nullcontext()
+                    )
+                    with prof_ctx:
+                        t0 = time.perf_counter()
+                        hr_out = step_hour_jit(state, met_curr, met_next)
+                        jax.block_until_ready(hr_out.state_end.conc)
+                        elapsed = time.perf_counter() - t0
+                    if offset == 0:
+                        cold_compile_and_h0 = elapsed
+                    hour_times.append(elapsed)
+
+                    state = hr_out.state_end
+                    ros3_unfin_h = 0
+                    ros3_short_h = 0.0
+                    ros3_steps_h = 0
+                    ros3_diag_host = None
+                    if hr_out.ros3_diag is not None:
+                        ros3_diag_hours += 1
+                        ros3_diag_host = jax.device_get(hr_out.ros3_diag)
+                        ros3_diag_total = _merge_opt_ros3_step_diagnostics(
+                            ros3_diag_total, ros3_diag_host
+                        )
+                        ros3_unfin_h = int(ros3_diag_host.unfinished_cells)
+                        ros3_short_h = float(ros3_diag_host.max_shortfall_s)
+                        ros3_steps_h = int(ros3_diag_host.max_steps_used)
+
+                    aelmo = (
+                        compute_aelmo(aero_table, hr_out.aero_aconc)
+                        if hr_out.aero_aconc is not None
+                        else None
+                    )
+                    o3_ppb = float(jnp.mean(hr_out.aconc[0, :, :, o3_idx]) * 1.0e3)
+                    pm25_ug = float(jnp.mean(aelmo["PM25_TOT"][0])) if aelmo is not None else 0.0
+                    vram_gb = _peak_vram_gb()
+
+                    # Materialize host NumPy copies via jax.device_get BEFORE handing to
+                    # the background I/O thread so donated device buffers are never read async.
+                    out_npz = out_dir / f"aconc_aelmo_hour_{h:04d}.npz"
+                    io_payload = jax.device_get(
+                        (
+                            hr_out.aconc,
+                            hr_out.nr_aconc,
+                            aelmo,
+                            hr_out.ddep_hour,
+                            hr_out.nr_ddep_hour,
+                            hr_out.aero_ddep_hour,
+                            hr_out.wdep_hour,
+                            hr_out.nr_wdep_hour,
+                            hr_out.aero_wdep_hour,
+                            hr_out.hp_wdep_hour,
+                            hr_out.nh3_bidi_emis_hour,
+                            hr_out.nh3_bidi_emis_ag_hour,
+                            hr_out.nh3_bidi_emis_bio_hour,
+                        )
+                    )
+                    pending_io.append(
+                        io_pool.submit(
+                            save_aconc_and_aelmo_npz,
+                            out_npz,
+                            gas_aconc=io_payload[0],
+                            nr_aconc=io_payload[1],
+                            aelmo=io_payload[2],
+                            ddep=io_payload[3],
+                            nr_ddep=io_payload[4],
+                            aero_ddep=io_payload[5],
+                            wdep=io_payload[6],
+                            nr_wdep=io_payload[7],
+                            aero_wdep=io_payload[8],
+                            hp_wdep=io_payload[9],
+                            nh3_bidi_emis=io_payload[10],
+                            nh3_bidi_emis_ag=io_payload[11],
+                            nh3_bidi_emis_bio=io_payload[12],
+                            gas_species=model.mech.species,
+                            nr_species=aero_map.nr_names,
+                        )
+                    )
+
+                    hourly_diag.append(
+                        {
+                            "hour": float(h),
+                            "wall_s": elapsed,
+                            "o3_sfc_ppb": o3_ppb,
+                            "pm25_sfc_ugm3": pm25_ug,
+                            "ros3_unfinished_cells": ros3_unfin_h,
+                            "ros3_max_shortfall_s": ros3_short_h,
+                            "ros3_max_steps_used": ros3_steps_h,
+                        }
+                    )
+                    vram_str = f" | peak_vram={vram_gb:.2f} GB" if vram_gb is not None else ""
+                    ros3_str = (
+                        f" | WARNING: ros3_unfinished={ros3_unfin_h} (max_shortfall={ros3_short_h:.2f}s)"
+                        if ros3_unfin_h > 0
+                        else ""
+                    )
+                    print(
+                        f"[Hour {h:04d}] wall={elapsed:6.2f}s | sfc O3={o3_ppb:6.2f} ppb | "
+                        f"sfc PM2.5={pm25_ug:6.2f} ug/m3{vram_str}{ros3_str}",
+                        flush=True,
+                    )
+
+                    # Fail fast BEFORE queuing restart or forward checkpoints for a truncated hour
+                    if args.fail_on_ros3_unfinished and ros3_unfin_h > 0:
+                        _mark_checkpoint_aborted(fwd_ckpt_dir, reason="ros3_unfinished_forward")
+                        ros3_fail_sum = _summarize_ros3_diag(ros3_diag_total, model.mech.species) or {}
+                        summary.update(
+                            {
+                                "status": "failed_ros3_unfinished",
+                                "ros3_unfinished_cells_total": int(ros3_fail_sum.get("unfinished_cells", ros3_unfin_h)),
+                                "ros3_max_shortfall_s": float(ros3_fail_sum.get("max_shortfall_s", ros3_short_h)),
+                                "ros3_max_steps_used": int(ros3_fail_sum.get("max_steps_used", ros3_steps_h)),
+                                "ros3_diag_coverage": f"{ros3_diag_hours}/{n_hours} hours",
+                                "ros3_clamped_mass_by_species_ppm": ros3_fail_sum.get("clamped_mass_by_species_ppm", {}),
+                                "ros3_clamped_mass_families_ppm": ros3_fail_sum.get("clamped_mass_families_ppm", {}),
+                                "hourly": hourly_diag,
+                            }
+                        )
+                        (out_dir / "run_summary.json").write_text(json.dumps(summary, indent=2))
+                        _check_ros3_unfinished_guard(
+                            fail_on_unfinished=True,
+                            unfinished_cells=int(summary["ros3_unfinished_cells_total"]),  # type: ignore[arg-type]
+                            max_shortfall_s=float(summary["ros3_max_shortfall_s"]),  # type: ignore[arg-type]
+                            mode="forward",
+                        )
+
+                    done_hours = offset + 1
+                    need_restart = (
+                        (args.restart_every > 0 and done_hours % args.restart_every == 0)
+                        or ((h + 1) in explicit_restart_hours)
+                        or (done_hours == n_hours)
+                    )
+                    if fwd_ckpt_dir is not None or need_restart:
+                        state_host = jax.device_get(state)
+                        if fwd_ckpt_dir is not None:
+                            # Queue ROS3 sidecar BEFORE fwd_state on single-worker io_pool so
+                            # a crash cannot leave a state checkpoint without its sidecar.
+                            if ros3_diag_host is not None:
+                                pending_io.append(
+                                    io_pool.submit(
+                                        _save_ros3_diag_npz_atomic,
+                                        fwd_ckpt_dir / f"fwd_ros3_diag_h{offset:04d}.npz",
+                                        ros3_diag_host,
+                                    )
+                                )
+                            pending_io.append(
+                                io_pool.submit(
+                                    _save_state3d_npz_atomic,
+                                    fwd_ckpt_dir / f"fwd_state_h{offset + 1:04d}.npz",
+                                    state_host,
+                                )
+                            )
+                        if need_restart:
+                            ckpt_path = out_dir / f"restart_hour_{h + 1:04d}.npz"
+                            ckpt_ts = resolve_bundle_hour_timestamp(grid_meta, h + 1)
+                            restart_meta_out: dict[str, object] = {
+                                "restart_hour": int(h + 1),
+                                "mech": mech_spec.name,
+                                "grid_shape": [nz, ny, nx],
+                                "bundle_fingerprint": bundle_fp,
+                            }
+                            if ckpt_ts is not None:
+                                restart_meta_out["restart_timestamp"] = [int(ckpt_ts[0]), int(ckpt_ts[1])]
+                            pending_io.append(
+                                io_pool.submit(
+                                    save_init_state_bundle,
+                                    ckpt_path,
+                                    state_host,
+                                    dtype=np.float64,
+                                    metadata=restart_meta_out,
+                                )
+                            )
+                            print(f"  -> Queued float64 restart checkpoint: {ckpt_path}", flush=True)
+
+                    _drain_pending_io(max_keep=_MAX_PENDING_IO)
+
+                    met_curr = met_next
+            finally:
+                for fut in pending_io:
+                    fut.result()
 
         total_wall = time.perf_counter() - t_run_start
         warm_times = hour_times[1:] if len(hour_times) > 1 else hour_times
+        ros3_sum = _summarize_ros3_diag(ros3_diag_total, model.mech.species) or {
+            "unfinished_cells": 0,
+            "max_shortfall_s": 0.0,
+            "max_steps_used": 0,
+            "clamped_mass_by_species_ppm": {},
+            "clamped_mass_families_ppm": {"N_species_ppm": 0.0, "S_species_ppm": 0.0},
+        }
+        ros3_unfinished_total = int(ros3_sum["unfinished_cells"])  # type: ignore[arg-type]
+        ros3_max_shortfall_s_all = float(ros3_sum["max_shortfall_s"])  # type: ignore[arg-type]
+        ros3_max_steps_all = int(ros3_sum["max_steps_used"])  # type: ignore[arg-type]
         summary.update(
             {
                 "cold_compile_plus_h0_s": cold_compile_and_h0,
@@ -1822,6 +2128,9 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                 "ros3_unfinished_cells_total": ros3_unfinished_total,
                 "ros3_max_shortfall_s": ros3_max_shortfall_s_all,
                 "ros3_max_steps_used": ros3_max_steps_all,
+                "ros3_diag_coverage": f"{ros3_diag_hours}/{n_hours} hours",
+                "ros3_clamped_mass_by_species_ppm": ros3_sum["clamped_mass_by_species_ppm"],
+                "ros3_clamped_mass_families_ppm": ros3_sum["clamped_mass_families_ppm"],
                 "hourly": hourly_diag,
                 **(
                     {"forward_checkpoint_dir": str(fwd_ckpt_dir)}
@@ -1846,6 +2155,12 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         print(f"Outputs      : {out_dir}", flush=True)
         print(f"Summary      : {summary_path}", flush=True)
         print(f"Resolved cfg : {resolved_cfg_path}", flush=True)
+        _check_ros3_unfinished_guard(
+            fail_on_unfinished=bool(args.fail_on_ros3_unfinished),
+            unfinished_cells=ros3_unfinished_total,
+            max_shortfall_s=ros3_max_shortfall_s_all,
+            mode="forward",
+        )
         return summary
 
     # ------------------------------------------------------------------
@@ -2092,22 +2407,42 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
 
     if args.mode == "adjoint":
         hour_controls = [jnp.ones(ctrl_shape, dtype=jnp.float64) for _ in range(n_hours)]
-        res = run_hourly_adjoint(
-            _hour_step_ctrl,
-            state0,
-            hour_controls,
-            n_hours,
-            hour_static=_load_met_pair,
-            hour_loss_fn=_hour_loss,
-            hour_loss_aux=hour_loss_aux,
-            init_wdep=cldproc_enabled,
-            checkpoint_dir=args.checkpoint_dir,
-            reuse_forward_dir=args.reuse_forward_dir,
-            reverse_checkpoint_every=args.reverse_checkpoint_every,
-            resume=bool(args.resume),
-            checkpoint_meta=ckpt_meta,
-            allow_checkpoint_mismatch=bool(args.allow_checkpoint_mismatch),
-        )
+        try:
+            res = run_hourly_adjoint(
+                _hour_step_ctrl,
+                state0,
+                hour_controls,
+                n_hours,
+                hour_static=_load_met_pair,
+                hour_loss_fn=_hour_loss,
+                hour_loss_aux=hour_loss_aux,
+                init_wdep=cldproc_enabled,
+                checkpoint_dir=args.checkpoint_dir,
+                reuse_forward_dir=args.reuse_forward_dir,
+                reverse_checkpoint_every=args.reverse_checkpoint_every,
+                resume=bool(args.resume),
+                checkpoint_meta=ckpt_meta,
+                allow_checkpoint_mismatch=bool(args.allow_checkpoint_mismatch),
+                fail_on_ros3_unfinished=bool(args.fail_on_ros3_unfinished),
+            )
+        except ROS3UnfinishedError as exc:
+            ros3_fwd_sum = _summarize_ros3_diag(exc.ros3_diag, model.mech.species) or {}
+            summary.update(
+                {
+                    "status": "failed_ros3_unfinished",
+                    "ctrl_species": ctrl_names,
+                    "total_wall_s": time.perf_counter() - t_sens_start,
+                    "peak_vram_gb": _peak_vram_gb(),
+                    "ros3_unfinished_cells_total": int(ros3_fwd_sum.get("unfinished_cells", 0)),
+                    "ros3_max_shortfall_s": float(ros3_fwd_sum.get("max_shortfall_s", 0.0)),
+                    "ros3_max_steps_used": int(ros3_fwd_sum.get("max_steps_used", 0)),
+                    "ros3_diag_fwd": ros3_fwd_sum,
+                    "ros3_diag_bwd": None,
+                    "ros3_diag_fwd_bwd_match": None,
+                }
+            )
+            (out_dir / "run_summary.json").write_text(json.dumps(summary, indent=2))
+            raise
         jax.block_until_ready(res.loss)
         total_wall = time.perf_counter() - t_sens_start
         hour_grads_np = np.stack([np.asarray(g, dtype=np.float64) for g in res.hour_grads], axis=0)
@@ -2129,6 +2464,38 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         }
         _append_state0_fields(save_kwargs, state0_grad=res.state0_grad)
         np.savez(sens_path, **save_kwargs)
+        ros3_fwd_sum = _summarize_ros3_diag(res.ros3_diag_fwd, model.mech.species)
+        ros3_bwd_sum = _summarize_ros3_diag(res.ros3_diag_bwd, model.mech.species)
+        primary_ros3 = ros3_bwd_sum or ros3_fwd_sum or {
+            "unfinished_cells": 0,
+            "max_shortfall_s": 0.0,
+            "max_steps_used": 0,
+            "clamped_mass_by_species_ppm": {},
+            "clamped_mass_families_ppm": {"N_species_ppm": 0.0, "S_species_ppm": 0.0},
+        }
+        fwd_bwd_match: bool | None = None
+        if (
+            ros3_fwd_sum is not None
+            and ros3_bwd_sum is not None
+            and res.ros3_diag_fwd_hours == n_hours
+            and res.ros3_diag_bwd_hours == n_hours
+        ):
+            fwd_bwd_match = (
+                ros3_fwd_sum["unfinished_cells"] == ros3_bwd_sum["unfinished_cells"]
+                and ros3_fwd_sum["max_steps_used"] == ros3_bwd_sum["max_steps_used"]
+            )
+        sens_unfinished = max(
+            int(ros3_fwd_sum["unfinished_cells"]) if ros3_fwd_sum is not None else 0,  # type: ignore[arg-type]
+            int(ros3_bwd_sum["unfinished_cells"]) if ros3_bwd_sum is not None else 0,  # type: ignore[arg-type]
+        )
+        sens_shortfall = max(
+            float(ros3_fwd_sum["max_shortfall_s"]) if ros3_fwd_sum is not None else 0.0,  # type: ignore[arg-type]
+            float(ros3_bwd_sum["max_shortfall_s"]) if ros3_bwd_sum is not None else 0.0,  # type: ignore[arg-type]
+        )
+        sens_max_steps = max(
+            int(ros3_fwd_sum["max_steps_used"]) if ros3_fwd_sum is not None else 0,  # type: ignore[arg-type]
+            int(ros3_bwd_sum["max_steps_used"]) if ros3_bwd_sum is not None else 0,  # type: ignore[arg-type]
+        )
         summary.update(
             {
                 "loss": float(res.loss),
@@ -2136,12 +2503,29 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                 "total_grad": [float(x) for x in total_grad_by_species],
                 "total_wall_s": total_wall,
                 "peak_vram_gb": _peak_vram_gb(),
+                "ros3_unfinished_cells_total": sens_unfinished,
+                "ros3_max_shortfall_s": sens_shortfall,
+                "ros3_max_steps_used": sens_max_steps,
+                "ros3_diag_coverage": f"{res.ros3_diag_fwd_hours}/{n_hours} hours",
+                "ros3_diag_bwd_coverage": f"{res.ros3_diag_bwd_hours}/{n_hours} hours",
+                "ros3_clamped_mass_by_species_ppm": primary_ros3["clamped_mass_by_species_ppm"],
+                "ros3_clamped_mass_families_ppm": primary_ros3["clamped_mass_families_ppm"],
+                "ros3_diag_fwd": ros3_fwd_sum,
+                "ros3_diag_bwd": ros3_bwd_sum,
+                "ros3_diag_fwd_bwd_match": fwd_bwd_match,
                 "output_file": str(sens_path),
             }
         )
+        if sens_unfinished > 0:
+            print(
+                f"WARNING: Adjoint ROS3 exhausted max_steps in {sens_unfinished} cell-steps "
+                f"(max_shortfall={sens_shortfall:.3f}s, max_steps={sens_max_steps})",
+                flush=True,
+            )
         print(
             f"Adjoint complete in {total_wall:.2f}s | loss={float(res.loss):.6f} | "
-            f"total_grad_by_species={summary['total_grad']}",
+            f"total_grad_by_species={summary['total_grad']} | "
+            f"ros3_unfinished={sens_unfinished} (max_steps={sens_max_steps})",
             flush=True,
         )
 
@@ -2174,20 +2558,28 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                 def _f(s_in, u_in):
                     hr = _hour_step_ctrl(s_in, u_in, (ms, me))
                     val = _hour_loss(hr, w_h)
-                    return hr.state_end, val
+                    return hr.state_end, val, hr.ros3_diag
 
-                return jax.jvp(_f, (st, u), (st_dot, u_dot))
+                (st_n, v_n, r_diag), (st_dot_n, v_dot_n, _) = jax.jvp(
+                    _f, (st, u), (st_dot, u_dot)
+                )
+                return (st_n, v_n, r_diag), (st_dot_n, v_dot_n)
 
             st, st_dot = state0, init_state_dot
             loss_acc = 0.0
             loss_dot_acc = 0.0
+            ddm_ros3_diag: ROS3StepDiagnostics | None = None
+            ddm_ros3_hours = 0
             for offset in range(n_hours):
                 t_h0 = time.perf_counter()
                 ms, me = _load_met_pair(offset)
-                (st, v), (st_dot, v_dot) = _ddm_hour(
+                (st, v, r_diag_h), (st_dot, v_dot) = _ddm_hour(
                     st, st_dot, u_one, hour_tangents_jnp[offset], ms, me, hour_loss_aux[offset]
                 )
                 jax.block_until_ready(v_dot)
+                if r_diag_h is not None:
+                    ddm_ros3_hours += 1
+                    ddm_ros3_diag = _merge_opt_ros3_step_diagnostics(ddm_ros3_diag, r_diag_h)
                 dt_h = time.perf_counter() - t_h0
                 loss_acc += float(v)
                 loss_dot_acc += float(v_dot)
@@ -2197,6 +2589,16 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                     flush=True,
                 )
             total_wall = time.perf_counter() - t_sens_start
+            ddm_ros3_sum = _summarize_ros3_diag(ddm_ros3_diag, model.mech.species) or {
+                "unfinished_cells": 0,
+                "max_shortfall_s": 0.0,
+                "max_steps_used": 0,
+                "clamped_mass_by_species_ppm": {},
+                "clamped_mass_families_ppm": {"N_species_ppm": 0.0, "S_species_ppm": 0.0},
+            }
+            sens_unfinished = int(ddm_ros3_sum["unfinished_cells"])  # type: ignore[arg-type]
+            sens_shortfall = float(ddm_ros3_sum["max_shortfall_s"])  # type: ignore[arg-type]
+            sens_max_steps = int(ddm_ros3_sum["max_steps_used"])  # type: ignore[arg-type]
             sens_path = out_dir / "ddm_sensitivities.npz"
             np.savez(
                 sens_path,
@@ -2215,10 +2617,20 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                     "ctrl_species": ctrl_names,
                     "total_wall_s": total_wall,
                     "peak_vram_gb": _peak_vram_gb(),
+                    "ros3_unfinished_cells_total": sens_unfinished,
+                    "ros3_max_shortfall_s": sens_shortfall,
+                    "ros3_max_steps_used": sens_max_steps,
+                    "ros3_diag_coverage": f"{ddm_ros3_hours}/{n_hours} hours",
+                    "ros3_clamped_mass_by_species_ppm": ddm_ros3_sum["clamped_mass_by_species_ppm"],
+                    "ros3_clamped_mass_families_ppm": ddm_ros3_sum["clamped_mass_families_ppm"],
                     "output_file": str(sens_path),
                 }
             )
-            print(f"DDM complete in {total_wall:.2f}s | loss={loss_acc:.6f} | dL/du={loss_dot_acc:.6e}", flush=True)
+            print(
+                f"DDM complete in {total_wall:.2f}s | loss={loss_acc:.6f} | "
+                f"dL/du={loss_dot_acc:.6e} | ros3_unfinished={sens_unfinished} (max_steps={sens_max_steps})",
+                flush=True,
+            )
 
         elif args.mode == "hddm":
             u_one = jnp.ones(ctrl_shape, dtype=jnp.float64)
@@ -2234,29 +2646,38 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                 def _f(s_in, u_in):
                     hr = _hour_step_ctrl(s_in, u_in, (ms, me))
                     val = _hour_loss(hr, w_h)
-                    return hr.state_end, val
+                    return hr.state_end, val, hr.ros3_diag
 
                 def _jvp1(s_in, s_t, u_in, u_t):
                     return jax.jvp(_f, (s_in, u_in), (s_t, u_t))
 
                 zero_u = jnp.zeros_like(u_d1)
-                return jax.jvp(
+                ((st_n, v_n, r_diag), (st_d1_n, v_d1_n, _)), (
+                    (st_d2_n, _, _),
+                    (st_d12_n, v_d2_n, _),
+                ) = jax.jvp(
                     _jvp1,
                     (st, st_d1, u, u_d1),
                     (st_d2, st_d12, u_d1, zero_u),
                 )
+                return ((st_n, v_n, r_diag), (st_d1_n, v_d1_n)), ((st_d2_n,), (st_d12_n, v_d2_n))
 
             st, st_d1, st_d2, st_d12 = state0, init_st_dot, init_st_dot, zero_st
             loss_acc = 0.0
             d1_acc = 0.0
             d2_acc = 0.0
+            hddm_ros3_diag: ROS3StepDiagnostics | None = None
+            hddm_ros3_hours = 0
             for offset in range(n_hours):
                 t_h0 = time.perf_counter()
                 ms, me = _load_met_pair(offset)
-                ((st, v), (st_d1, v_d1)), ((st_d2, _), (st_d12, v_d2)) = _hddm_hour(
+                ((st, v, r_diag_h), (st_d1, v_d1)), ((st_d2,), (st_d12, v_d2)) = _hddm_hour(
                     st, st_d1, st_d2, st_d12, u_one, hour_tangents_jnp[offset], ms, me, hour_loss_aux[offset]
                 )
                 jax.block_until_ready(v_d2)
+                if r_diag_h is not None:
+                    hddm_ros3_hours += 1
+                    hddm_ros3_diag = _merge_opt_ros3_step_diagnostics(hddm_ros3_diag, r_diag_h)
                 dt_h = time.perf_counter() - t_h0
                 loss_acc += float(v)
                 d1_acc += float(v_d1)
@@ -2267,6 +2688,16 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                     flush=True,
                 )
             total_wall = time.perf_counter() - t_sens_start
+            hddm_ros3_sum = _summarize_ros3_diag(hddm_ros3_diag, model.mech.species) or {
+                "unfinished_cells": 0,
+                "max_shortfall_s": 0.0,
+                "max_steps_used": 0,
+                "clamped_mass_by_species_ppm": {},
+                "clamped_mass_families_ppm": {"N_species_ppm": 0.0, "S_species_ppm": 0.0},
+            }
+            sens_unfinished = int(hddm_ros3_sum["unfinished_cells"])  # type: ignore[arg-type]
+            sens_shortfall = float(hddm_ros3_sum["max_shortfall_s"])  # type: ignore[arg-type]
+            sens_max_steps = int(hddm_ros3_sum["max_steps_used"])  # type: ignore[arg-type]
             sens_path = out_dir / "hddm_sensitivities.npz"
             np.savez(
                 sens_path,
@@ -2287,10 +2718,20 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                     "ctrl_species": ctrl_names,
                     "total_wall_s": total_wall,
                     "peak_vram_gb": _peak_vram_gb(),
+                    "ros3_unfinished_cells_total": sens_unfinished,
+                    "ros3_max_shortfall_s": sens_shortfall,
+                    "ros3_max_steps_used": sens_max_steps,
+                    "ros3_diag_coverage": f"{hddm_ros3_hours}/{n_hours} hours",
+                    "ros3_clamped_mass_by_species_ppm": hddm_ros3_sum["clamped_mass_by_species_ppm"],
+                    "ros3_clamped_mass_families_ppm": hddm_ros3_sum["clamped_mass_families_ppm"],
                     "output_file": str(sens_path),
                 }
             )
-            print(f"HDDM complete in {total_wall:.2f}s | loss={loss_acc:.6f} | d1={d1_acc:.6e} | d2={d2_acc:.6e}", flush=True)
+            print(
+                f"HDDM complete in {total_wall:.2f}s | loss={loss_acc:.6f} | "
+                f"d1={d1_acc:.6e} | d2={d2_acc:.6e} | ros3_unfinished={sens_unfinished} (max_steps={sens_max_steps})",
+                flush=True,
+            )
 
         elif args.mode == "hvp":
             zero_state_typed = jax.tree_util.tree_map(jnp.zeros_like, state0)
@@ -2302,23 +2743,43 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             ckpt_meta["tangent_fingerprint"] = _fingerprint_arrays(hour_tangents_jnp)
             ckpt_meta["state0_tangent_fingerprint"] = _fingerprint_state3d(init_state_dot)
             hour_controls = [jnp.ones(ctrl_shape, dtype=jnp.float64) for _ in range(n_hours)]
-            res = run_hourly_hvp(
-                _hour_step_ctrl,
-                state0,
-                init_state_dot,
-                hour_controls,
-                hour_tangents_jnp,
-                n_hours,
-                hour_static=_load_met_pair,
-                hour_loss_fn=_hour_loss,
-                hour_loss_aux=hour_loss_aux,
-                init_wdep=cldproc_enabled,
-                checkpoint_dir=args.checkpoint_dir,
-                reverse_checkpoint_every=args.reverse_checkpoint_every,
-                resume=bool(args.resume),
-                checkpoint_meta=ckpt_meta,
-                allow_checkpoint_mismatch=bool(args.allow_checkpoint_mismatch),
-            )
+            try:
+                res = run_hourly_hvp(
+                    _hour_step_ctrl,
+                    state0,
+                    init_state_dot,
+                    hour_controls,
+                    hour_tangents_jnp,
+                    n_hours,
+                    hour_static=_load_met_pair,
+                    hour_loss_fn=_hour_loss,
+                    hour_loss_aux=hour_loss_aux,
+                    init_wdep=cldproc_enabled,
+                    checkpoint_dir=args.checkpoint_dir,
+                    reverse_checkpoint_every=args.reverse_checkpoint_every,
+                    resume=bool(args.resume),
+                    checkpoint_meta=ckpt_meta,
+                    allow_checkpoint_mismatch=bool(args.allow_checkpoint_mismatch),
+                    fail_on_ros3_unfinished=bool(args.fail_on_ros3_unfinished),
+                )
+            except ROS3UnfinishedError as exc:
+                ros3_fwd_sum = _summarize_ros3_diag(exc.ros3_diag, model.mech.species) or {}
+                summary.update(
+                    {
+                        "status": "failed_ros3_unfinished",
+                        "ctrl_species": ctrl_names,
+                        "total_wall_s": time.perf_counter() - t_sens_start,
+                        "peak_vram_gb": _peak_vram_gb(),
+                        "ros3_unfinished_cells_total": int(ros3_fwd_sum.get("unfinished_cells", 0)),
+                        "ros3_max_shortfall_s": float(ros3_fwd_sum.get("max_shortfall_s", 0.0)),
+                        "ros3_max_steps_used": int(ros3_fwd_sum.get("max_steps_used", 0)),
+                        "ros3_diag_fwd": ros3_fwd_sum,
+                        "ros3_diag_bwd": None,
+                        "ros3_diag_fwd_bwd_match": None,
+                    }
+                )
+                (out_dir / "run_summary.json").write_text(json.dumps(summary, indent=2))
+                raise
             jax.block_until_ready(res.loss_dot)
             total_wall = time.perf_counter() - t_sens_start
             hour_grads_np = np.stack([np.asarray(g, dtype=np.float64) for g in res.hour_grads], axis=0)
@@ -2352,6 +2813,38 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                 save_kwargs_hvp, state0_grad=res.state0_grad, state0_hvp=res.state0_hvp
             )
             np.savez(sens_path, **save_kwargs_hvp)
+            ros3_fwd_sum = _summarize_ros3_diag(res.ros3_diag_fwd, model.mech.species)
+            ros3_bwd_sum = _summarize_ros3_diag(res.ros3_diag_bwd, model.mech.species)
+            primary_ros3 = ros3_bwd_sum or ros3_fwd_sum or {
+                "unfinished_cells": 0,
+                "max_shortfall_s": 0.0,
+                "max_steps_used": 0,
+                "clamped_mass_by_species_ppm": {},
+                "clamped_mass_families_ppm": {"N_species_ppm": 0.0, "S_species_ppm": 0.0},
+            }
+            fwd_bwd_match: bool | None = None
+            if (
+                ros3_fwd_sum is not None
+                and ros3_bwd_sum is not None
+                and res.ros3_diag_fwd_hours == n_hours
+                and res.ros3_diag_bwd_hours == n_hours
+            ):
+                fwd_bwd_match = (
+                    ros3_fwd_sum["unfinished_cells"] == ros3_bwd_sum["unfinished_cells"]
+                    and ros3_fwd_sum["max_steps_used"] == ros3_bwd_sum["max_steps_used"]
+                )
+            sens_unfinished = max(
+                int(ros3_fwd_sum["unfinished_cells"]) if ros3_fwd_sum is not None else 0,  # type: ignore[arg-type]
+                int(ros3_bwd_sum["unfinished_cells"]) if ros3_bwd_sum is not None else 0,  # type: ignore[arg-type]
+            )
+            sens_shortfall = max(
+                float(ros3_fwd_sum["max_shortfall_s"]) if ros3_fwd_sum is not None else 0.0,  # type: ignore[arg-type]
+                float(ros3_bwd_sum["max_shortfall_s"]) if ros3_bwd_sum is not None else 0.0,  # type: ignore[arg-type]
+            )
+            sens_max_steps = max(
+                int(ros3_fwd_sum["max_steps_used"]) if ros3_fwd_sum is not None else 0,  # type: ignore[arg-type]
+                int(ros3_bwd_sum["max_steps_used"]) if ros3_bwd_sum is not None else 0,  # type: ignore[arg-type]
+            )
             summary.update(
                 {
                     "loss": float(res.loss),
@@ -2361,12 +2854,29 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                     "total_hvp": [float(x) for x in total_hvp_by_species],
                     "total_wall_s": total_wall,
                     "peak_vram_gb": _peak_vram_gb(),
+                    "ros3_unfinished_cells_total": sens_unfinished,
+                    "ros3_max_shortfall_s": sens_shortfall,
+                    "ros3_max_steps_used": sens_max_steps,
+                    "ros3_diag_coverage": f"{res.ros3_diag_fwd_hours}/{n_hours} hours",
+                    "ros3_diag_bwd_coverage": f"{res.ros3_diag_bwd_hours}/{n_hours} hours",
+                    "ros3_clamped_mass_by_species_ppm": primary_ros3["clamped_mass_by_species_ppm"],
+                    "ros3_clamped_mass_families_ppm": primary_ros3["clamped_mass_families_ppm"],
+                    "ros3_diag_fwd": ros3_fwd_sum,
+                    "ros3_diag_bwd": ros3_bwd_sum,
+                    "ros3_diag_fwd_bwd_match": fwd_bwd_match,
                     "output_file": str(sens_path),
                 }
             )
+            if sens_unfinished > 0:
+                print(
+                    f"WARNING: HVP ROS3 exhausted max_steps in {sens_unfinished} cell-steps "
+                    f"(max_shortfall={sens_shortfall:.3f}s, max_steps={sens_max_steps})",
+                    flush=True,
+                )
             print(
                 f"HVP complete in {total_wall:.2f}s | loss={float(res.loss):.6f} | "
-                f"d1={float(res.loss_dot):.6e} | sum(HVP)={float(np.sum(hour_hvps_np)):.6e}",
+                f"d1={float(res.loss_dot):.6e} | sum(HVP)={float(np.sum(hour_hvps_np)):.6e} | "
+                f"ros3_unfinished={sens_unfinished} (max_steps={sens_max_steps})",
                 flush=True,
             )
 
@@ -2376,6 +2886,12 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         print(f"Outputs      : {summary['output_file']}", flush=True)
     print(f"Summary      : {summary_path}", flush=True)
     print(f"Resolved cfg : {resolved_cfg_path}", flush=True)
+    _check_ros3_unfinished_guard(
+        fail_on_unfinished=bool(args.fail_on_ros3_unfinished),
+        unfinished_cells=int(summary.get("ros3_unfinished_cells_total", 0)),  # type: ignore[arg-type]
+        max_shortfall_s=float(summary.get("ros3_max_shortfall_s", 0.0)),  # type: ignore[arg-type]
+        mode=str(args.mode),
+    )
     return summary
 
 

@@ -1518,18 +1518,32 @@ class ROS3StepDiagnostics(NamedTuple):
         max_shortfall_s: Largest remaining unintegrated time ``dt_sec - t_final`` ``[s]``
             across all cells/steps (``float64``, wrapped in ``stop_gradient``).
         max_steps_used: Maximum accepted ROS3 internal steps taken by any cell (``int32``).
+        clamped_mass_by_species: Per-species accumulated positivity-clamped concentration
+            ``sum(max(CONMIN - yp, 0))`` over accepted ROS3 steps summed across valid
+            ``(step, cell)`` evaluations, shape ``(n_species,)`` ``[ppmV]``
+            (``float64``, wrapped in ``stop_gradient``).
     """
 
     unfinished_cells: jax.Array
     max_shortfall_s: jax.Array
     max_steps_used: jax.Array
+    clamped_mass_by_species: jax.Array
 
 
-def _zero_ros3_step_diagnostics() -> ROS3StepDiagnostics:
+class ROS3UnfinishedError(RuntimeError):
+    """Raised when ``fail_on_ros3_unfinished=True`` and ROS3 exhausts ``max_steps``."""
+
+    def __init__(self, message: str, *, ros3_diag: ROS3StepDiagnostics) -> None:
+        super().__init__(message)
+        self.ros3_diag = ros3_diag
+
+
+def _zero_ros3_step_diagnostics(n_species: int) -> ROS3StepDiagnostics:
     return ROS3StepDiagnostics(
         unfinished_cells=jnp.asarray(0, dtype=jnp.int32),
         max_shortfall_s=jnp.asarray(0.0, dtype=jnp.float64),
         max_steps_used=jnp.asarray(0, dtype=jnp.int32),
+        clamped_mass_by_species=jnp.zeros((int(n_species),), dtype=jnp.float64),
     )
 
 
@@ -1540,7 +1554,42 @@ def _merge_ros3_step_diagnostics(
         unfinished_cells=a.unfinished_cells + b.unfinished_cells,
         max_shortfall_s=jax.lax.stop_gradient(jnp.maximum(a.max_shortfall_s, b.max_shortfall_s)),
         max_steps_used=jnp.maximum(a.max_steps_used, b.max_steps_used),
+        clamped_mass_by_species=jax.lax.stop_gradient(
+            a.clamped_mass_by_species + b.clamped_mass_by_species
+        ),
     )
+
+
+def _merge_opt_ros3_step_diagnostics(
+    acc: ROS3StepDiagnostics | None,
+    inc: ROS3StepDiagnostics | None,
+    *,
+    to_host: bool = True,
+) -> ROS3StepDiagnostics | None:
+    """Merge an optional :class:`ROS3StepDiagnostics` across multi-hour Python loops."""
+    if inc is None:
+        return acc
+    inc_norm = _to_host_tree(inc) if to_host else inc
+    if acc is None:
+        return inc_norm
+    if to_host:
+        return ROS3StepDiagnostics(
+            unfinished_cells=np.asarray(
+                int(acc.unfinished_cells) + int(inc_norm.unfinished_cells), dtype=np.int32
+            ),
+            max_shortfall_s=np.asarray(
+                max(float(acc.max_shortfall_s), float(inc_norm.max_shortfall_s)),
+                dtype=np.float64,
+            ),
+            max_steps_used=np.asarray(
+                max(int(acc.max_steps_used), int(inc_norm.max_steps_used)), dtype=np.int32
+            ),
+            clamped_mass_by_species=(
+                np.asarray(acc.clamped_mass_by_species, dtype=np.float64)
+                + np.asarray(inc_norm.clamped_mass_by_species, dtype=np.float64)
+            ),
+        )
+    return _merge_ros3_step_diagnostics(acc, inc_norm)
 
 
 def chem_3d_step(
@@ -1558,6 +1607,7 @@ def chem_3d_step(
     chunk_size: int | None = None,
     checkpoint_chunks: bool = False,
     return_diagnostics: bool = False,
+    track_clamped_mass: bool | None = None,
 ) -> jax.Array | tuple[jax.Array, ROS3StepDiagnostics]:
     """Advance gas-phase CB6r5 chemistry across all `(nz, ny, nx)` grid cells.
 
@@ -1654,20 +1704,24 @@ def chem_3d_step(
             config=config,
             sparse_pattern=sparse_pattern,
             return_diagnostics=return_diagnostics,
+            track_clamped_mass=track_clamped_mass,
         )
 
     def _agg_diag(diag, valid_mask: jax.Array | None = None) -> ROS3StepDiagnostics:
         unfin = diag.unfinished if valid_mask is None else (diag.unfinished & valid_mask)
         shortfall_s = jax.lax.stop_gradient(diag.time_shortfall_min * 60.0)
+        clamped_c = jax.lax.stop_gradient(diag.clamped_mass)
         if valid_mask is not None:
             shortfall_s = jnp.where(valid_mask, shortfall_s, 0.0)
             steps_valid = jnp.where(valid_mask, diag.n_steps, 0)
+            clamped_c = jnp.where(valid_mask[:, None], clamped_c, 0.0)
         else:
             steps_valid = diag.n_steps
         return ROS3StepDiagnostics(
             unfinished_cells=jnp.sum(unfin.astype(jnp.int32), dtype=jnp.int32),
             max_shortfall_s=jax.lax.stop_gradient(jnp.max(shortfall_s)),
             max_steps_used=jnp.max(steps_valid.astype(jnp.int32)),
+            clamped_mass_by_species=jax.lax.stop_gradient(jnp.sum(clamped_c, axis=0)),
         )
 
     flat_inputs = (
@@ -1725,7 +1779,7 @@ def chem_3d_step(
             _scan_body_diag = jax.checkpoint(_scan_body_diag)
 
         diag_tot, out_chunks = jax.lax.scan(
-            _scan_body_diag, _zero_ros3_step_diagnostics(), (chunked_inputs, valid_chunks)
+            _scan_body_diag, _zero_ros3_step_diagnostics(n_spc), (chunked_inputs, valid_chunks)
         )
         out_flat = out_chunks.reshape((n_pad, n_spc))[:n_cells]
         return out_flat.reshape((nz, ny, nx, n_spc)), diag_tot
@@ -1964,6 +2018,7 @@ def _chem_and_aero_block(
     phot_cloud_optics_active: bool = False,
     phot_use_acm_cloud: bool = True,
     return_ros3_diagnostics: bool = False,
+    track_ros3_clamped_mass: bool | None = None,
 ) -> tuple[
     jax.Array,
     jax.Array | None,
@@ -2203,6 +2258,7 @@ def _chem_and_aero_block(
             chunk_size=chem_chunk_size,
             checkpoint_chunks=chem_checkpoint_chunks,
             return_diagnostics=return_ros3_diagnostics,
+            track_clamped_mass=track_ros3_clamped_mass,
         )
 
     if checkpoint_operators:
@@ -2507,6 +2563,7 @@ def step_3d(
     hno3_idx: int | None = None,
     precision: PrecisionMode = "fp64",
     return_ros3_diagnostics: bool = False,
+    track_ros3_clamped_mass: bool | None = None,
 ) -> State3D | tuple[State3D, ROS3StepDiagnostics]:
     """Advance the 3D CMAQ model (gas-only or coupled gas + aerosol) by one sync step `dt_sec`.
 
@@ -2673,6 +2730,7 @@ def step_3d(
         ),
         phot_use_acm_cloud=bool(phot_use_acm_cloud),
         return_ros3_diagnostics=return_ros3_diagnostics,
+        track_ros3_clamped_mass=track_ros3_clamped_mass,
     )
 
     def _run_vdiff(st_in, m_in, dt_in):
@@ -2936,6 +2994,7 @@ def run_3d_trajectory(
     hno3_idx: int | None = None,
     precision: PrecisionMode = "fp64",
     return_ros3_diagnostics: bool = False,
+    track_ros3_clamped_mass: bool | None = None,
 ) -> State3D | tuple[State3D, ROS3StepDiagnostics]:
     """Integrate a 3D CMAQ trajectory (gas-only or coupled gas + aerosol) via checkpointed `jax.lax.scan`.
 
@@ -3203,6 +3262,10 @@ class HourlyAdjointResult:
     hour_grads: list[Any]
     state_final: State3D
     outputs: list[HourlyStepOutput] | None = None
+    ros3_diag_fwd: ROS3StepDiagnostics | None = None
+    ros3_diag_bwd: ROS3StepDiagnostics | None = None
+    ros3_diag_fwd_hours: int = 0
+    ros3_diag_bwd_hours: int = 0
 
 
 @dataclass(frozen=True)
@@ -3218,6 +3281,10 @@ class HourlyHVPResult:
     state_final: State3D
     state_final_dot: State3D
     outputs: list[HourlyStepOutput] | None = None
+    ros3_diag_fwd: ROS3StepDiagnostics | None = None
+    ros3_diag_bwd: ROS3StepDiagnostics | None = None
+    ros3_diag_fwd_hours: int = 0
+    ros3_diag_bwd_hours: int = 0
 
 
 def _align_emis_leaf_pair(a: jax.Array, b: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -3535,6 +3602,7 @@ def run_3d_hour(
     hno3_idx: int | None = None,
     precision: PrecisionMode = "fp64",
     return_ros3_diagnostics: bool = False,
+    track_ros3_clamped_mass: bool | None = None,
 ) -> HourlyStepOutput:
     """Stream one hour (`n_steps` sync steps of `dt_sec`) without stacking history in VRAM.
 
@@ -3696,6 +3764,7 @@ def run_3d_hour(
         hno3_idx=hno3_idx,
         precision=precision,
         return_ros3_diagnostics=return_ros3_diagnostics,
+        track_ros3_clamped_mass=track_ros3_clamped_mass,
     )
 
     offset = 0.5 if interp_midpoint else 0.0
@@ -3708,7 +3777,7 @@ def run_3d_hour(
         if state_init.aero is not None
         else None
     )
-    ros3_diag0 = _zero_ros3_step_diagnostics() if return_ros3_diagnostics else None
+    ros3_diag0 = _zero_ros3_step_diagnostics(ktab.n_species) if return_ros3_diagnostics else None
 
     @jax.checkpoint
     def _scan_step(carry, w_k):
@@ -4197,6 +4266,13 @@ def _validate_checkpoint_meta(
     if not isinstance(existing, dict):
         raise ValueError(f"Invalid checkpoint metadata format in {meta_path}: expected JSON object.")
 
+    if existing.get("aborted", False):
+        reason = existing.get("abort_reason", "unspecified")
+        raise ValueError(
+            f"Refusing to resume or reuse aborted checkpoint directory in {meta_path} ({label}): "
+            f"aborted=True (reason={reason!r}). Start a fresh run without --resume/--reuse-forward-dir."
+        )
+
     mismatches: list[str] = []
     if "n_hours" in existing and int(existing["n_hours"]) != int(n_hours):
         mismatches.append(f"n_hours: checkpoint={existing['n_hours']!r} != current={n_hours!r}")
@@ -4232,8 +4308,53 @@ def _checkpoint_file_patterns(*, include_forward: bool) -> list[str]:
         "rev_hvp_h*.npz",
     ]
     if include_forward:
-        patterns.extend(["fwd_state_h*.npz", "fwd_state_dot_h*.npz"])
+        patterns.extend(["fwd_state_h*.npz", "fwd_state_dot_h*.npz", "fwd_ros3_diag_h*.npz"])
     return patterns
+
+
+def _save_ros3_diag_npz_atomic(path: str | Path, diag: ROS3StepDiagnostics) -> Path:
+    """Atomically save a :class:`ROS3StepDiagnostics` sidecar to ``.npz``."""
+    return _atomic_save_npz(
+        path,
+        unfinished_cells=np.asarray(int(diag.unfinished_cells), dtype=np.int32),
+        max_shortfall_s=np.asarray(float(diag.max_shortfall_s), dtype=np.float64),
+        max_steps_used=np.asarray(int(diag.max_steps_used), dtype=np.int32),
+        clamped_mass_by_species=np.asarray(
+            jax.device_get(diag.clamped_mass_by_species), dtype=np.float64
+        ),
+    )
+
+
+def _load_ros3_diag_npz(path: str | Path) -> ROS3StepDiagnostics | None:
+    """Load a :class:`ROS3StepDiagnostics` sidecar if present, else return ``None``."""
+    p = Path(path)
+    if not p.is_file():
+        return None
+    with np.load(p) as data:
+        return ROS3StepDiagnostics(
+            unfinished_cells=np.asarray(int(data["unfinished_cells"]), dtype=np.int32),
+            max_shortfall_s=np.asarray(float(data["max_shortfall_s"]), dtype=np.float64),
+            max_steps_used=np.asarray(int(data["max_steps_used"]), dtype=np.int32),
+            clamped_mass_by_species=np.asarray(data["clamped_mass_by_species"], dtype=np.float64),
+        )
+
+
+def _mark_checkpoint_aborted(ckpt_dir: Path | None, *, reason: str) -> None:
+    """Mark ``checkpoint_meta.json`` in ``ckpt_dir`` as aborted so resume/reuse rejects it."""
+    if ckpt_dir is None:
+        return
+    meta_file = ckpt_dir / "checkpoint_meta.json"
+    payload: dict[str, Any] = {}
+    if meta_file.is_file():
+        try:
+            existing = json.loads(meta_file.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                payload.update(existing)
+        except Exception:
+            pass
+    payload["aborted"] = True
+    payload["abort_reason"] = str(reason)
+    _atomic_write_json(meta_file, payload)
 
 
 def _has_existing_checkpoint_files(
@@ -4282,6 +4403,7 @@ def run_hourly_adjoint(
     resume: bool = False,
     checkpoint_meta: Mapping[str, Any] | None = None,
     allow_checkpoint_mismatch: bool = False,
+    fail_on_ros3_unfinished: bool = False,
 ) -> HourlyAdjointResult:
     """Compute exact multi-hour reverse adjoint gradients with host-CPU or disk checkpointing.
 
@@ -4369,23 +4491,26 @@ def run_hourly_adjoint(
 
     def _bwd_hour(
         s_in: State3D, u_in: Any, static_in: Any, aux_in: Any, sb_out: State3D
-    ) -> tuple[State3D, Any, jax.Array]:
-        def _aug_loss(s: State3D, u: Any) -> tuple[jax.Array, jax.Array]:
+    ) -> tuple[State3D, Any, jax.Array, ROS3StepDiagnostics | None]:
+        def _aug_loss(
+            s: State3D, u: Any
+        ) -> tuple[jax.Array, tuple[jax.Array, ROS3StepDiagnostics | None]]:
             out = _call_hour(s, u, static_in)
             lh = (
                 jnp.asarray(hour_loss_fn(out, aux_in), dtype=jnp.float64)
                 if hour_loss_fn is not None
                 else jnp.asarray(0.0, dtype=jnp.float64)
             )
-            return lh + _float_vdot(out.state_end, sb_out), lh
+            return lh + _float_vdot(out.state_end, sb_out), (lh, out.ros3_diag)
 
-        (_, lh_val), (s_bar, u_bar) = jax.value_and_grad(
+        (_, (lh_val, bwd_diag)), (s_bar, u_bar) = jax.value_and_grad(
             _aug_loss, argnums=(0, 1), has_aux=True, allow_int=True
         )(s_in, u_in)
         return (
             _replace_float0_with_zeros(s_in, s_bar),
             _replace_float0_with_zeros(u_in, u_bar),
             lh_val,
+            bwd_diag,
         )
 
     fwd_exec = jax.jit(_fwd_hour) if jit_hour else _fwd_hour
@@ -4472,10 +4597,43 @@ def run_hourly_adjoint(
     outputs: list[HourlyStepOutput] | None = [] if (keep_outputs and reuse_path is None) else None
     fwd_ran_full = False
     fwd_total_loss = jnp.asarray(0.0, dtype=jnp.float64)
+    ros3_diag_fwd: ROS3StepDiagnostics | None = None
+    ros3_diag_bwd: ROS3StepDiagnostics | None = None
+    ros3_diag_fwd_hours = 0
+    ros3_diag_bwd_hours = 0
+    used_reused_or_resumed_fwd = False
+
+    def _abort_if_ros3_unfinished(
+        diag_acc: ROS3StepDiagnostics | None,
+        diag_inc: ROS3StepDiagnostics | None,
+        *,
+        phase: str,
+        hour: int | None = None,
+    ) -> None:
+        if (
+            fail_on_ros3_unfinished
+            and diag_inc is not None
+            and int(diag_inc.unfinished_cells) > 0
+        ):
+            _mark_checkpoint_aborted(ckpt_path, reason=f"ros3_unfinished_{phase}")
+            hr_lbl = f" at hour {hour}" if hour is not None else ""
+            diag_out = diag_acc if diag_acc is not None else diag_inc
+            raise ROS3UnfinishedError(
+                f"ROS3 exhausted max_steps in {int(diag_inc.unfinished_cells)} (step, cell) "
+                f"evaluation(s) (max_shortfall={float(diag_inc.max_shortfall_s):.3f}s) "
+                f"during the adjoint {phase} sweep{hr_lbl}; aborting.",
+                ros3_diag=diag_out,
+            )
 
     if reuse_path is not None:
-        # Skip forward completely: load state_final from fwd_state_h{n_h:04d}.npz
+        # Skip forward completely: load state_final and any saved per-hour ROS3 diagnostics
+        used_reused_or_resumed_fwd = True
         state_final = _load_state3d_npz(reuse_path / f"fwd_state_h{n_h:04d}.npz", to_device=True)
+        for h in range(n_h):
+            sidecar = _load_ros3_diag_npz(reuse_path / f"fwd_ros3_diag_h{h:04d}.npz")
+            if sidecar is not None:
+                ros3_diag_fwd_hours += 1
+                ros3_diag_fwd = _merge_opt_ros3_step_diagnostics(ros3_diag_fwd, sidecar)
     elif ckpt_path is not None:
         # Determine how many contiguous forward checkpoints already exist when resuming
         fwd_start_h = 0
@@ -4484,16 +4642,29 @@ def run_hourly_adjoint(
                 fwd_start_h += 1
             # fwd_start_h is now the count of existing states 0..k-1; last completed state index is fwd_start_h - 1
             if fwd_start_h == n_h + 1:
+                used_reused_or_resumed_fwd = True
                 state_final = _load_state3d_npz(
                     ckpt_path / f"fwd_state_h{n_h:04d}.npz", to_device=True
                 )
+                for h in range(n_h):
+                    sidecar = _load_ros3_diag_npz(ckpt_path / f"fwd_ros3_diag_h{h:04d}.npz")
+                    if sidecar is not None:
+                        ros3_diag_fwd_hours += 1
+                        ros3_diag_fwd = _merge_opt_ros3_step_diagnostics(ros3_diag_fwd, sidecar)
                 outputs = None
             else:
                 if fwd_start_h > 0:
                     start_idx = fwd_start_h - 1
+                    if start_idx > 0:
+                        used_reused_or_resumed_fwd = True
                     state_cur = _load_state3d_npz(
                         ckpt_path / f"fwd_state_h{start_idx:04d}.npz", to_device=True
                     )
+                    for h in range(start_idx):
+                        sidecar = _load_ros3_diag_npz(ckpt_path / f"fwd_ros3_diag_h{h:04d}.npz")
+                        if sidecar is not None:
+                            ros3_diag_fwd_hours += 1
+                            ros3_diag_fwd = _merge_opt_ros3_step_diagnostics(ros3_diag_fwd, sidecar)
                     outputs = None
                 else:
                     start_idx = 0
@@ -4516,9 +4687,18 @@ def run_hourly_adjoint(
                         else jnp.asarray(h, dtype=jnp.int32)
                     )
                     out_h, loss_h = fwd_exec(state_cur, inp_h, static_h, aux_h)
+                    if out_h.ros3_diag is not None:
+                        ros3_diag_fwd_hours += 1
+                        ros3_diag_fwd = _merge_opt_ros3_step_diagnostics(ros3_diag_fwd, out_h.ros3_diag)
+                    _abort_if_ros3_unfinished(ros3_diag_fwd, out_h.ros3_diag, phase="forward", hour=h)
                     if start_idx == 0:
                         fwd_total_loss = fwd_total_loss + loss_h
                     state_cur = out_h.state_end
+                    # Write ROS3 sidecar BEFORE fwd_state so a crash cannot leave a state without its sidecar
+                    if out_h.ros3_diag is not None:
+                        _save_ros3_diag_npz_atomic(
+                            ckpt_path / f"fwd_ros3_diag_h{h:04d}.npz", out_h.ros3_diag
+                        )
                     _save_state3d_npz_atomic(
                         ckpt_path / f"fwd_state_h{h + 1:04d}.npz", state_cur
                     )
@@ -4546,8 +4726,17 @@ def run_hourly_adjoint(
                     else jnp.asarray(h, dtype=jnp.int32)
                 )
                 out_h, loss_h = fwd_exec(state_cur, inp_h, static_h, aux_h)
+                if out_h.ros3_diag is not None:
+                    ros3_diag_fwd_hours += 1
+                    ros3_diag_fwd = _merge_opt_ros3_step_diagnostics(ros3_diag_fwd, out_h.ros3_diag)
+                _abort_if_ros3_unfinished(ros3_diag_fwd, out_h.ros3_diag, phase="forward", hour=h)
                 fwd_total_loss = fwd_total_loss + loss_h
                 state_cur = out_h.state_end
+                # Write ROS3 sidecar BEFORE fwd_state so a crash cannot leave a state without its sidecar
+                if out_h.ros3_diag is not None:
+                    _save_ros3_diag_npz_atomic(
+                        ckpt_path / f"fwd_ros3_diag_h{h:04d}.npz", out_h.ros3_diag
+                    )
                 _save_state3d_npz_atomic(ckpt_path / f"fwd_state_h{h + 1:04d}.npz", state_cur)
                 if outputs is not None:
                     outputs.append(_to_host_tree(out_h) if offload_to_host else out_h)
@@ -4569,12 +4758,31 @@ def run_hourly_adjoint(
                 else jnp.asarray(h, dtype=jnp.int32)
             )
             out_h, loss_h = fwd_exec(state_cur, inp_h, static_h, aux_h)
+            if out_h.ros3_diag is not None:
+                ros3_diag_fwd_hours += 1
+                ros3_diag_fwd = _merge_opt_ros3_step_diagnostics(ros3_diag_fwd, out_h.ros3_diag)
+            _abort_if_ros3_unfinished(ros3_diag_fwd, out_h.ros3_diag, phase="forward", hour=h)
             fwd_total_loss = fwd_total_loss + loss_h
             state_cur = out_h.state_end
             if outputs is not None:
                 outputs.append(_to_host_tree(out_h) if offload_to_host else out_h)
         state_final = state_cur
         fwd_ran_full = True
+
+    # Also enforce fail-fast on aggregated diagnostics loaded from reused/resumed forward checkpoints
+    _abort_if_ros3_unfinished(ros3_diag_fwd, ros3_diag_fwd, phase="forward")
+    if ros3_diag_fwd_hours < n_h:
+        cov_msg = (
+            f"Incomplete forward ROS3 diagnostic coverage ({ros3_diag_fwd_hours}/{n_h} hours); "
+            "reused/resumed checkpoints are missing fwd_ros3_diag_h*.npz sidecars or "
+            "hour_step_fn omitted ros3_diag."
+        )
+        if fail_on_ros3_unfinished:
+            raise RuntimeError(
+                f"{cov_msg} Cannot satisfy fail_on_ros3_unfinished=True without full coverage."
+            )
+        if used_reused_or_resumed_fwd:
+            warnings.warn(cov_msg, UserWarning, stacklevel=2)
 
     # 2. Terminal boundary cotangent (or resume from saved reverse checkpoint)
     hour_grads: list[Any] = [None] * n_h
@@ -4648,7 +4856,11 @@ def run_hourly_adjoint(
             if hour_loss_aux is not None
             else jnp.asarray(h, dtype=jnp.int32)
         )
-        state_bar, u_bar_h, lh_val = bwd_exec(s_h, inp_h, static_h, aux_h, state_bar)
+        state_bar, u_bar_h, lh_val, bwd_diag_h = bwd_exec(s_h, inp_h, static_h, aux_h, state_bar)
+        if bwd_diag_h is not None:
+            ros3_diag_bwd_hours += 1
+            ros3_diag_bwd = _merge_opt_ros3_step_diagnostics(ros3_diag_bwd, bwd_diag_h)
+        _abort_if_ros3_unfinished(ros3_diag_bwd, bwd_diag_h, phase="reverse", hour=h)
         hour_grads[h] = _to_host_tree(u_bar_h) if offload_to_host else u_bar_h
         hour_losses[h] = lh_val
         loss_accum = loss_accum + lh_val
@@ -4687,6 +4899,10 @@ def run_hourly_adjoint(
         hour_grads=hour_grads,
         state_final=state_final,
         outputs=outputs,
+        ros3_diag_fwd=ros3_diag_fwd,
+        ros3_diag_bwd=ros3_diag_bwd,
+        ros3_diag_fwd_hours=ros3_diag_fwd_hours,
+        ros3_diag_bwd_hours=ros3_diag_bwd_hours,
     )
 
 
@@ -4711,6 +4927,7 @@ def run_hourly_hvp(
     resume: bool = False,
     checkpoint_meta: Mapping[str, Any] | None = None,
     allow_checkpoint_mismatch: bool = False,
+    fail_on_ros3_unfinished: bool = False,
 ) -> HourlyHVPResult:
     """Compute exact multi-hour 2nd-order HVP (`jvp(grad)`) with host-CPU or disk checkpointing.
 
@@ -4818,26 +5035,31 @@ def run_hourly_hvp(
         u_dot_in: Any,
         sb_dot_out: State3D,
     ):
-        def _bwd(s: State3D, u: Any, sb: State3D) -> tuple[State3D, Any, jax.Array]:
-            def _aug_loss(s_a: State3D, u_a: Any) -> tuple[jax.Array, jax.Array]:
+        def _bwd(
+            s: State3D, u: Any, sb: State3D
+        ) -> tuple[State3D, Any, jax.Array, ROS3StepDiagnostics | None]:
+            def _aug_loss(
+                s_a: State3D, u_a: Any
+            ) -> tuple[jax.Array, tuple[jax.Array, ROS3StepDiagnostics | None]]:
                 out = _call_hour(s_a, u_a, static_in)
                 lh = (
                     jnp.asarray(hour_loss_fn(out, aux_in), dtype=jnp.float64)
                     if hour_loss_fn is not None
                     else jnp.asarray(0.0, dtype=jnp.float64)
                 )
-                return lh + _float_vdot(out.state_end, sb), lh
+                return lh + _float_vdot(out.state_end, sb), (lh, out.ros3_diag)
 
-            (_, lh_val), (s_bar, u_bar) = jax.value_and_grad(
+            (_, (lh_val, bwd_diag)), (s_bar, u_bar) = jax.value_and_grad(
                 _aug_loss, argnums=(0, 1), has_aux=True, allow_int=True
             )(s, u)
             return (
                 _replace_float0_with_zeros(s, s_bar),
                 _replace_float0_with_zeros(u, u_bar),
                 lh_val,
+                bwd_diag,
             )
 
-        (s_bar, u_bar, lh_val), (s_hvp_raw, u_hvp_raw, lh_dot_val) = jax.jvp(
+        (s_bar, u_bar, lh_val, bwd_diag), (s_hvp_raw, u_hvp_raw, lh_dot_val, _) = jax.jvp(
             _bwd,
             (s_in, u_in, sb_out),
             (
@@ -4853,6 +5075,7 @@ def run_hourly_hvp(
             _replace_float0_with_zeros(u_in, u_hvp_raw),
             lh_val,
             lh_dot_val,
+            bwd_diag,
         )
 
     fwd_jvp_exec = jax.jit(_fwd_hour_jvp) if jit_hour else _fwd_hour_jvp
@@ -4897,6 +5120,33 @@ def run_hourly_hvp(
     fwd_total_loss = jnp.asarray(0.0, dtype=jnp.float64)
     fwd_total_loss_dot = jnp.asarray(0.0, dtype=jnp.float64)
     fwd_ran_full = False
+    ros3_diag_fwd: ROS3StepDiagnostics | None = None
+    ros3_diag_bwd: ROS3StepDiagnostics | None = None
+    ros3_diag_fwd_hours = 0
+    ros3_diag_bwd_hours = 0
+    used_resumed_fwd = False
+
+    def _abort_if_ros3_unfinished(
+        diag_acc: ROS3StepDiagnostics | None,
+        diag_inc: ROS3StepDiagnostics | None,
+        *,
+        phase: str,
+        hour: int | None = None,
+    ) -> None:
+        if (
+            fail_on_ros3_unfinished
+            and diag_inc is not None
+            and int(diag_inc.unfinished_cells) > 0
+        ):
+            _mark_checkpoint_aborted(ckpt_path, reason=f"ros3_unfinished_{phase}")
+            hr_lbl = f" at hour {hour}" if hour is not None else ""
+            diag_out = diag_acc if diag_acc is not None else diag_inc
+            raise ROS3UnfinishedError(
+                f"ROS3 exhausted max_steps in {int(diag_inc.unfinished_cells)} (step, cell) "
+                f"evaluation(s) (max_shortfall={float(diag_inc.max_shortfall_s):.3f}s) "
+                f"during the HVP {phase} sweep{hr_lbl}; aborting.",
+                ros3_diag=diag_out,
+            )
 
     if ckpt_path is not None:
         fwd_existing = 0
@@ -4909,22 +5159,35 @@ def run_hourly_hvp(
                 fwd_existing += 1
 
         if resume and fwd_existing == n_h + 1:
+            used_resumed_fwd = True
             state_final = _load_state3d_npz(
                 ckpt_path / f"fwd_state_h{n_h:04d}.npz", to_device=True
             )
             state_final_dot = _load_state3d_npz(
                 ckpt_path / f"fwd_state_dot_h{n_h:04d}.npz", to_device=True
             )
+            for h in range(n_h):
+                sidecar = _load_ros3_diag_npz(ckpt_path / f"fwd_ros3_diag_h{h:04d}.npz")
+                if sidecar is not None:
+                    ros3_diag_fwd_hours += 1
+                    ros3_diag_fwd = _merge_opt_ros3_step_diagnostics(ros3_diag_fwd, sidecar)
             outputs = None
         else:
             if resume and fwd_existing > 0:
                 start_idx = fwd_existing - 1
+                if start_idx > 0:
+                    used_resumed_fwd = True
                 state_cur = _load_state3d_npz(
                     ckpt_path / f"fwd_state_h{start_idx:04d}.npz", to_device=True
                 )
                 state_dot_cur = _load_state3d_npz(
                     ckpt_path / f"fwd_state_dot_h{start_idx:04d}.npz", to_device=True
                 )
+                for h in range(start_idx):
+                    sidecar = _load_ros3_diag_npz(ckpt_path / f"fwd_ros3_diag_h{h:04d}.npz")
+                    if sidecar is not None:
+                        ros3_diag_fwd_hours += 1
+                        ros3_diag_fwd = _merge_opt_ros3_step_diagnostics(ros3_diag_fwd, sidecar)
                 outputs = None
             else:
                 start_idx = 0
@@ -4961,10 +5224,19 @@ def run_hourly_hvp(
                 out_h, loss_h, state_dot_cur, loss_dot_h = fwd_jvp_exec(
                     state_cur, inp_h, static_h, aux_h, state_dot_cur, inp_dot_h
                 )
+                if out_h.ros3_diag is not None:
+                    ros3_diag_fwd_hours += 1
+                    ros3_diag_fwd = _merge_opt_ros3_step_diagnostics(ros3_diag_fwd, out_h.ros3_diag)
+                _abort_if_ros3_unfinished(ros3_diag_fwd, out_h.ros3_diag, phase="forward", hour=h)
                 if start_idx == 0:
                     fwd_total_loss = fwd_total_loss + loss_h
                     fwd_total_loss_dot = fwd_total_loss_dot + loss_dot_h
                 state_cur = out_h.state_end
+                # Write ROS3 sidecar BEFORE fwd_state so a crash cannot leave a state without its sidecar
+                if out_h.ros3_diag is not None:
+                    _save_ros3_diag_npz_atomic(
+                        ckpt_path / f"fwd_ros3_diag_h{h:04d}.npz", out_h.ros3_diag
+                    )
                 _save_state3d_npz_atomic(ckpt_path / f"fwd_state_h{h + 1:04d}.npz", state_cur)
                 _save_state3d_npz_atomic(
                     ckpt_path / f"fwd_state_dot_h{h + 1:04d}.npz", state_dot_cur
@@ -4999,6 +5271,10 @@ def run_hourly_hvp(
             out_h, loss_h, state_dot_cur, loss_dot_h = fwd_jvp_exec(
                 state_cur, inp_h, static_h, aux_h, state_dot_cur, inp_dot_h
             )
+            if out_h.ros3_diag is not None:
+                ros3_diag_fwd_hours += 1
+                ros3_diag_fwd = _merge_opt_ros3_step_diagnostics(ros3_diag_fwd, out_h.ros3_diag)
+            _abort_if_ros3_unfinished(ros3_diag_fwd, out_h.ros3_diag, phase="forward", hour=h)
             fwd_total_loss = fwd_total_loss + loss_h
             fwd_total_loss_dot = fwd_total_loss_dot + loss_dot_h
             state_cur = out_h.state_end
@@ -5007,6 +5283,21 @@ def run_hourly_hvp(
         state_final = state_cur
         state_final_dot = state_dot_cur
         fwd_ran_full = True
+
+    # Also enforce fail-fast on aggregated diagnostics loaded from resumed forward checkpoints
+    _abort_if_ros3_unfinished(ros3_diag_fwd, ros3_diag_fwd, phase="forward")
+    if ros3_diag_fwd_hours < n_h:
+        cov_msg = (
+            f"Incomplete forward ROS3 diagnostic coverage ({ros3_diag_fwd_hours}/{n_h} hours); "
+            "resumed checkpoints are missing fwd_ros3_diag_h*.npz sidecars or "
+            "hour_step_fn omitted ros3_diag."
+        )
+        if fail_on_ros3_unfinished:
+            raise RuntimeError(
+                f"{cov_msg} Cannot satisfy fail_on_ros3_unfinished=True without full coverage."
+            )
+        if used_resumed_fwd:
+            warnings.warn(cov_msg, UserWarning, stacklevel=2)
 
     # 2. Terminal boundary cotangent + tangent cotangent (or resume from reverse checkpoint)
     hour_grads: list[Any] = [None] * n_h
@@ -5122,9 +5413,13 @@ def run_hourly_hvp(
             if hour_loss_aux is not None
             else jnp.asarray(h, dtype=jnp.int32)
         )
-        state_bar, u_bar_h, state_bar_dot, u_hvp_h, lh_val, lh_dot_val = bwd_hvp_exec(
+        state_bar, u_bar_h, state_bar_dot, u_hvp_h, lh_val, lh_dot_val, bwd_diag_h = bwd_hvp_exec(
             s_h, inp_h, static_h, aux_h, state_bar, s_dot_h, inp_dot_h, state_bar_dot
         )
+        if bwd_diag_h is not None:
+            ros3_diag_bwd_hours += 1
+            ros3_diag_bwd = _merge_opt_ros3_step_diagnostics(ros3_diag_bwd, bwd_diag_h)
+        _abort_if_ros3_unfinished(ros3_diag_bwd, bwd_diag_h, phase="reverse", hour=h)
         hour_grads[h] = _to_host_tree(u_bar_h) if offload_to_host else u_bar_h
         hour_hvps[h] = _to_host_tree(u_hvp_h) if offload_to_host else u_hvp_h
         hour_losses[h] = lh_val
@@ -5190,4 +5485,8 @@ def run_hourly_hvp(
         state_final=state_final,
         state_final_dot=state_final_dot,
         outputs=outputs,
+        ros3_diag_fwd=ros3_diag_fwd,
+        ros3_diag_bwd=ros3_diag_bwd,
+        ros3_diag_fwd_hours=ros3_diag_fwd_hours,
+        ros3_diag_bwd_hours=ros3_diag_bwd_hours,
     )
