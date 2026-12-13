@@ -26,31 +26,76 @@ HVP_DIR="${OUT_ROOT}/hvp_8h_atlanta_nox"
 HVP_CKPT_DIR="${OUT_ROOT}/hvp_8h_atlanta_nox_ckpt"
 SWEEP_DIR="${OUT_ROOT}/hvp_8h_bruteforce_sweep"
 
+mkdir -p "${OUT_ROOT}"
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 
 # 1. Generate matched float64 hour-15 restart state if not already present
 if [[ ! -f "${RESTART_H15}" ]]; then
   echo "=== [1/3] Running 15h forward spin-up -> ${RESTART_H15} ==="
-  python scripts/run_12se1_gpu.py \
-    --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml \
-    --bundle-dir "${BUNDLE_DIR}" \
-    --output-dir "${SPINUP_DIR}" \
-    --cache-dir "${CACHE_DIR}" \
-    --hours 15 \
-    --restart-hours 15
+  SPINUP_CFG="${OUT_ROOT}/spinup_15h.yaml"
+  cat > "${SPINUP_CFG}" <<EOF
+bundle_dir: ${BUNDLE_DIR}
+output_dir: ${SPINUP_DIR}
+cache_dir: ${CACHE_DIR}
+mode: forward
+precision: fp64
+start_hour: 0
+hours: 15
+restart:
+  restart_every: 24
+  restart_hours: [15]
+physics:
+  sfc_hono: true
+  cmaq_iso_compat: true
+advanced:
+  chem_chunk_size: auto
+  aero_chunk_z: auto
+  phot_chunk_y: auto
+  cld_chunk_y: auto
+  checkpoint_chunks: auto
+  checkpoint_operators: auto
+EOF
+  python scripts/run_12se1_gpu.py "${SPINUP_CFG}"
 else
   echo "=== [1/3] Reusing existing hour-15 restart: ${RESTART_H15} ==="
 fi
 
 # 2. Run matched 8-hour Atlanta O3 2nd-order HVP (H * v_NOx, fp64, sfc_hono=true)
 echo "=== [2/3] Running matched 8h Atlanta O3 HVP -> ${HVP_DIR} ==="
-python scripts/run_12se1_gpu.py \
-  --config configs/12se1_atlanta_o3_hvp.yaml \
-  --bundle-dir "${BUNDLE_DIR}" \
-  --resume-from "${RESTART_H15}" \
-  --output-dir "${HVP_DIR}" \
-  --checkpoint-dir "${HVP_CKPT_DIR}" \
-  --cache-dir "${CACHE_DIR}"
+HVP_CFG="${OUT_ROOT}/hvp_8h_atlanta_nox.yaml"
+cat > "${HVP_CFG}" <<EOF
+bundle_dir: ${BUNDLE_DIR}
+output_dir: ${HVP_DIR}
+cache_dir: ${CACHE_DIR}
+mode: hvp
+precision: fp64
+start_hour: 15
+hours: 8
+restart:
+  resume_from: ${RESTART_H15}
+physics:
+  sfc_hono: true
+  cmaq_iso_compat: true
+  aqchem_smooth_ph: auto
+  volinorg_stop_grad_coarse_rev: auto
+sensitivity:
+  objective: o3
+  receptor_y: 39
+  receptor_x: 30
+  receptor_radius: 2
+  objective_hours: "15:23"
+  spatial_controls: true
+  ctrl_species: [NO, NO2, ISOP, TERP, FORM, OLE, TOL, XYLMN, NH3, SO2]
+  tangent_weights: "NO:1.0,NO2:1.0"
+  checkpoint_dir: ${HVP_CKPT_DIR}
+  reverse_checkpoint_every: 1
+advanced:
+  chem_chunk_size: auto
+  aero_chunk_z: auto
+  phot_chunk_y: auto
+  cld_chunk_y: auto
+EOF
+python scripts/run_12se1_gpu.py "${HVP_CFG}"
 
 # 3. Run matched brute-force nonlinear NOx/ISOP forward sweep
 echo "=== [3/3] Running matched brute-force NOx/ISOP sweep -> ${SWEEP_DIR} ==="

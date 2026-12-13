@@ -1,0 +1,69 @@
+# =============================================================================
+# CMAQ-JAX Standalone Preprocessing Configuration (EPA CMAQ v6.0 12SE1)
+# =============================================================================
+# Usage (CPU):
+#   python scripts/preprocess_cmaq.py configs/preprocess_12se1.yaml
+#
+# Mirrors EPA CMAQ `run_cctm.csh` (every physics toggle is positive: true = ON):
+#   - Normal multi-day fresh run: list all days under `dates` and keep
+#     `restart.new_start: true`. Day 2+ automatically carries chemical, BEIS4
+#     soil-NO, and STAGE NH3 soil state across midnight without restarting.
+#   - Continue from a previous CMAQ-JAX run: set `restart.new_start: false` and
+#     `restart.continue_from: ./outputs/day1`.
+#   - Restart from an EPA Fortran CMAQ run: set `restart.new_start: false` and
+#     either `restart.cgrid: /path/to/CCTM_CGRID.nc` or
+#     `restart.cmaq_restart_dir: /path/to/epa_day1_output`.
+# =============================================================================
+
+input_dir: ./data/12se1_raw/CMAQv6.0_2022_12SE1_Benchmark_2day_Input
+output_dir: ./data/bundle_12se1_48h
+dates: ["2022-07-01", "2022-07-02"]
+mech: cb6r5_ae7_aq                 # cb6r5_ae7_aq | cracmm2 | cracmm3
+
+# -----------------------------------------------------------------------------
+# Initial Conditions & Restart (mirrors CMAQ run_cctm.csh NEW_START)
+# -----------------------------------------------------------------------------
+# `icon`, `cgrid`, `cmaq_restart_dir`, and `continue_from` are strictly mutually
+# exclusive. Stray CCTM_CGRID files in `input_dir` are ignored on a new start.
+restart:
+  new_start: true                  # true = new start from ICON; false = restart
+  icon: null                       # null = auto-discover ICON in input_dir (when new_start=true)
+  cgrid: null                      # Explicit EPA CMAQ CCTM_CGRID*.nc (requires new_start=false)
+  cmaq_restart_dir: null           # EPA CMAQ output dir (auto-discovers CCTM_CGRID + optional MEDIA_CONC/BEIS_SOILOUT)
+  continue_from: null              # Prior CMAQ-JAX run dir (or restart_hour_*.npz) to continue from
+
+  # Optional auxiliary restart files (matching CMAQ: only used if specified & module enabled)
+  beis_soilinp: null               # Optional BEIS_SOILINP/BEIS_SOILOUT NetCDF or beis_soilout.npz
+  media_conc: null                 # Optional CCTM_MEDIA_CONC NetCDF or restart_hour_*.npz (CTM_ABFLUX=Y only)
+
+# -----------------------------------------------------------------------------
+# Dry Deposition & NH3 Bidirectional Exchange (true = enabled)
+# -----------------------------------------------------------------------------
+deposition:
+  depv_scheme: stage               # "stage" (CMAQ v6.0 STAGE + Emerson 2020) or "m3dry"
+  online_aero_depv: true           # Online Emerson (2020) aerosol Vd from live layer-0 AeroState
+  abflux: true                     # CTM_ABFLUX=Y (STAGE EPIC NH3 bidirectional exchange)
+  bidi_fert_nh3: true              # CTM_BIDI_FERT_NH3=Y (subtract DESID NH3_FERT)
+
+# -----------------------------------------------------------------------------
+# Inline Emissions, Clouds & Upper-Boundary Modules (true = enabled)
+# -----------------------------------------------------------------------------
+emissions:
+  beis4: true                      # CTM_BIOGEMIS_BE=Y (BEIS4 BVOCs)
+  soil_no: true                    # BEIS4 soil NO (hrno.F)
+  pt3d: true                       # CTM_PT3DEMIS=Y (elevated point/fire plumes)
+  ssemis: true                     # Sea-spray aerosol emissions (SSEMIS.F)
+  ltng: true                       # CTM_LTNG_NO=Y (lightning NO)
+  wbdust: true                     # CTM_WB_DUST=Y (windblown dust)
+  brown_veg: true                  # CTM_BROWN_VEG=Y (PV/NPV scaling in WBDUST)
+  pvo3: true                       # CTM_PVO3=Y (upper-tropospheric PV O3 scaling)
+  cldproc: true                    # Pack CloudMet3D fields for inline CLDPROC & PHOT_CLD
+
+# -----------------------------------------------------------------------------
+# Advanced / Optional Overrides (normally leave at defaults)
+# -----------------------------------------------------------------------------
+advanced:
+  pt3d_ipvert: 0                   # 0 = Turner default (12SE1 benchmark), 1 = Gillani
+  compress: false                  # true = smaller disk, slower load
+  beis_soilout: null               # Optional extra IOAPI NetCDF BEIS_SOILOUT path (beis_soilout.npz is always saved)
+  init_tstep: null                 # Optional explicit timestep index for multi-step ICON/CGRID NetCDF

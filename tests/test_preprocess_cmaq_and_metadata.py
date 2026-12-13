@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 import sys
 
@@ -279,12 +280,14 @@ def test_legacy_grid_bundle_backward_compatible(tmp_path: Path) -> None:
 
 
 def test_preprocess_cmaq_auto_domain_12us1_and_manifest(tmp_path: Path) -> None:
-    """Auto-discover a non-12SE1 domain (12US1, mcipv5.4) without --domain or --dates."""
+    """Auto-discover a non-12SE1 domain (12US1, mcipv5.4) without explicit domain or dates."""
     prep_mod = _load_script_module("scripts/preprocess_cmaq.py", "preprocess_cmaq_test")
     raw_dir = _build_synthetic_domain(tmp_path / "raw_12us1", domain="12US1", mcip_subdir="mcipv5.4")
     bundle_dir = tmp_path / "bundle_12us1"
+    cfg_p = tmp_path / "prep_12us1.json"
+    cfg_p.write_text(json.dumps({"input_dir": str(raw_dir), "output_dir": str(bundle_dir)}), encoding="utf-8")
 
-    summary = prep_mod.main(["--input-dir", str(raw_dir), "--output-dir", str(bundle_dir)])
+    summary = prep_mod.main([str(cfg_p)])
     assert summary["all_finite"] is True
     assert summary["domain"] == "12US1"
     assert summary["n_hourly_files"] == 2
@@ -313,29 +316,38 @@ def test_preprocess_cmaq_auto_domain_12us1_and_manifest(tmp_path: Path) -> None:
 
 
 def test_preprocess_cmaq_flat_urban_glob_overrides(tmp_path: Path) -> None:
-    """Explicit file/glob overrides work on a flat urban domain without --input-dir."""
+    """Explicit file/glob overrides work on a flat urban domain without input_dir."""
     prep_mod = _load_script_module("scripts/preprocess_cmaq.py", "preprocess_cmaq_flat")
     raw_dir = _build_synthetic_domain(tmp_path / "raw_la4km", domain="4km_LA", mcip_subdir="", flat=True)
     bundle_dir = tmp_path / "bundle_la4km"
-
-    summary = prep_mod.main(
-        [
-            "--output-dir", str(bundle_dir),
-            "--domain", "4km_LA",
-            "--gridcro2d", str(raw_dir / "GRIDCRO2D_220701.nc"),
-            "--griddot2d", str(raw_dir / "GRIDDOT2D_220701.nc"),
-            "--metcro3d", str(raw_dir / "METCRO3D_*.nc"),
-            "--metdot3d", str(raw_dir / "METDOT3D_*.nc"),
-            "--metcro2d", str(raw_dir / "METCRO2D_*.nc"),
-            "--icon", str(raw_dir / "ICON_v60_4km_LA_20220701.nc"),
-            "--bcon", str(raw_dir / "BCON_v60_4km_LA_202207.nc"),
-            "--emis", f"GRIDDED_EMIS={raw_dir / 'emis_mole_all_*.ncf'}",
-            "--disable-beis4",
-        ]
+    cfg_p = tmp_path / "prep_la4km.json"
+    cfg_p.write_text(
+        json.dumps(
+            {
+                "output_dir": str(bundle_dir),
+                "domain": "4km_LA",
+                "gridcro2d": str(raw_dir / "GRIDCRO2D_220701.nc"),
+                "griddot2d": str(raw_dir / "GRIDDOT2D_220701.nc"),
+                "metcro3d": str(raw_dir / "METCRO3D_*.nc"),
+                "metdot3d": str(raw_dir / "METDOT3D_*.nc"),
+                "metcro2d": str(raw_dir / "METCRO2D_*.nc"),
+                "icon": str(raw_dir / "ICON_v60_4km_LA_20220701.nc"),
+                "bcon": str(raw_dir / "BCON_v60_4km_LA_202207.nc"),
+                "emis": [f"GRIDDED_EMIS={raw_dir / 'emis_mole_all_*.ncf'}"],
+                "disable_beis4": True,
+            }
+        ),
+        encoding="utf-8",
     )
+
+    summary = prep_mod.main([str(cfg_p)])
     assert summary["all_finite"] is True
     assert summary["domain"] == "4km_LA"
-    assert (bundle_dir / "BUNDLE_MANIFEST.txt").is_file()
+    assert float(summary["total_wall_s"]) >= 0.0
+    assert summary["config_file"] == str(cfg_p)
+    manifest_txt = (bundle_dir / "BUNDLE_MANIFEST.txt").read_text(encoding="utf-8")
+    assert "Elapsed time" in manifest_txt
+    assert str(cfg_p) in manifest_txt
     meta = load_grid_metadata(bundle_dir)
     assert meta["xcell"] == 4000.0
 

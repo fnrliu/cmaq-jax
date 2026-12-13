@@ -36,7 +36,7 @@ import numpy as np
 
 from cmaq_jax.aero import build_aero_mech_map
 from cmaq_jax.box import CB6r5Model
-from cmaq_jax.config import parse_args_with_config, save_resolved_config
+from cmaq_jax.config import format_cmaq_jax_banner, parse_yaml_only_config, save_resolved_config
 from cmaq_jax.io_cmaq import load_bundle_mech_name, load_init_state_bundle, parse_species_mw_nml
 from cmaq_jax.mechanisms import (
     DEFAULT_MECHANISM,
@@ -413,12 +413,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: Sequence[str] | None = None) -> dict[str, object]:
-    args = parse_args_with_config(
+def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
+    args = parse_yaml_only_config(
         build_arg_parser(),
         argv,
         section="evaluate",
         required_fields=("jax_dir", "ref_dir", "output_dir"),
+        description="Evaluate CMAQ-JAX hourly outputs against EPA CMAQ NetCDFs (YAML config driven).",
+        template_hint="configs/12se1_cmaq_v6.0_benchmark_parity.yaml",
     )
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -787,7 +789,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         summary["baseline_delta"] = baseline_delta
 
     # Print formatted tables
-    print(f"=== CMAQ-JAX vs. EPA CMAQ v6.0 12SE1 Evaluation ({n_hours}h, non_finite={non_finite_count}) ===")
+    print(
+        format_cmaq_jax_banner(
+            f"Evaluation vs. EPA CMAQ v6.0 ({n_hours}h, non_finite={non_finite_count})"
+        )
+    )
     if gas_rows:
         print(_format_table("Surface Gas ACONC", gas_rows, "ppbV"))
     if elmo_rows:

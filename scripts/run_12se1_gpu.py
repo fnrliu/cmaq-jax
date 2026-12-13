@@ -39,7 +39,14 @@ from cmaq_jax.aelmo import compute_aelmo, save_aconc_and_aelmo_npz
 from cmaq_jax.aero import build_aero_mech_map, compute_pm25
 from cmaq_jax.aq_data import build_aq_data_table
 from cmaq_jax.box import CB6r5Model
-from cmaq_jax.config import parse_args_with_config, save_resolved_config
+from cmaq_jax.config import (
+    format_cmaq_jax_banner,
+    parse_bool_or_auto,
+    parse_int_or_auto,
+    parse_yaml_only_config,
+    save_resolved_config,
+)
+from cmaq_jax.hardware import format_auto_chunk_summary, resolve_auto_chunk_profile
 from cmaq_jax.driver_3d import (
     Grid3D,
     HourlyStepOutput,
@@ -56,10 +63,15 @@ from cmaq_jax.driver_3d import (
 from cmaq_jax.io_cmaq import (
     HourlyBundleLoader,
     load_bundle_mech_name,
+    load_cmaq_cgrid_state,
+    load_grid_metadata,
     load_init_state_bundle,
     load_init_state_metadata,
+    load_media_conc,
+    resolve_bundle_hour_timestamp,
     save_init_state_bundle,
 )
+from cmaq_jax.stage import AbfluxState
 from cmaq_jax.mechanisms import (
     DEFAULT_MECHANISM,
     SUPPORTED_MECHANISMS,
@@ -750,18 +762,38 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument("--hours", type=int, default=48, help="Number of simulation hours to run (default: 48).")
-    p.add_argument("--start-hour", type=int, default=0, help="Starting hourly bundle index (default: 0).")
+    p.add_argument(
+        "--start-hour",
+        type=int,
+        default=None,
+        help="Starting hourly bundle index (default: 0 for new start, or auto-inferred from resume_from).",
+    )
     p.add_argument("--dt-sec", type=float, default=300.0, help="Synchronization step [s] (default: 300.0).")
     p.add_argument("--steps-per-hour", type=int, default=12, help="Sync steps per hour (default: 12).")
     p.add_argument(
         "--chem-chunk-size",
-        type=int,
-        default=None,
-        help="Cell chunk size for chem_3d_step (default: 4096 for forward/ddm/hddm, 2048 for adjoint/hvp).",
+        type=parse_int_or_auto,
+        default="auto",
+        help="Cell chunk size for chem_3d_step (default: 'auto' hardware-tuned).",
     )
-    p.add_argument("--aero-chunk-z", type=int, default=1, help="Vertical layer chunk size for aero_3d_step (default: 1).")
-    p.add_argument("--phot-chunk-y", type=int, default=16, help="Row chunk size for phot_3d_step (default: 16).")
-    p.add_argument("--cld-chunk-y", type=int, default=16, help="Row chunk size for cldproc_3d_step (default: 16).")
+    p.add_argument(
+        "--aero-chunk-z",
+        type=parse_int_or_auto,
+        default="auto",
+        help="Vertical layer chunk size for aero_3d_step (default: 'auto' hardware-tuned).",
+    )
+    p.add_argument(
+        "--phot-chunk-y",
+        type=parse_int_or_auto,
+        default="auto",
+        help="Row chunk size for phot_3d_step (default: 'auto' hardware-tuned).",
+    )
+    p.add_argument(
+        "--cld-chunk-y",
+        type=parse_int_or_auto,
+        default="auto",
+        help="Row chunk size for cldproc_3d_step (default: 'auto' hardware-tuned).",
+    )
     p.add_argument("--cld-res-batch-size", type=int, default=None, help="Optional active-cell batch size for RESCLD.")
     p.add_argument("--cld-conv-batch-size", type=int, default=None, help="Optional active-column batch size for CONVCLD_ACM.")
     p.add_argument("--aqchem-max-substeps", type=int, default=256, help="Bounded I20C kinetic substep budget in aqchem (default: 256).")
@@ -800,7 +832,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "float64 restart checkpoints (e.g. '15,24,48' writes restart_hour_0015.npz after hour 14)."
         ),
     )
-    p.add_argument("--resume-from", type=Path, default=None, help="Optional float64 restart .npz checkpoint to resume from.")
+    p.add_argument(
+        "--resume-from",
+        type=Path,
+        default=None,
+        help=(
+            "Optional restart checkpoint to resume from: either a float64 CMAQ-JAX "
+            "restart_hour_*.npz (same-bundle or timestamp-matched cross-bundle) or an "
+            "EPA CMAQ CCTM_CGRID*.nc IOAPI NetCDF file."
+        ),
+    )
+    p.add_argument(
+        "--resume-tstep",
+        type=int,
+        default=None,
+        help="Optional explicit timestep index when --resume-from points to a multi-step CMAQ CGRID NetCDF.",
+    )
+    p.add_argument(
+        "--media-conc",
+        type=Path,
+        default=None,
+        help=(
+            "Optional CMAQ CCTM_MEDIA_CONC*.nc or CMAQ-JAX restart_hour_*.npz supplying "
+            "STAGE NH3 bidirectional soil Gamma1/Gamma2 when resuming from a CGRID NetCDF or overriding soil state."
+        ),
+    )
     p.add_argument(
         "--save-forward-checkpoints",
         type=Path,
@@ -995,24 +1051,57 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--no-prefetch", action="store_true", help="Disable background thread prefetching in HourlyBundleLoader.")
     p.add_argument(
-        "--no-checkpoint-chunks",
-        action="store_true",
-        help="Disable inner chunk-level rematerialization (faster compile on CPU or 80GB A100; default keeps it ON for 40GB A100).",
+        "--checkpoint-chunks",
+        type=parse_bool_or_auto,
+        default="auto",
+        help="Enable inner chunk-level rematerialization ('auto' = hardware/mode-tuned, or true/false).",
     )
     p.add_argument(
-        "--no-checkpoint-operators",
-        action="store_true",
-        help="Disable per-operator rematerialization inside step_3d (faster CPU dry-runs; default keeps it ON for GPU).",
+        "--checkpoint-operators",
+        type=parse_bool_or_auto,
+        default="auto",
+        help="Enable per-operator rematerialization inside step_3d ('auto' = hardware/mode-tuned, or true/false).",
     )
     return p
 
 
-def main(argv: Sequence[str] | None = None) -> dict[str, object]:
-    args = parse_args_with_config(
+def _resolve_resume_path(resume_from: Path) -> Path:
+    """Accept either a restart file (``.npz``/``.nc``) or a prior run directory (latest ``restart_hour_*.npz``)."""
+    p = Path(resume_from)
+    if p.is_dir():
+        cands = sorted(p.glob("restart_hour_*.npz"))
+        if not cands:
+            raise FileNotFoundError(
+                f"resume_from directory {p} contains no restart_hour_*.npz checkpoints."
+            )
+        return cands[-1]
+    if not p.is_file():
+        raise FileNotFoundError(f"resume_from path does not exist: {p}")
+    return p
+
+
+def _infer_start_hour_from_timestamp(
+    grid_meta: dict[str, object],
+    target_ts: Sequence[int],
+    n_avail: int,
+) -> int | None:
+    """Find the hour index in ``0..n_avail-1`` whose canonical UTC timestamp matches ``target_ts``."""
+    want = (int(target_ts[0]), int(target_ts[1]))
+    for h in range(n_avail):
+        ts_h = resolve_bundle_hour_timestamp(grid_meta, h)
+        if ts_h == want:
+            return h
+    return None
+
+
+def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
+    args = parse_yaml_only_config(
         build_arg_parser(),
         argv,
         section="run",
         required_fields=("bundle_dir", "output_dir"),
+        description="CMAQ-JAX 3D forward and sensitivity runner (YAML config driven).",
+        template_hint="configs/run_12se1.yaml",
     )
 
     jax.config.update("jax_enable_x64", True)
@@ -1022,13 +1111,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    save_resolved_config(out_dir, section="run", args=args)
 
     bundle_mech = load_bundle_mech_name(args.bundle_dir)
     if args.mech is not None and bundle_mech is not None:
         if normalize_mechanism_name(args.mech) != normalize_mechanism_name(bundle_mech):
             raise ValueError(
-                f"Mechanism mismatch: requested --mech={args.mech!r} but bundle "
+                f"Mechanism mismatch: requested mech={args.mech!r} but bundle "
                 f"{args.bundle_dir} was preprocessed for {bundle_mech!r}."
             )
     resolved_mech_name = args.mech or bundle_mech or DEFAULT_MECHANISM
@@ -1060,50 +1148,192 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         prefetch=(not args.no_prefetch),
     )
     grid: Grid3D = loader.grid
-    ic_start_hour_mismatch = (args.start_hour > 0) and (args.resume_from is None)
+    grid_meta = load_grid_metadata(args.bundle_dir)
+    bundle_fp = _fingerprint_bundle(args.bundle_dir)
+    expected_grid = [int(v) for v in loader.init_state.conc.shape[:3]]
+    n_avail = len(loader)
+
+    # Resolve directory resume_from (auto-pick latest restart_hour_*.npz) and optional auto start_hour
+    resolved_resume_path: Path | None = (
+        _resolve_resume_path(args.resume_from) if args.resume_from is not None else None
+    )
+    if args.start_hour is None:
+        inferred_sh: int | None = None
+        if resolved_resume_path is not None:
+            if resolved_resume_path.suffix.lower() in (".nc", ".ncf"):
+                _, _tmp_meta = load_cmaq_cgrid_state(
+                    resolved_resume_path,
+                    model.mech.species,
+                    spatial_shape=(expected_grid[0], expected_grid[1], expected_grid[2]),
+                    t_idx=args.resume_tstep,
+                )
+                cgrid_ts0 = _tmp_meta.get("restart_timestamp")
+                if cgrid_ts0 is not None:
+                    inferred_sh = _infer_start_hour_from_timestamp(grid_meta, cgrid_ts0, n_avail)
+            else:
+                _rm = load_init_state_metadata(resolved_resume_path)
+                same_b = (
+                    "bundle_fingerprint" not in _rm
+                    or str(_rm["bundle_fingerprint"]) == bundle_fp
+                )
+                if same_b and "restart_hour" in _rm:
+                    inferred_sh = int(_rm["restart_hour"])
+                elif "restart_timestamp" in _rm:
+                    inferred_sh = _infer_start_hour_from_timestamp(
+                        grid_meta, _rm["restart_timestamp"], n_avail
+                    )
+        args.start_hour = 0 if inferred_sh is None else int(inferred_sh)
+
+    if resolved_resume_path is not None:
+        args.resume_from = resolved_resume_path
+    resolved_cfg_path = save_resolved_config(out_dir, section="run", args=args)
+
+    start_ts = resolve_bundle_hour_timestamp(grid_meta, args.start_hour)
+    ic_start_hour_mismatch = (args.start_hour > 0) and (resolved_resume_path is None)
     if ic_start_hour_mismatch:
         print(
-            f"WARNING: --start-hour={args.start_hour} with no --resume-from checkpoint; "
+            f"WARNING: start_hour={args.start_hour} with no resume_from checkpoint; "
             f"pairing bundle hour-0 initial chemical state with hour-{args.start_hour} "
-            "meteorology/emissions. Supply --resume-from restart_hour_"
-            f"{args.start_hour:04d}.npz (or start from --start-hour 0 with --objective-hours) "
+            "meteorology/emissions. Set resume_from to restart_hour_"
+            f"{args.start_hour:04d}.npz (or start from start_hour: 0 with objective_hours) "
             "for a physically matched trajectory.",
             flush=True,
         )
-    bundle_fp = _fingerprint_bundle(args.bundle_dir)
-    if args.resume_from is not None:
-        restart_meta = load_init_state_metadata(args.resume_from)
-        if restart_meta:
-            rm_mismatches: list[str] = []
-            if "restart_hour" in restart_meta and int(restart_meta["restart_hour"]) != int(args.start_hour):
-                rm_mismatches.append(
-                    f"restart_hour: file={restart_meta['restart_hour']!r} != --start-hour={args.start_hour!r}"
+    force_abflux_fert_h0 = False
+    if resolved_resume_path is not None:
+        resume_p = resolved_resume_path
+        if resume_p.suffix.lower() in (".nc", ".ncf"):
+            state0, cgrid_meta = load_cmaq_cgrid_state(
+                resume_p,
+                model.mech.species,
+                aero_table=None if args.disable_aero else aero_table,
+                nr_names=None if args.disable_aero else aero_map.nr_names,
+                spatial_shape=(expected_grid[0], expected_grid[1], expected_grid[2]),
+                t_idx=args.resume_tstep,
+                target_ts=start_ts,
+                media_conc_path=args.media_conc,
+            )
+            cgrid_ts = cgrid_meta.get("restart_timestamp")
+            if cgrid_ts is not None and start_ts is not None:
+                if [int(cgrid_ts[0]), int(cgrid_ts[1])] != [int(start_ts[0]), int(start_ts[1])]:
+                    msg = (
+                        f"--resume-from={resume_p} CGRID timestamp mismatch: "
+                        f"file={cgrid_ts!r} != target_bundle={list(start_ts)!r}"
+                    )
+                    if args.allow_checkpoint_mismatch:
+                        print(f"WARNING: {msg} (continuing due to --allow-checkpoint-mismatch)", flush=True)
+                    else:
+                        raise ValueError(msg + ". Pass --allow-checkpoint-mismatch to override.")
+            if state0.abflux_state is None and loader.init_state.abflux_state is not None:
+                print(
+                    "WARNING: --resume-from CGRID NetCDF does not contain STAGE NH3 soil state "
+                    "and --media-conc was not provided; inheriting bundle init_state.npz Gamma1/Gamma2.",
+                    flush=True,
                 )
-            if "mech" in restart_meta and str(restart_meta["mech"]) != mech_spec.name:
-                rm_mismatches.append(
-                    f"mech: file={restart_meta['mech']!r} != current={mech_spec.name!r}"
+                state0 = dataclasses.replace(state0, abflux_state=loader.init_state.abflux_state)
+            elif (
+                args.media_conc is not None
+                and state0.abflux_state is not None
+                and args.start_hour == 0
+                and (start_ts is None or int(start_ts[1]) == 0)
+            ):
+                force_abflux_fert_h0 = True
+        else:
+            restart_meta = load_init_state_metadata(resume_p)
+            cross_bundle_verified = False
+            if restart_meta:
+                rm_mismatches: list[str] = []
+                if "mech" in restart_meta and str(restart_meta["mech"]) != mech_spec.name:
+                    rm_mismatches.append(
+                        f"mech: file={restart_meta['mech']!r} != current={mech_spec.name!r}"
+                    )
+                if "grid_shape" in restart_meta and list(restart_meta["grid_shape"]) != expected_grid:
+                    rm_mismatches.append(
+                        f"grid_shape: file={restart_meta['grid_shape']!r} != current={expected_grid!r}"
+                    )
+                same_bundle = (
+                    "bundle_fingerprint" not in restart_meta
+                    or str(restart_meta["bundle_fingerprint"]) == bundle_fp
                 )
-            expected_grid = [int(v) for v in loader.init_state.conc.shape[:3]]
-            if "grid_shape" in restart_meta and list(restart_meta["grid_shape"]) != expected_grid:
-                rm_mismatches.append(
-                    f"grid_shape: file={restart_meta['grid_shape']!r} != current={expected_grid!r}"
-                )
-            if "bundle_fingerprint" in restart_meta and str(restart_meta["bundle_fingerprint"]) != bundle_fp:
-                rm_mismatches.append(
-                    "bundle_fingerprint: restart file was generated from a different input bundle"
-                )
-            if rm_mismatches:
-                msg = (
-                    f"--resume-from={args.resume_from} metadata mismatch: "
-                    + "; ".join(rm_mismatches)
-                )
-                if args.allow_checkpoint_mismatch:
-                    print(f"WARNING: {msg} (continuing due to --allow-checkpoint-mismatch)", flush=True)
+                if same_bundle:
+                    if (
+                        "restart_hour" in restart_meta
+                        and int(restart_meta["restart_hour"]) != int(args.start_hour)
+                    ):
+                        rm_mismatches.append(
+                            f"restart_hour: file={restart_meta['restart_hour']!r} != --start-hour={args.start_hour!r}"
+                        )
                 else:
-                    raise ValueError(msg + ". Pass --allow-checkpoint-mismatch to override.")
-        state0, _ = load_init_state_bundle(args.resume_from)
+                    restart_ts = restart_meta.get("restart_timestamp")
+                    if restart_ts is not None and start_ts is not None:
+                        if [int(restart_ts[0]), int(restart_ts[1])] == [
+                            int(start_ts[0]),
+                            int(start_ts[1]),
+                        ]:
+                            cross_bundle_verified = True
+                            print(
+                                f"Cross-bundle restart verified by UTC timestamp "
+                                f"({start_ts[0]} {start_ts[1]:06d}): {resume_p}",
+                                flush=True,
+                            )
+                        else:
+                            rm_mismatches.append(
+                                f"restart_timestamp: file={restart_ts!r} != target_bundle={list(start_ts)!r} "
+                                "(cross-bundle restart requires matching UTC timestamp)"
+                            )
+                    else:
+                        rm_mismatches.append(
+                            "bundle_fingerprint: restart file was generated from a different input bundle"
+                        )
+                if rm_mismatches:
+                    msg = (
+                        f"--resume-from={resume_p} metadata mismatch: "
+                        + "; ".join(rm_mismatches)
+                    )
+                    if args.allow_checkpoint_mismatch:
+                        print(f"WARNING: {msg} (continuing due to --allow-checkpoint-mismatch)", flush=True)
+                    else:
+                        raise ValueError(msg + ". Pass --allow-checkpoint-mismatch to override.")
+            state0, _ = load_init_state_bundle(resume_p)
+            if args.media_conc is not None:
+                g1_mc, g2_mc = load_media_conc(
+                    args.media_conc,
+                    ny=expected_grid[1],
+                    nx=expected_grid[2],
+                    target_ts=start_ts,
+                )
+                state0 = dataclasses.replace(
+                    state0,
+                    abflux_state=AbfluxState.from_gammas(
+                        jnp.asarray(g1_mc, dtype=jnp.float64),
+                        jnp.asarray(g2_mc, dtype=jnp.float64),
+                    ),
+                )
+            if (
+                (cross_bundle_verified or args.media_conc is not None)
+                and state0.abflux_state is not None
+                and args.start_hour == 0
+                and (start_ts is not None and int(start_ts[1]) == 0)
+            ):
+                force_abflux_fert_h0 = True
     else:
         state0 = loader.init_state
+        if args.media_conc is not None:
+            g1_mc, g2_mc = load_media_conc(
+                args.media_conc,
+                ny=expected_grid[1],
+                nx=expected_grid[2],
+                target_ts=start_ts,
+            )
+            state0 = dataclasses.replace(
+                state0,
+                abflux_state=AbfluxState.from_gammas(
+                    jnp.asarray(g1_mc, dtype=jnp.float64),
+                    jnp.asarray(g2_mc, dtype=jnp.float64),
+                ),
+            )
+            if args.start_hour == 0 and (start_ts is None or int(start_ts[1]) == 0):
+                force_abflux_fert_h0 = True
     if args.disable_aero:
         state0 = dataclasses.replace(state0, aero=None, nr_conc=None, aero_ddep=None, nr_ddep=None)
     state0_fp = _fingerprint_state3d(state0)
@@ -1128,15 +1358,25 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
     ros3_cfg = ROS3Config(rtol=args.rtol, atol=args.atol, max_steps=args.ros3_max_steps)
     nz, ny, nx, _ = state0.conc.shape
     n_cells = nz * ny * nx
-    default_chem_chunk = 2048 if args.mode in ("adjoint", "hvp") else 4096
-    raw_chem_chunk = default_chem_chunk if args.chem_chunk_size is None else args.chem_chunk_size
-    chem_chunk = min(raw_chem_chunk, n_cells) if raw_chem_chunk > 0 else None
-    aero_chunk = min(args.aero_chunk_z, nz) if args.aero_chunk_z > 0 else None
-    phot_chunk = min(args.phot_chunk_y, ny) if args.phot_chunk_y > 0 else None
-    cld_chunk = min(args.cld_chunk_y, ny) if args.cld_chunk_y > 0 else None
-
-    ckpt_chunks = not args.no_checkpoint_chunks
-    ckpt_ops = not args.no_checkpoint_operators
+    chunk_profile = resolve_auto_chunk_profile(
+        nz=nz,
+        ny=ny,
+        nx=nx,
+        mode=args.mode,
+        precision=args.precision,
+        chem_chunk_size=args.chem_chunk_size,
+        aero_chunk_z=args.aero_chunk_z,
+        phot_chunk_y=args.phot_chunk_y,
+        cld_chunk_y=args.cld_chunk_y,
+        checkpoint_chunks=args.checkpoint_chunks,
+        checkpoint_operators=args.checkpoint_operators,
+    )
+    chem_chunk = chunk_profile.chem_chunk_size
+    aero_chunk = chunk_profile.aero_chunk_z
+    phot_chunk = chunk_profile.phot_chunk_y
+    cld_chunk = chunk_profile.cld_chunk_y
+    ckpt_chunks = chunk_profile.checkpoint_chunks
+    ckpt_ops = chunk_profile.checkpoint_operators
     aero_enabled = (not args.disable_aero) and (state0.aero is not None)
     grav_setl_enabled = aero_enabled and (not args.disable_grav_setl)
     # Peek hour start to check if bundle contains CloudMet3D and keep state0 PyTree invariant across hours
@@ -1263,7 +1503,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         "bundle_fingerprint": bundle_fp,
     }
 
-    def _strip_disabled_met(m: Met3D) -> Met3D:
+    def _strip_disabled_met(m: Met3D, *, hour_idx: int | None = None) -> Met3D:
         if (not cldproc_enabled) and (not phot_cloud_optics_enabled) and m.cloud_met is not None:
             m = dataclasses.replace(m, cloud_met=None)
         if (not online_aero_depv_enabled) and m.stage_aero_met is not None:
@@ -1272,6 +1512,19 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             m = dataclasses.replace(m, stage_aero_met=None)
         if (not abflux_enabled) and m.stage_bidi_met is not None:
             m = dataclasses.replace(m, stage_bidi_met=None)
+        elif (
+            force_abflux_fert_h0
+            and hour_idx is not None
+            and hour_idx == args.start_hour
+            and m.stage_bidi_met is not None
+        ):
+            m = dataclasses.replace(
+                m,
+                stage_bidi_met=dataclasses.replace(
+                    m.stage_bidi_met,
+                    apply_daily_fert=jnp.asarray(True, dtype=jnp.bool_),
+                ),
+            )
         if (not pvo3_enabled) and (
             m.pv is not None or m.pvo3_lat is not None or m.pvo3_gc is not None
         ):
@@ -1336,8 +1589,29 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             return_ros3_diagnostics=(args.mode == "forward"),
         )
 
+    init_state_source = (
+        str(resolved_resume_path)
+        if resolved_resume_path is not None
+        else str(args.bundle_dir / "init_state.npz")
+    )
+    init_state_label = (
+        f"resume_from={resolved_resume_path}"
+        if resolved_resume_path is not None
+        else f"bundle={args.bundle_dir / 'init_state.npz'}"
+    )
+    if args.media_conc is not None:
+        init_state_label += f" | media_conc={args.media_conc}"
+
     dev = jax.devices()[0]
-    print(f"=== CMAQ-JAX 12SE1 GPU Runner (mode={args.mode}, precision={args.precision}) ===", flush=True)
+    print(
+        format_cmaq_jax_banner(f"3D Simulation Runner (mode={args.mode}, precision={args.precision})"),
+        flush=True,
+    )
+    if getattr(args, "config", None) is not None:
+        print(f"Config       : {args.config}", flush=True)
+    print(f"Bundle dir   : {args.bundle_dir}", flush=True)
+    print(f"Output dir   : {out_dir}", flush=True)
+    print(f"Init state   : {init_state_label}", flush=True)
     print(f"Device       : {dev} (platform={dev.platform}, x64={jax.config.jax_enable_x64})", flush=True)
     print(
         f"Grid         : nz={nz}, ny={ny}, nx={nx} ({n_cells:,} cells, "
@@ -1350,7 +1624,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
     )
     print(f"Hours        : {args.start_hour}..{args.start_hour + n_hours - 1} ({n_hours}h, {args.steps_per_hour}x{args.dt_sec:.0f}s)", flush=True)
     print(f"Mechanism    : {mech_spec.name} ({model.mech.n_species} gas/het, {aero_table.n_aerospc} AE, {aero_map.n_nr} NR)", flush=True)
-    print(f"Chunking     : chem={chem_chunk}, aero_z={aero_chunk}, phot_y={phot_chunk}, cld_y={cld_chunk}", flush=True)
+    print(f"Hardware     : {format_auto_chunk_summary(chunk_profile)}", flush=True)
     if args.cache_dir is not None:
         print(f"XLA cache    : {args.cache_dir}", flush=True)
 
@@ -1358,7 +1632,14 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         "mode": args.mode,
         "precision": str(args.precision),
         "mech": mech_spec.name,
+        "config_file": str(args.config) if getattr(args, "config", None) is not None else None,
+        "bundle_dir": str(args.bundle_dir),
+        "output_dir": str(out_dir),
+        "init_state_source": init_state_source,
+        "media_conc": str(args.media_conc) if args.media_conc is not None else None,
+        "resolved_config_file": str(resolved_cfg_path),
         "device": str(dev),
+        "hardware_work_budget_gb": round(chunk_profile.work_budget_gb, 2),
         "grid_shape": [nz, ny, nx],
         "start_hour": args.start_hour,
         "n_hours": n_hours,
@@ -1378,7 +1659,14 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         "cmaq_iso_compat": bool(args.cmaq_iso_compat),
         "aqchem_smooth_ph": bool(aqchem_smooth_ph),
         "volinorg_stop_grad_coarse_rev": bool(volinorg_stop_grad_coarse_rev),
-        "chunking": {"chem": chem_chunk, "aero_z": aero_chunk, "phot_y": phot_chunk, "cld_y": cld_chunk},
+        "chunking": {
+            "chem": chem_chunk,
+            "aero_z": aero_chunk,
+            "phot_y": phot_chunk,
+            "cld_y": cld_chunk,
+            "checkpoint_chunks": ckpt_chunks,
+            "checkpoint_operators": ckpt_ops,
+        },
     }
 
     if args.mode == "forward":
@@ -1413,10 +1701,14 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             print(f"Fwd ckpts    : {fwd_ckpt_dir}", flush=True)
 
         t_run_start = time.perf_counter()
-        met_curr = _strip_disabled_met(met_peek)
+        met_curr = _strip_disabled_met(met_peek, hour_idx=args.start_hour)
         for offset in range(n_hours):
             h = args.start_hour + offset
-            met_next = _strip_disabled_met(loader.load_hour(h + 1)) if (h + 1) < n_avail else met_curr
+            met_next = (
+                _strip_disabled_met(loader.load_hour(h + 1), hour_idx=h + 1)
+                if (h + 1) < n_avail
+                else met_curr
+            )
 
             t0 = time.perf_counter()
             hr_out = step_hour_jit(state, met_curr, met_next)
@@ -1500,16 +1792,20 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
                 or (done_hours == n_hours)
             ):
                 ckpt_path = out_dir / f"restart_hour_{h + 1:04d}.npz"
+                ckpt_ts = resolve_bundle_hour_timestamp(grid_meta, h + 1)
+                restart_meta_out: dict[str, object] = {
+                    "restart_hour": int(h + 1),
+                    "mech": mech_spec.name,
+                    "grid_shape": [nz, ny, nx],
+                    "bundle_fingerprint": bundle_fp,
+                }
+                if ckpt_ts is not None:
+                    restart_meta_out["restart_timestamp"] = [int(ckpt_ts[0]), int(ckpt_ts[1])]
                 save_init_state_bundle(
                     ckpt_path,
                     state,
                     dtype=np.float64,
-                    metadata={
-                        "restart_hour": int(h + 1),
-                        "mech": mech_spec.name,
-                        "grid_shape": [nz, ny, nx],
-                        "bundle_fingerprint": bundle_fp,
-                    },
+                    metadata=restart_meta_out,
                 )
                 print(f"  -> Saved float64 restart checkpoint: {ckpt_path}", flush=True)
 
@@ -1534,13 +1830,22 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
                 ),
             }
         )
-        (out_dir / "run_summary.json").write_text(json.dumps(summary, indent=2))
+        summary_path = out_dir / "run_summary.json"
+        summary_path.write_text(json.dumps(summary, indent=2))
+        peak_vram = summary["peak_vram_gb"]
+        peak_vram_str = f", peak_vram={peak_vram:.2f} GB" if peak_vram is not None else ""
+        cold_str = f"{cold_compile_and_h0:.2f}s" if cold_compile_and_h0 is not None else "n/a"
         print(
             f"\nForward complete: total={total_wall:.2f}s, "
-            f"mean warm hour={summary['mean_warm_hour_s']:.2f}s, "
+            f"cold compile+h0={cold_str}, "
+            f"mean warm hour={summary['mean_warm_hour_s']:.2f}s{peak_vram_str}, "
             f"ros3_unfinished_cells={ros3_unfinished_total} "
-            f"(max_shortfall={ros3_max_shortfall_s_all:.3f}s, max_steps={ros3_max_steps_all})"
+            f"(max_shortfall={ros3_max_shortfall_s_all:.3f}s, max_steps={ros3_max_steps_all})",
+            flush=True,
         )
+        print(f"Outputs      : {out_dir}", flush=True)
+        print(f"Summary      : {summary_path}", flush=True)
+        print(f"Resolved cfg : {resolved_cfg_path}", flush=True)
         return summary
 
     # ------------------------------------------------------------------
@@ -1681,8 +1986,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
                 f"elapsed={elapsed_s:7.1f}s{vram_str}",
                 flush=True,
             )
-        ms = _strip_disabled_met(loader.load_hour(h))
-        me = _strip_disabled_met(loader.load_hour(h + 1)) if (h + 1) < n_avail else ms
+        ms = _strip_disabled_met(loader.load_hour(h), hour_idx=h)
+        me = _strip_disabled_met(loader.load_hour(h + 1), hour_idx=h + 1) if (h + 1) < n_avail else ms
         return ms, me
 
     def _hour_step_ctrl(st: State3D, scale: jax.Array, static_pair: tuple[Met3D, Met3D]) -> HourlyStepOutput:
@@ -1877,13 +2182,20 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             loss_acc = 0.0
             loss_dot_acc = 0.0
             for offset in range(n_hours):
+                t_h0 = time.perf_counter()
                 ms, me = _load_met_pair(offset)
                 (st, v), (st_dot, v_dot) = _ddm_hour(
                     st, st_dot, u_one, hour_tangents_jnp[offset], ms, me, hour_loss_aux[offset]
                 )
                 jax.block_until_ready(v_dot)
+                dt_h = time.perf_counter() - t_h0
                 loss_acc += float(v)
                 loss_dot_acc += float(v_dot)
+                print(
+                    f"[DDM Hour {args.start_hour + offset:04d}] wall={dt_h:6.2f}s | "
+                    f"loss_h={float(v):.6f} | dL/du_h={float(v_dot):.6e}",
+                    flush=True,
+                )
             total_wall = time.perf_counter() - t_sens_start
             sens_path = out_dir / "ddm_sensitivities.npz"
             np.savez(
@@ -1939,14 +2251,21 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             d1_acc = 0.0
             d2_acc = 0.0
             for offset in range(n_hours):
+                t_h0 = time.perf_counter()
                 ms, me = _load_met_pair(offset)
                 ((st, v), (st_d1, v_d1)), ((st_d2, _), (st_d12, v_d2)) = _hddm_hour(
                     st, st_d1, st_d2, st_d12, u_one, hour_tangents_jnp[offset], ms, me, hour_loss_aux[offset]
                 )
                 jax.block_until_ready(v_d2)
+                dt_h = time.perf_counter() - t_h0
                 loss_acc += float(v)
                 d1_acc += float(v_d1)
                 d2_acc += float(v_d2)
+                print(
+                    f"[HDDM Hour {args.start_hour + offset:04d}] wall={dt_h:6.2f}s | "
+                    f"loss_h={float(v):.6f} | d1_h={float(v_d1):.6e} | d2_h={float(v_d2):.6e}",
+                    flush=True,
+                )
             total_wall = time.perf_counter() - t_sens_start
             sens_path = out_dir / "hddm_sensitivities.npz"
             np.savez(
@@ -2051,7 +2370,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
                 flush=True,
             )
 
-    (out_dir / "run_summary.json").write_text(json.dumps(summary, indent=2))
+    summary_path = out_dir / "run_summary.json"
+    summary_path.write_text(json.dumps(summary, indent=2))
+    if "output_file" in summary:
+        print(f"Outputs      : {summary['output_file']}", flush=True)
+    print(f"Summary      : {summary_path}", flush=True)
+    print(f"Resolved cfg : {resolved_cfg_path}", flush=True)
     return summary
 
 

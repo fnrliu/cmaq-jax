@@ -43,6 +43,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
+import sys
 from typing import Any, Sequence
 
 import netCDF4
@@ -1390,6 +1391,366 @@ def export_adjoint_netcdf(
     }
 
 
+def _resolve_restart_npz_input(input_path: Path) -> Path:
+    """Resolve a single restart ``.npz`` file from an explicit file or forward output directory."""
+    p = Path(input_path)
+    if p.is_file():
+        return p
+    if p.is_dir():
+        cands = sorted(p.glob("restart_hour_*.npz"))
+        if cands:
+            return cands[-1]
+        init_p = p / "init_state.npz"
+        if init_p.is_file():
+            return init_p
+        raise FileNotFoundError(
+            f"No restart_hour_*.npz (or init_state.npz) found in {p} for CGRID/MEDIA_CONC export."
+        )
+    raise FileNotFoundError(f"Input path does not exist: {p}")
+
+
+def _resolve_restart_ioapi_timestamp(
+    restart_meta: dict[str, Any],
+    restart_path: Path,
+    grid_meta: dict[str, Any],
+) -> tuple[int, int]:
+    """Determine IOAPI ``(YYYYDDD, HHMMSS)`` timestamp for a restart checkpoint."""
+    rts = restart_meta.get("restart_timestamp")
+    if isinstance(rts, (list, tuple)) and len(rts) == 2 and int(rts[0]) > 0:
+        return (int(rts[0]), int(rts[1]))
+
+    hour_idx = (
+        int(restart_meta["restart_hour"])
+        if "restart_hour" in restart_meta
+        else _extract_hour_index(restart_path, 0)
+    )
+    tstep_sec = int(round(_tstep_to_seconds(int(grid_meta.get("tstep", 10000)))))
+    hjdate = grid_meta.get("hour_jdate")
+    hjtime = grid_meta.get("hour_jtime")
+    if hjdate is not None and hjtime is not None:
+        jd_arr = np.asarray(hjdate, dtype=np.int64).ravel()
+        jt_arr = np.asarray(hjtime, dtype=np.int64).ravel()
+        n = min(len(jd_arr), len(jt_arr))
+        if n > 0:
+            if 0 <= hour_idx < n and int(jd_arr[hour_idx]) > 0:
+                return (int(jd_arr[hour_idx]), int(jt_arr[hour_idx]))
+            if int(jd_arr[n - 1]) > 0:
+                dt0 = _ioapi_to_datetime(int(jd_arr[n - 1]), int(jt_arr[n - 1]))
+                if dt0 is not None:
+                    dt_t = dt0 + timedelta(seconds=(hour_idx - (n - 1)) * tstep_sec)
+                    return (
+                        dt_t.year * 1000 + dt_t.timetuple().tm_yday,
+                        dt_t.hour * 10000 + dt_t.minute * 100 + dt_t.second,
+                    )
+    sdate = int(grid_meta.get("sdate", 0) or 0)
+    stime = int(grid_meta.get("stime", 0) or 0)
+    dt_s = _ioapi_to_datetime(sdate, stime)
+    if dt_s is not None:
+        dt_t = dt_s + timedelta(seconds=hour_idx * tstep_sec)
+        return (
+            dt_t.year * 1000 + dt_t.timetuple().tm_yday,
+            dt_t.hour * 10000 + dt_t.minute * 100 + dt_t.second,
+        )
+    return (0, 0)
+
+
+def _write_ioapi_header(
+    ds: netCDF4.Dataset,
+    *,
+    nz: int,
+    ny: int,
+    nx: int,
+    var_names: Sequence[str],
+    jdate: int,
+    jtime: int,
+    grid_meta: dict[str, Any],
+    filedesc: str,
+) -> None:
+    """Populate standard IOAPI-3.2 dimensions, global attributes, and ``TFLAG``."""
+    n_vars = len(var_names)
+    ds.createDimension("TSTEP", 1)
+    ds.createDimension("DATE-TIME", 2)
+    ds.createDimension("LAY", nz)
+    ds.createDimension("VAR", n_vars)
+    ds.createDimension("ROW", ny)
+    ds.createDimension("COL", nx)
+
+    ds.FTYPE = np.int32(1)
+    ds.SDATE = np.int32(int(jdate))
+    ds.STIME = np.int32(int(jtime))
+    ds.TSTEP = np.int32(int(grid_meta.get("tstep", 10000)))
+    ds.NTHIK = np.int32(1)
+    ds.NCOLS = np.int32(nx)
+    ds.NROWS = np.int32(ny)
+    ds.NLAYS = np.int32(nz)
+    ds.NVARS = np.int32(n_vars)
+    for k, attr in (("gdtyp", "GDTYP"), ("vgtyp", "VGTYP")):
+        if k in grid_meta and grid_meta[k] is not None:
+            setattr(ds, attr, np.int32(int(grid_meta[k])))
+    for k, attr in (
+        ("p_alp", "P_ALP"),
+        ("p_bet", "P_BET"),
+        ("p_gam", "P_GAM"),
+        ("xcent", "XCENT"),
+        ("ycent", "YCENT"),
+        ("xorig", "XORIG"),
+        ("yorig", "YORIG"),
+        ("xcell", "XCELL"),
+        ("ycell", "YCELL"),
+        ("vgtop", "VGTOP"),
+    ):
+        if k in grid_meta and grid_meta[k] is not None:
+            val = grid_meta[k]
+            if not isinstance(val, np.ndarray):
+                setattr(ds, attr, np.float64(float(val)))
+    if "x3face" in grid_meta and grid_meta["x3face"] is not None:
+        ds.VGLVLS = np.asarray(grid_meta["x3face"], dtype=np.float32)
+    if "gdnam" in grid_meta and grid_meta["gdnam"]:
+        ds.GDNAM = f"{str(grid_meta['gdnam']):<16}"[:16]
+    setattr(ds, "VAR-LIST", "".join(f"{v:<16}" for v in var_names))
+    ds.FILEDESC = filedesc
+
+    tf = ds.createVariable("TFLAG", "i4", ("TSTEP", "VAR", "DATE-TIME"))
+    tf.units = "<YYYYDDD,HHMMSS>"
+    tf.long_name = "TFLAG"
+    tf.var_desc = "Timestep-valid flags:  (1) YYYYDDD or (2) HHMMSS"
+    tf[0, :, 0] = int(jdate)
+    tf[0, :, 1] = int(jtime)
+
+
+def _read_restart_meta_json(data: Any) -> dict[str, Any]:
+    if "_meta_json" not in data:
+        return {}
+    raw = data["_meta_json"].item()
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8")
+    try:
+        parsed = json.loads(str(raw))
+        return dict(parsed) if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def export_media_conc_netcdf(
+    restart_path: Path,
+    output_path: Path,
+    *,
+    grid_meta: dict[str, Any],
+    float64: bool = False,
+) -> dict[str, Any]:
+    """Export STAGE NH3 bidirectional ``Gamma1``/``Gamma2`` from a restart ``.npz`` to IOAPI ``CCTM_MEDIA_CONC``."""
+    rp = _resolve_restart_npz_input(restart_path)
+    with np.load(rp) as data:
+        if "abflux_gamma1" not in data or "abflux_gamma2" not in data:
+            raise KeyError(
+                f"Restart file {rp} does not contain abflux_gamma1/abflux_gamma2 for MEDIA_CONC export."
+            )
+        g1 = np.asarray(data["abflux_gamma1"], dtype=np.float64)
+        g2 = np.asarray(data["abflux_gamma2"], dtype=np.float64)
+        rmeta = _read_restart_meta_json(data)
+
+    ny, nx = g1.shape
+    jdate, jtime = _resolve_restart_ioapi_timestamp(rmeta, rp, grid_meta)
+    nc_dtype = "f8" if float64 else "f4"
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    var_names = ["Gamma1", "Gamma2"]
+
+    with netCDF4.Dataset(output_path, "w", format="NETCDF4_CLASSIC") as ds:
+        _write_ioapi_header(
+            ds,
+            nz=1,
+            ny=ny,
+            nx=nx,
+            var_names=var_names,
+            jdate=jdate,
+            jtime=jtime,
+            grid_meta=grid_meta,
+            filedesc="CMAQ-JAX STAGE NH3 bidirectional soil restart state (CCTM_MEDIA_CONC)",
+        )
+        for vname, arr, desc in (
+            ("Gamma1", g1, "Soil layer-1 NH3 emission potential [NH4+]/[H+]"),
+            ("Gamma2", g2, "Soil layer-2 NH3 emission potential [NH4+]/[H+]"),
+        ):
+            v = ds.createVariable(vname, nc_dtype, ("TSTEP", "LAY", "ROW", "COL"))
+            v.units = "1"
+            v.long_name = vname
+            v.var_desc = desc
+            v[0, 0, :, :] = arr.astype(np.float64 if float64 else np.float32)
+
+    return {
+        "mode": "media_conc",
+        "output_path": str(output_path),
+        "n_hours": 1,
+        "grid_shape": [1, ny, nx],
+        "timestamp": [jdate, jtime],
+        "variables": var_names,
+    }
+
+
+def export_cgrid_netcdf(
+    restart_path: Path,
+    output_path: Path,
+    *,
+    grid_meta: dict[str, Any],
+    mech_name: str | None = None,
+    float64: bool = False,
+) -> dict[str, Any]:
+    """Export a CMAQ-JAX ``restart_hour_*.npz`` checkpoint to an IOAPI ``CCTM_CGRID`` NetCDF.
+
+    Writes all gas mechanism species (``ppmV``), all present modal aerosol mass species
+    (``micrograms/m**3``), modal number (``NUMATKN``, ``NUMACC``, ``NUMCOR`` in ``m**-3``),
+    modal surface area (``SRFATKN``, ``SRFACC``, ``SRFCOR`` in ``m**2/m**3``), and all
+    non-reactive species (``ppmV``), matching EPA CMAQ ``CCTM_CGRID`` layout for restart
+    interoperability with both CMAQ-JAX and Fortran CMAQ.
+    """
+    rp = _resolve_restart_npz_input(restart_path)
+    with np.load(rp) as data:
+        if "conc" not in data:
+            raise KeyError(f"Restart file {rp} is missing 'conc' array required for CGRID export.")
+        conc = np.asarray(data["conc"], dtype=np.float64)
+        aero_mass = np.asarray(data["aero_mass"], dtype=np.float64) if "aero_mass" in data else None
+        aero_num = np.asarray(data["aero_num"], dtype=np.float64) if "aero_num" in data else None
+        aero_srf = np.asarray(data["aero_srf"], dtype=np.float64) if "aero_srf" in data else None
+        nr_conc = np.asarray(data["nr_conc"], dtype=np.float64) if "nr_conc" in data else None
+        rmeta = _read_restart_meta_json(data)
+
+    nz, ny, nx, n_spc = conc.shape
+    eff_mech = mech_name or rmeta.get("mech") or grid_meta.get("mech_name")
+
+    # Resolve species & modal aerosol names from cmaq_jax mechanism metadata when sizes match,
+    # falling back gracefully to grid_meta names for synthetic/minimal test bundles.
+    gas_names: list[str] = list(grid_meta.get("species_names", ()))
+    nr_names: list[str] = list(grid_meta.get("nr_names", ()))
+    aero_table = None
+    if eff_mech:
+        repo_src = Path(__file__).resolve().parents[1] / "src"
+        if str(repo_src) not in sys.path:
+            sys.path.insert(0, str(repo_src))
+        try:
+            from cmaq_jax.aero import build_aero_mech_map
+            from cmaq_jax.box import CB6r5Model
+
+            m_obj = CB6r5Model.from_mechanism(str(eff_mech))
+            amap = build_aero_mech_map(m_obj.mech, mech_name=str(eff_mech))
+            if len(m_obj.mech.species) == n_spc:
+                gas_names = [str(s) for s in m_obj.mech.species]
+            if nr_conc is not None and len(amap.nr_names) == nr_conc.shape[3]:
+                nr_names = [str(s) for s in amap.nr_names]
+            if aero_mass is not None and amap.aero_table.n_aerospc == aero_mass.shape[3]:
+                aero_table = amap.aero_table
+        except Exception:
+            aero_table = None
+
+    if len(gas_names) != n_spc:
+        gas_names = [f"SPC_{i:03d}" for i in range(n_spc)]
+    if nr_conc is not None and len(nr_names) != nr_conc.shape[3]:
+        nr_names = [f"NR_{i:03d}" for i in range(nr_conc.shape[3])]
+
+    # Assemble ordered (var_name, data_3d, units, desc) records.
+    # Note: CMAQ gas/het mechanisms include ~25 aerosol species names (e.g. ASO4J, ANO3J, ACLJ)
+    # for KHETERO; when aero_mass is present, authoritative modal aerosol mass takes precedence
+    # over any identically named placeholder in conc, matching EPA CMAQ CCTM_CGRID.
+    records: list[tuple[str, np.ndarray, str, str]] = []
+    var_to_idx: dict[str, int] = {}
+
+    def _add_rec(
+        vname: str,
+        arr3d: np.ndarray,
+        units: str,
+        desc: str,
+        *,
+        overwrite: bool = False,
+    ) -> None:
+        if vname in var_to_idx:
+            if overwrite:
+                records[var_to_idx[vname]] = (vname, arr3d, units, desc)
+            return
+        var_to_idx[vname] = len(records)
+        records.append((vname, arr3d, units, desc))
+
+    for i, sname in enumerate(gas_names):
+        _add_rec(sname, conc[..., i], "ppmV", f"Gas species {sname} mixing ratio")
+
+    if aero_mass is not None:
+        if aero_table is not None:
+            present = np.asarray(aero_table.mode_present, dtype=bool)
+            for i in range(aero_table.n_aerospc):
+                for m in range(aero_mass.shape[4]):
+                    if not present[i, m]:
+                        continue
+                    vname = aero_table.modal_name(i, m)
+                    _add_rec(
+                        vname,
+                        aero_mass[..., i, m],
+                        "micrograms/m**3",
+                        f"Modal aerosol mass {vname}",
+                        overwrite=True,
+                    )
+        else:
+            bulk_names = list(grid_meta.get("aero_species_names", ()))
+            if len(bulk_names) != aero_mass.shape[3]:
+                bulk_names = [f"AERO_{i:02d}" for i in range(aero_mass.shape[3])]
+            mode_suffix = ("I", "J", "K")
+            for i, bname in enumerate(bulk_names):
+                for m in range(min(aero_mass.shape[4], 3)):
+                    vname = f"{bname}{mode_suffix[m]}"
+                    _add_rec(
+                        vname,
+                        aero_mass[..., i, m],
+                        "micrograms/m**3",
+                        f"Modal aerosol mass {vname}",
+                        overwrite=True,
+                    )
+        if aero_num is not None:
+            for m, n_var in enumerate(("NUMATKN", "NUMACC", "NUMCOR")):
+                if m < aero_num.shape[3]:
+                    _add_rec(n_var, aero_num[..., m], "m**-3", f"Aerosol number {n_var}")
+        if aero_srf is not None:
+            for m, s_var in enumerate(("SRFATKN", "SRFACC", "SRFCOR")):
+                if m < aero_srf.shape[3]:
+                    _add_rec(s_var, aero_srf[..., m], "m**2/m**3", f"Aerosol surface area {s_var}")
+
+    if nr_conc is not None:
+        for i, nname in enumerate(nr_names):
+            _add_rec(nname, nr_conc[..., i], "ppmV", f"Non-reactive species {nname} mixing ratio")
+
+    jdate, jtime = _resolve_restart_ioapi_timestamp(rmeta, rp, grid_meta)
+    nc_dtype = "f8" if float64 else "f4"
+    out_dtype = np.float64 if float64 else np.float32
+    var_names = [r[0] for r in records]
+
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with netCDF4.Dataset(output_path, "w", format="NETCDF4_CLASSIC") as ds:
+        _write_ioapi_header(
+            ds,
+            nz=nz,
+            ny=ny,
+            nx=nx,
+            var_names=var_names,
+            jdate=jdate,
+            jtime=jtime,
+            grid_meta=grid_meta,
+            filedesc="CMAQ-JAX instantaneous 3D chemical restart state (CCTM_CGRID)",
+        )
+        for vname, arr3d, units, desc in records:
+            v = ds.createVariable(vname, nc_dtype, ("TSTEP", "LAY", "ROW", "COL"))
+            v.units = units
+            v.long_name = vname
+            v.var_desc = desc
+            v[0, :, :, :] = arr3d.astype(out_dtype)
+
+    return {
+        "mode": "cgrid",
+        "output_path": str(output_path),
+        "n_hours": 1,
+        "grid_shape": [nz, ny, nx],
+        "timestamp": [jdate, jtime],
+        "variables": var_names,
+    }
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Export CMAQ-JAX forward or adjoint .npz outputs to CF-1.8 compliant NetCDF-4."
@@ -1439,6 +1800,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
     mode_grp = p.add_mutually_exclusive_group()
     mode_grp.add_argument("--adjoint", action="store_true", help="Force adjoint/sensitivity export mode.")
     mode_grp.add_argument("--forward", action="store_true", help="Force forward concentration export mode.")
+    mode_grp.add_argument(
+        "--cgrid",
+        action="store_true",
+        help="Export a restart_hour_*.npz checkpoint as a CMAQ IOAPI CCTM_CGRID NetCDF.",
+    )
+    mode_grp.add_argument(
+        "--media-conc",
+        action="store_true",
+        help="Export STAGE NH3 bidirectional soil state from restart_hour_*.npz as IOAPI CCTM_MEDIA_CONC NetCDF.",
+    )
+    p.add_argument(
+        "--media-conc-out",
+        type=Path,
+        default=None,
+        help="Optional companion CCTM_MEDIA_CONC output path when exporting --cgrid.",
+    )
+    p.add_argument(
+        "--mech",
+        type=str,
+        default=None,
+        help="Optional mechanism name override for --cgrid export when grid.npz metadata is absent.",
+    )
+    p.add_argument(
+        "--float64",
+        action="store_true",
+        help="Write float64 variables in --cgrid / --media-conc mode (default: CMAQ standard float32).",
+    )
     p.add_argument(
         "--complevel",
         type=int,
@@ -1451,34 +1839,63 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     args = build_arg_parser().parse_args(argv)
-    forced_mode = "adjoint" if args.adjoint else ("forward" if args.forward else None)
-    mode, files = _detect_input_mode(args.input, forced_mode)
     grid_npz = _resolve_grid_npz_path(args.input, args.bundle_dir)
     grid_meta = load_grid_meta_np(grid_npz)
 
-    if mode == "forward":
-        res = export_forward_netcdf(
-            files,
+    if args.cgrid:
+        rp = _resolve_restart_npz_input(args.input)
+        files = [rp]
+        res = export_cgrid_netcdf(
+            rp,
             args.output,
             grid_meta=grid_meta,
-            species_spec=args.species,
-            surface_only=args.surface_only,
-            include_dep=args.include_dep,
-            to_ppb=args.ppb,
-            complevel=args.complevel,
+            mech_name=args.mech,
+            float64=bool(args.float64),
+        )
+        if args.media_conc_out is not None:
+            mc_res = export_media_conc_netcdf(
+                rp,
+                args.media_conc_out,
+                grid_meta=grid_meta,
+                float64=bool(args.float64),
+            )
+            res["media_conc_output_path"] = mc_res["output_path"]
+    elif args.media_conc:
+        rp = _resolve_restart_npz_input(args.input)
+        files = [rp]
+        res = export_media_conc_netcdf(
+            rp,
+            args.output,
+            grid_meta=grid_meta,
+            float64=bool(args.float64),
         )
     else:
-        res = export_adjoint_netcdf(
-            files,
-            args.output,
-            grid_meta=grid_meta,
-            species_spec=args.species,
-            surface_only=args.surface_only,
-            complevel=args.complevel,
-        )
+        forced_mode = "adjoint" if args.adjoint else ("forward" if args.forward else None)
+        mode, files = _detect_input_mode(args.input, forced_mode)
+        if mode == "forward":
+            res = export_forward_netcdf(
+                files,
+                args.output,
+                grid_meta=grid_meta,
+                species_spec=args.species,
+                surface_only=args.surface_only,
+                include_dep=args.include_dep,
+                to_ppb=args.ppb,
+                complevel=args.complevel,
+            )
+        else:
+            res = export_adjoint_netcdf(
+                files,
+                args.output,
+                grid_meta=grid_meta,
+                species_spec=args.species,
+                surface_only=args.surface_only,
+                complevel=args.complevel,
+            )
 
     size_mb = Path(res["output_path"]).stat().st_size / (1024.0 * 1024.0)
-    print(f"=== CMAQ-JAX CF-1.8 NetCDF-4 Export ({res['mode']}) ===")
+    hdr = "IOAPI Restart NetCDF" if res["mode"] in ("cgrid", "media_conc") else "CF-1.8 NetCDF-4"
+    print(f"=== CMAQ-JAX {hdr} Export ({res['mode']}) ===")
     print(f"  Input      : {args.input} ({len(files)} file(s))")
     print(f"  Grid meta  : {grid_npz if grid_npz is not None else 'none (using index coordinates)'}")
     print(f"  Output     : {res['output_path']} ({size_mb:.2f} MB)")

@@ -43,7 +43,14 @@ import numpy as np
 from cmaq_jax.aero import build_aero_mech_map, compute_pm25
 from cmaq_jax.aq_data import build_aq_data_table
 from cmaq_jax.box import CB6r5Model
-from cmaq_jax.config import parse_args_with_config, save_resolved_config
+from cmaq_jax.config import (
+    format_cmaq_jax_banner,
+    parse_bool_or_auto,
+    parse_int_or_auto,
+    parse_yaml_only_config,
+    save_resolved_config,
+)
+from cmaq_jax.hardware import resolve_auto_chunk_profile
 from cmaq_jax.driver_3d import (
     Grid3D,
     HourlyStepOutput,
@@ -186,10 +193,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--hours", type=int, default=2, help="Number of hours to verify (default: 2).")
     p.add_argument("--dt-sec", type=float, default=300.0, help="Sync step [s] (default: 300.0).")
     p.add_argument("--steps-per-hour", type=int, default=12, help="Sync steps per hour (default: 12).")
-    p.add_argument("--chem-chunk-size", type=int, default=2048, help="Cell chunk size for chem_3d_step (default: 2048).")
-    p.add_argument("--aero-chunk-z", type=int, default=1, help="Vertical layer chunk size for aero_3d_step (default: 1).")
-    p.add_argument("--phot-chunk-y", type=int, default=16, help="Row chunk size for phot_3d_step (default: 16).")
-    p.add_argument("--cld-chunk-y", type=int, default=16, help="Row chunk size for cldproc_3d_step (default: 16).")
+    p.add_argument("--chem-chunk-size", type=parse_int_or_auto, default="auto", help="Cell chunk size for chem_3d_step (default: 'auto').")
+    p.add_argument("--aero-chunk-z", type=parse_int_or_auto, default="auto", help="Vertical layer chunk size for aero_3d_step (default: 'auto').")
+    p.add_argument("--phot-chunk-y", type=parse_int_or_auto, default="auto", help="Row chunk size for phot_3d_step (default: 'auto').")
+    p.add_argument("--cld-chunk-y", type=parse_int_or_auto, default="auto", help="Row chunk size for cldproc_3d_step (default: 'auto').")
     p.add_argument("--cld-res-batch-size", type=int, default=None, help="Optional active-cell batch size for RESCLD.")
     p.add_argument("--cld-conv-batch-size", type=int, default=None, help="Optional active-column batch size for CONVCLD_ACM.")
     p.add_argument("--aqchem-max-substeps", type=int, default=256, help="Bounded I20C substep budget in aqchem.")
@@ -278,17 +285,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional comma-separated finite emission deltas for Taylor check (e.g. '-0.2,-0.5').",
     )
     p.add_argument("--no-prefetch", action="store_true")
-    p.add_argument("--no-checkpoint-chunks", action="store_true")
-    p.add_argument("--no-checkpoint-operators", action="store_true")
+    p.add_argument("--checkpoint-chunks", type=parse_bool_or_auto, default="auto")
+    p.add_argument("--checkpoint-operators", type=parse_bool_or_auto, default="auto")
     return p
 
 
-def main(argv: Sequence[str] | None = None) -> dict[str, object]:
-    args = parse_args_with_config(
+def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
+    args = parse_yaml_only_config(
         build_arg_parser(),
         argv,
         section="verify",
         required_fields=("bundle_dir", "output_dir"),
+        description="Verify CMAQ-JAX 1st/2nd-order AD sensitivities against finite differences (YAML config driven).",
+        template_hint="configs/12se1_cmaq_v6.0_benchmark_parity.yaml",
     )
     jax.config.update("jax_enable_x64", True)
     if args.cache_dir is not None:
@@ -357,12 +366,25 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
 
     nz, ny, nx, _ = state0.conc.shape
     n_cells = nz * ny * nx
-    chem_chunk = min(args.chem_chunk_size, n_cells) if args.chem_chunk_size > 0 else None
-    aero_chunk = min(args.aero_chunk_z, nz) if args.aero_chunk_z > 0 else None
-    phot_chunk = min(args.phot_chunk_y, ny) if args.phot_chunk_y > 0 else None
-    cld_chunk = min(args.cld_chunk_y, ny) if args.cld_chunk_y > 0 else None
-    ckpt_chunks = not args.no_checkpoint_chunks
-    ckpt_ops = not args.no_checkpoint_operators
+    chunk_profile = resolve_auto_chunk_profile(
+        nz=nz,
+        ny=ny,
+        nx=nx,
+        mode="hvp",
+        precision="fp64",
+        chem_chunk_size=args.chem_chunk_size,
+        aero_chunk_z=args.aero_chunk_z,
+        phot_chunk_y=args.phot_chunk_y,
+        cld_chunk_y=args.cld_chunk_y,
+        checkpoint_chunks=args.checkpoint_chunks,
+        checkpoint_operators=args.checkpoint_operators,
+    )
+    chem_chunk = chunk_profile.chem_chunk_size
+    aero_chunk = chunk_profile.aero_chunk_z
+    phot_chunk = chunk_profile.phot_chunk_y
+    cld_chunk = chunk_profile.cld_chunk_y
+    ckpt_chunks = chunk_profile.checkpoint_chunks
+    ckpt_ops = chunk_profile.checkpoint_operators
     ros3_cfg = ROS3Config(rtol=args.rtol, atol=args.atol, max_steps=args.ros3_max_steps)
 
     aero_enabled = (not args.disable_aero) and (state0.aero is not None)
@@ -598,12 +620,17 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         return loss_acc, d1_acc, time.perf_counter() - t0
 
     print(
-        f"=== CMAQ-JAX Sensitivity Verification ({n_hours}h from h={args.start_hour}, "
-        f"grid=({nz},{ny},{nx}), aero={aero_enabled}, grav_setl={grav_setl_enabled}, "
+        format_cmaq_jax_banner(
+            f"Sensitivity Verification ({n_hours}h from h={args.start_hour}, grid=({nz},{ny},{nx}))"
+        ),
+        flush=True,
+    )
+    print(
+        f"Physics      : aero={aero_enabled}, grav_setl={grav_setl_enabled}, "
         f"cldproc={cldproc_enabled}, phot_cld={phot_cloud_optics_enabled}[acm={phot_use_acm_cloud}], "
         f"online_aero_depv={online_aero_depv_enabled}, abflux={abflux_enabled}, "
         f"pvo3={pvo3_enabled}, sfc_hono={sfc_hono_enabled}, "
-        f"volinorg_stop_grad_coarse_rev={volinorg_stop_grad_coarse_rev}) ===",
+        f"volinorg_stop_grad_coarse_rev={volinorg_stop_grad_coarse_rev}",
         flush=True,
     )
 

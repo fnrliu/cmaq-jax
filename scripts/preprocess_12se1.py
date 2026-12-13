@@ -76,8 +76,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return _CORE.build_arg_parser(default_dates=_DEFAULT_12SE1_DATES)
 
 
-def main(argv: Sequence[str] | None = None) -> dict[str, object]:
-    """Run ``preprocess_cmaq`` with ``12SE1`` default dates."""
+def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
+    """Run ``preprocess_cmaq`` with ``12SE1`` default dates (YAML config driven)."""
     return _CORE.main(argv, default_dates=_DEFAULT_12SE1_DATES)
 
 

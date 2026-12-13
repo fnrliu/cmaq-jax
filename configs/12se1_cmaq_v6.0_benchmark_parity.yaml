@@ -1,15 +1,17 @@
 # =============================================================================
 # CMAQ-JAX Unified Case Configuration — EPA CMAQ v6.0 12SE1 48-Hour Benchmark
 # =============================================================================
-# Pass this single file to any stage script (both .yaml and .json are supported):
+# This single unified YAML contains all 4 stages (`preprocess`, `run`, `evaluate`,
+# `verify`) so an entire benchmark experiment lives in one file. You can also use
+# separate per-stage YAMLs (`configs/preprocess_12se1.yaml` + `configs/run_12se1.yaml`).
 #
-#   1. Preprocess (CPU): python scripts/preprocess_12se1.py --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
-#   2. Simulate   (GPU): python scripts/run_12se1_gpu.py    --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
-#   3. Evaluate   (CPU): python scripts/evaluate_12se1.py   --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
-#   4. Verify AD  (GPU): python scripts/verify_12se1_sensitivities.py --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
+#   1. Preprocess (CPU): python scripts/preprocess_cmaq.py configs/12se1_cmaq_v6.0_benchmark_parity.yaml
+#   2. Simulate   (GPU): python scripts/run_12se1_gpu.py   configs/12se1_cmaq_v6.0_benchmark_parity.yaml
+#   3. Evaluate   (CPU): python scripts/evaluate_12se1.py  configs/12se1_cmaq_v6.0_benchmark_parity.yaml
+#   4. Verify AD  (GPU): python scripts/verify_12se1_sensitivities.py configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 #
-# Any CLI flag overrides the value in this file (defaults < config < CLI).
-# Each stage writes `<output_dir>/resolved_config.json` for reproducibility.
+# All physics toggles are positive (true = enabled, matching CMAQ `Y`).
+# Hardware chunking and rematerialization default to `auto` (detected from GPU VRAM / CPU).
 # =============================================================================
 
 # Shared paths/dates automatically inherited by stages that accept those keys
@@ -25,27 +27,39 @@ preprocess:
   input_dir: ./data/12se1_raw/CMAQv6.0_2022_12SE1_Benchmark_2day_Input
   output_dir: ./data/bundle_12se1_48h
   mech: cb6r5_ae7_aq                 # cb6r5_ae7_aq | cracmm2 | cracmm3
-  compress: false                    # true = smaller disk, slower load
 
-  # Dry deposition & NH3 bidirectional exchange (CMAQ run_cctm.csh equivalents)
+  # Initial conditions & restart (mirrors CMAQ run_cctm.csh NEW_START)
+  restart:
+    new_start: true                  # true = fresh start from ICON; false = restart
+    icon: null                       # null = auto-discover ICON in input_dir
+    cgrid: null                      # Explicit EPA CMAQ CCTM_CGRID*.nc (mutually exclusive with icon)
+    cmaq_restart_dir: null           # EPA CMAQ output dir (auto-discovers CCTM_CGRID + optional MEDIA_CONC/BEIS_SOILOUT)
+    continue_from: null              # Prior CMAQ-JAX run output dir (auto-loads restart_hour_*.npz + optional beis_soilout.npz)
+    beis_soilinp: null               # Optional BEIS_SOILINP NetCDF or beis_soilout.npz
+    media_conc: null                 # Optional CCTM_MEDIA_CONC NetCDF or restart_hour_*.npz (CTM_ABFLUX=Y only)
+
+  # Dry deposition & NH3 bidirectional exchange (true = enabled)
   deposition:
     depv_scheme: stage               # "stage" (CMAQ v6.0 STAGE + Emerson 2020) or "m3dry"
     online_aero_depv: true           # Online Emerson (2020) aerosol Vd from live layer-0 AeroState
-    enable_abflux: true              # CTM_ABFLUX=Y (STAGE EPIC NH3 bidirectional exchange)
-    no_bidi_fert_nh3: false          # CTM_BIDI_FERT_NH3=Y (false => subtract DESID NH3_FERT)
+    abflux: true                     # CTM_ABFLUX=Y (STAGE EPIC NH3 bidirectional exchange)
+    bidi_fert_nh3: true              # CTM_BIDI_FERT_NH3=Y (subtract DESID NH3_FERT)
 
-  # Inline emission & upper-boundary modules (false = enabled; true = disable)
+  # Inline emissions, clouds & upper-boundary modules (true = enabled)
   emissions:
-    disable_beis4: false             # CTM_BIOGEMIS_BE=Y (BEIS4 BVOCs)
-    disable_soil_no: false           # BEIS4 soil NO (hrno.F)
-    disable_pt3d: false              # CTM_PT3DEMIS=Y (elevated point/fire plumes)
+    beis4: true                      # CTM_BIOGEMIS_BE=Y (BEIS4 BVOCs)
+    soil_no: true                    # BEIS4 soil NO (hrno.F)
+    pt3d: true                       # CTM_PT3DEMIS=Y (elevated point/fire plumes)
+    ssemis: true                     # Sea-spray aerosol emissions (SSEMIS.F)
+    ltng: true                       # CTM_LTNG_NO=Y (lightning NO)
+    wbdust: true                     # CTM_WB_DUST=Y (windblown dust)
+    brown_veg: true                  # CTM_BROWN_VEG=Y (PV/NPV scaling in WBDUST)
+    pvo3: true                       # CTM_PVO3=Y (upper-tropospheric PV O3 scaling)
+    cldproc: true                    # Pack CloudMet3D fields for inline CLDPROC & PHOT_CLD
+
+  advanced:
     pt3d_ipvert: 0                   # 0 = Turner default (12SE1 benchmark), 1 = Gillani
-    disable_ssemis: false            # Sea-spray aerosol emissions (SSEMIS.F)
-    disable_ltng: false              # CTM_LTNG_NO=Y (lightning NO)
-    enable_wbdust: true              # CTM_WB_DUST=Y (windblown dust)
-    disable_brown_veg: false         # CTM_BROWN_VEG=Y (PV/NPV scaling in WBDUST)
-    enable_pvo3: true                # CTM_PVO3=Y (upper-tropospheric PV O3 scaling)
-    disable_cldproc: false           # Pack CloudMet3D fields for inline CLDPROC & PHOT_CLD
+    compress: false                  # true = smaller disk, slower load
 
 # -----------------------------------------------------------------------------
 # Stage 2: 3D Forward or Sensitivity Execution (NVIDIA GPU or CPU)
@@ -58,46 +72,42 @@ run:
   hours: 48
   dt_sec: 300.0                      # Fixed synchronization time step [s]
   steps_per_hour: 12                 # 12 x 300 s = 1 hour
-  restart_every: 24                  # Write float64 restart_hour_XXXX.npz every N hours
-  resume_from: null                  # Set to restart_hour_0024.npz to resume an HPC job
 
-  # Physics toggles (CMAQ run_cctm.csh equivalents)
+  restart:
+    restart_every: 24                # Write float64 restart_hour_XXXX.npz every N hours
+    restart_hours: [15, 24, 48]      # Optional explicit checkpoint hours
+    resume_from: null                # Prior run dir, restart_hour_*.npz, or EPA CCTM_CGRID*.nc
+
+  # Physics toggles (true = enabled, matching CMAQ run_cctm.csh)
   physics:
-    disable_aero: false              # AERO7 modal aerosols + ISORROPIA II + ORGAER
-    disable_grav_setl: false         # CTM_GRAV_SETL=Y
-    disable_pvo3: false              # CTM_PVO3=Y (if present in bundle)
-    disable_cldproc: false           # ACM_AE7 resolved + convective clouds & AQCHEM
-    disable_phot_cloud_optics: false # PHOT QR/QS/QG cloud optics + CAL_CFRAC_3D
-    disable_phot_acm_cloud: false    # USE_ACM_CLOUD=Y (2-pass subgrid convective attenuation)
-    disable_online_aero_depv: false  # Online STAGE Emerson (2020) aerosol Vd
-    disable_abflux: false            # CTM_ABFLUX=Y (if present in bundle)
-    enable_sfc_hono: true            # CTM_SFC_HONO=Y (coupled surface 2 NO2 -> HONO + HNO3)
+    aero: true                       # AERO7 modal aerosols + ISORROPIA II + ORGAER
+    grav_setl: true                  # CTM_GRAV_SETL=Y
+    pvo3: true                       # CTM_PVO3=Y (if present in bundle)
+    cldproc: true                    # ACM_AE7 resolved + convective clouds & AQCHEM
+    phot_cloud_optics: true          # PHOT QR/QS/QG cloud optics + CAL_CFRAC_3D
+    phot_acm_cloud: true             # USE_ACM_CLOUD=Y (2-pass subgrid convective attenuation)
+    online_aero_depv: true           # Online STAGE Emerson (2020) aerosol Vd
+    abflux: true                     # CTM_ABFLUX=Y (if present in bundle)
+    sfc_hono: true                   # CTM_SFC_HONO=Y (coupled surface 2 NO2 -> HONO + HNO3)
     cmaq_iso_compat: true            # CMAQ v6.0 ISORROPIA II compatibility (forward M8 clamp + reverse CALCACT1)
 
-  # Gas solver & bounded substep budgets
-  solver:
-    rtol: 1.0e-3                     # ROS3 relative tolerance
-    atol: 1.0e-7                     # ROS3 absolute tolerance (1e-9 for tightest parity)
-    ros3_max_steps: 32               # Bounded ROS3 substep budget (increase to 128 if needed)
-    aqchem_max_substeps: 256         # Bounded AQCHEM I20C substep budget
+  # Advanced: hardware auto-chunking & solver budgets (leave at auto unless tuning manually)
+  advanced:
+    chem_chunk_size: auto
+    aero_chunk_z: auto
+    phot_chunk_y: auto
+    cld_chunk_y: auto
+    checkpoint_chunks: auto
+    checkpoint_operators: auto
+    prefetch: true
+    rtol: 1.0e-3
+    atol: 1.0e-7
+    ros3_max_steps: 32
+    aqchem_max_substeps: 256
     vdiff_max_substeps: 64
     hadv_max_substeps: 16
     hdiff_max_substeps: 32
     grav_setl_max_substeps: 11
-
-  # GPU memory & chunking profile
-  #   H100 NVL / 80GB   (fwd, fp64):  chem_chunk_size=16384, aero_chunk_z=35, phot/cld_chunk_y=80 (~11.3 GB VRAM, ~28 s/hr)
-  #   A100 40-80GB      (fwd, fp64):  chem_chunk_size=16384, aero_chunk_z=5,  phot/cld_chunk_y=40 (~10.3 GB VRAM)
-  #   A100/H100 80GB    (adj, fp64):  chem_chunk_size=2048,  aero_chunk_z=1,  phot/cld_chunk_y=16 (keep checkpointing on)
-  #   L4 24GB           (fwd, mixed): chem_chunk_size=1024,  aero_chunk_z=5,  phot/cld_chunk_y=16 (~8.8 GB VRAM, ~132 s/hr)
-  chunking:
-    chem_chunk_size: 16384
-    aero_chunk_z: 5
-    phot_chunk_y: 40
-    cld_chunk_y: 40
-    no_prefetch: false
-    no_checkpoint_chunks: true
-    no_checkpoint_operators: true
 
 # -----------------------------------------------------------------------------
 # Stage 3: Evaluation Against Official EPA CMAQ v6.0 NetCDF Reference (CPU)
@@ -106,7 +116,7 @@ evaluate:
   jax_dir: ./outputs/fwd_48h
   ref_dir: ./data/12se1_ref_output/CMAQv6.0_2022_12SE1_Benchmark_2day/output_CCTM_v6_gcc_Bench_2022_12SE1_cb6r5_ae7_aq
   output_dir: ./outputs/eval_48h
-  no_plots: false
+  plots: true
 
 # -----------------------------------------------------------------------------
 # Stage 4: 1st/2nd-Order AD Self-Consistency & Taylor Verification (GPU)
@@ -115,12 +125,15 @@ verify:
   output_dir: ./outputs/verify_ad_2h
   start_hour: 16
   hours: 2
-  enable_sfc_hono: true
+  sfc_hono: true
   cmaq_iso_compat: true
-  chem_chunk_size: 2048
-  aero_chunk_z: 1
   objective: o3_pm25                 # o3 | pm25 | o3_pm25
   ctrl_species: ["NO", "NO2", "SO2", "NH3"]
   fd_eps: 1.0e-4
   skip_second_order: false
   taylor_deltas: [-0.2, -0.5]
+  advanced:
+    chem_chunk_size: auto
+    aero_chunk_z: auto
+    phot_chunk_y: auto
+    cld_chunk_y: auto

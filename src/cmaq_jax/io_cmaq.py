@@ -21,6 +21,7 @@ import json
 from pathlib import Path
 import re
 from typing import Callable, Mapping, Sequence
+import warnings
 
 import jax.numpy as jnp
 import numpy as np
@@ -35,6 +36,7 @@ from .beis4 import (
     MXRHRS,
     SoilNoState,
     beis4_speciated_emissions,
+    epoch_sec_to_ioapi,
     hrno_step,
     init_soil_no_state,
     ioapi_to_epoch_sec,
@@ -726,6 +728,52 @@ def load_bundle_mech_name(bundle_dir: str | Path) -> str | None:
     return None
 
 
+def _ioapi_tstep_to_seconds(tstep: int) -> int:
+    t = int(tstep)
+    if t <= 0:
+        return 3600
+    hh = t // 10000
+    mm = (t // 100) % 100
+    ss = t % 100
+    sec = hh * 3600 + mm * 60 + ss
+    return sec if sec > 0 else 3600
+
+
+def resolve_bundle_hour_timestamp(
+    grid_meta: Mapping[str, object],
+    hour_idx: int,
+) -> tuple[int, int] | None:
+    """Resolve canonical IOAPI ``(YYYYDDD, HHMMSS)`` timestamp for ``hour_idx`` in a bundle.
+
+    Uses ``hour_jdate`` / ``hour_jtime`` from ``grid.npz`` when available (extrapolating
+    past the last entry by ``tstep`` seconds for an end-of-run ``restart_hour``), and falls
+    back to ``sdate`` / ``stime`` / ``tstep``. Returns ``None`` if no valid date metadata
+    is present.
+    """
+    idx = int(hour_idx)
+    if idx < 0:
+        return None
+    tstep_sec = _ioapi_tstep_to_seconds(int(grid_meta.get("tstep", 10000)))
+    hjdate = grid_meta.get("hour_jdate")
+    hjtime = grid_meta.get("hour_jtime")
+    if hjdate is not None and hjtime is not None:
+        jd_arr = np.asarray(hjdate, dtype=np.int64).ravel()
+        jt_arr = np.asarray(hjtime, dtype=np.int64).ravel()
+        n = min(len(jd_arr), len(jt_arr))
+        if n > 0:
+            if idx < n and int(jd_arr[idx]) > 0:
+                return _canonicalize_ioapi_timestamp(int(jd_arr[idx]), int(jt_arr[idx]))
+            if int(jd_arr[n - 1]) > 0:
+                base_sec = ioapi_to_epoch_sec(int(jd_arr[n - 1]), int(jt_arr[n - 1]))
+                return epoch_sec_to_ioapi(base_sec + (idx - (n - 1)) * tstep_sec)
+    sdate = int(grid_meta.get("sdate", 0) or 0)
+    stime = int(grid_meta.get("stime", 0) or 0)
+    if sdate > 0:
+        base_sec = ioapi_to_epoch_sec(sdate, stime)
+        return epoch_sec_to_ioapi(base_sec + idx * tstep_sec)
+    return None
+
+
 def save_init_state_bundle(
     path: str | Path,
     state: State3D,
@@ -878,6 +926,192 @@ def load_init_state_bundle(path: str | Path) -> tuple[State3D, AeroState | None]
             abflux_state=abflux_state,
         )
     return state, aero_state
+
+
+def load_media_conc(
+    path: str | Path,
+    *,
+    ny: int,
+    nx: int,
+    target_ts: tuple[int, int] | None = None,
+    t_idx: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Load STAGE NH3 bidirectional soil ``(gamma1, gamma2)`` from ``MEDIA_CONC`` or ``.npz``.
+
+    Supports:
+      - CMAQ-JAX ``restart_hour_*.npz`` / ``init_state.npz`` containing
+        ``abflux_gamma1`` and ``abflux_gamma2``.
+      - EPA CMAQ ``CCTM_MEDIA_CONC*.nc`` IOAPI NetCDF containing ``Gamma1`` and
+        ``Gamma2`` (case-insensitive). When ``t_idx`` is omitted, matches
+        ``target_ts`` against ``TFLAG`` if present and otherwise takes the final
+        timestep (``-1``, end-of-day soil state from the preceding day).
+    """
+    p = Path(path)
+    if p.suffix.lower() == ".npz":
+        with np.load(p) as data:
+            if "abflux_gamma1" not in data or "abflux_gamma2" not in data:
+                raise KeyError(
+                    f"Restart .npz {p} does not contain abflux_gamma1/abflux_gamma2."
+                )
+            g1 = np.asarray(data["abflux_gamma1"], dtype=np.float64)
+            g2 = np.asarray(data["abflux_gamma2"], dtype=np.float64)
+    else:
+        import netCDF4
+
+        with netCDF4.Dataset(p, "r") as ds:
+            avail_ci = {k.upper(): k for k in ds.variables.keys()}
+            k1 = avail_ci.get("GAMMA1")
+            k2 = avail_ci.get("GAMMA2")
+            if k1 is None or k2 is None:
+                raise KeyError(
+                    f"MEDIA_CONC NetCDF {p} must contain 'Gamma1' and 'Gamma2' "
+                    f"(found: {sorted(ds.variables.keys())[:20]})."
+                )
+            n_t = int(ds.variables[k1].shape[0])
+            if t_idx is not None:
+                sel = int(t_idx)
+                if sel < 0:
+                    sel += n_t
+                if sel < 0 or sel >= n_t:
+                    raise IndexError(f"t_idx={t_idx} out of range for {p} (TSTEP={n_t}).")
+            else:
+                sel = n_t - 1
+                if target_ts is not None and "TFLAG" in ds.variables:
+                    canon_target = _canonicalize_ioapi_timestamp(int(target_ts[0]), int(target_ts[1]))
+                    for ti in range(n_t):
+                        ts_i = _read_ioapi_jdate_jtime(ds, ti)
+                        if ts_i == canon_target:
+                            sel = ti
+                            break
+            a1 = _read_nc_var(ds, k1, t_idx=sel)
+            a2 = _read_nc_var(ds, k2, t_idx=sel)
+            g1 = a1[0] if a1.ndim == 3 else a1
+            g2 = a2[0] if a2.ndim == 3 else a2
+
+    if g1.shape != (ny, nx) or g2.shape != (ny, nx):
+        raise ValueError(
+            f"MEDIA_CONC {p} grid shape mismatch: got gamma1={g1.shape}, gamma2={g2.shape}, "
+            f"expected ({ny}, {nx})."
+        )
+    return np.asarray(g1, dtype=np.float64), np.asarray(g2, dtype=np.float64)
+
+
+def load_cmaq_cgrid_state(
+    path: str | Path,
+    mech_species: Sequence[str],
+    *,
+    aero_table: AeroTable | None = None,
+    nr_names: Sequence[str] | None = None,
+    spatial_shape: tuple[int, int, int] | None = None,
+    t_idx: int | None = None,
+    target_ts: tuple[int, int] | None = None,
+    media_conc_path: str | Path | None = None,
+) -> tuple[State3D, dict[str, object]]:
+    """Load an EPA CMAQ ``CCTM_CGRID`` or ``ICON`` IOAPI NetCDF into a float64 :class:`State3D`.
+
+    Args:
+        path: Path to a CMAQ ``CCTM_CGRID*.nc`` or ``ICON*.nc`` NetCDF file.
+        mech_species: Ordered gas mechanism species names ``(n_spc,)``.
+        aero_table: Optional :class:`AeroTable` for modal aerosol species
+            (``mass``, ``NUMATKN/ACC/COR``, ``SRFATKN/ACC/COR``).
+        nr_names: Optional ordered non-reactive species names ``(n_nr,)``.
+        spatial_shape: Optional expected ``(nz, ny, nx)`` grid shape to validate.
+        t_idx: Optional explicit timestep index (negative indices allowed). When
+            ``None``, matches ``target_ts`` against ``TFLAG`` if present; otherwise
+            uses ``0`` for single-step files and ``-1`` for multi-step files.
+        target_ts: Optional target IOAPI ``(YYYYDDD, HHMMSS)`` timestamp used to
+            select the matching timestep when ``t_idx`` is ``None``.
+        media_conc_path: Optional path to ``CCTM_MEDIA_CONC*.nc`` or a CMAQ-JAX
+            ``restart_hour_*.npz`` to populate ``State3D.abflux_state``.
+
+    Returns:
+        Tuple ``(state, meta)`` where ``meta`` records ``source_path``, ``t_idx``,
+        ``grid_shape``, and (when present in ``TFLAG``/``SDATE``)
+        ``restart_timestamp: [jdate, jtime]``.
+    """
+    import netCDF4
+
+    p = Path(path)
+    with netCDF4.Dataset(p, "r") as ds:
+        # Infer (TSTEP, nz, ny, nx) from dimensions or first 4D species variable
+        if all(d in ds.dimensions for d in ("TSTEP", "LAY", "ROW", "COL")):
+            n_t = int(len(ds.dimensions["TSTEP"]))
+            nz = int(len(ds.dimensions["LAY"]))
+            ny = int(len(ds.dimensions["ROW"]))
+            nx = int(len(ds.dimensions["COL"]))
+        else:
+            ref_var = next(
+                (v for name, v in ds.variables.items() if name != "TFLAG" and v.ndim == 4),
+                None,
+            )
+            if ref_var is None:
+                raise ValueError(f"Could not determine 4D (TSTEP, LAY, ROW, COL) shape from {p}.")
+            n_t, nz, ny, nx = (int(x) for x in ref_var.shape)
+
+        if spatial_shape is not None and (nz, ny, nx) != tuple(int(x) for x in spatial_shape):
+            raise ValueError(
+                f"CGRID/ICON file {p} grid shape {(nz, ny, nx)} != expected {tuple(spatial_shape)}."
+            )
+
+        if t_idx is not None:
+            sel = int(t_idx)
+            if sel < 0:
+                sel += n_t
+            if sel < 0 or sel >= n_t:
+                raise IndexError(f"t_idx={t_idx} out of range for {p} (TSTEP={n_t}).")
+        else:
+            sel = 0 if n_t == 1 else (n_t - 1)
+            if target_ts is not None and "TFLAG" in ds.variables:
+                canon_target = _canonicalize_ioapi_timestamp(int(target_ts[0]), int(target_ts[1]))
+                for ti in range(n_t):
+                    if _read_ioapi_jdate_jtime(ds, ti) == canon_target:
+                        sel = ti
+                        break
+
+        ts_sel = _read_ioapi_jdate_jtime(ds, sel) if ("TFLAG" in ds.variables or hasattr(ds, "SDATE")) else (0, 0)
+
+        conc0 = _stack_species_nc(ds, mech_species, t_idx=sel, spatial_shape=(nz, ny, nx))
+        aero0 = (
+            _read_aero_init_nc(ds, aero_table, t_idx=sel, spatial_shape=(nz, ny, nx))
+            if aero_table is not None
+            else None
+        )
+        nr_list = tuple(str(s).upper() for s in nr_names) if nr_names else ()
+        nr0 = (
+            _stack_species_nc(ds, nr_list, t_idx=sel, spatial_shape=(nz, ny, nx))
+            if len(nr_list) > 0
+            else None
+        )
+
+    abflux_state: AbfluxState | None = None
+    if media_conc_path is not None:
+        g1, g2 = load_media_conc(
+            media_conc_path,
+            ny=ny,
+            nx=nx,
+            target_ts=target_ts if target_ts is not None else (ts_sel if ts_sel[0] > 0 else None),
+        )
+        abflux_state = AbfluxState.from_gammas(
+            jnp.asarray(g1, dtype=jnp.float64),
+            jnp.asarray(g2, dtype=jnp.float64),
+        )
+
+    state = State3D.from_conc(
+        jnp.asarray(conc0, dtype=jnp.float64),
+        aero=aero0,
+        nr_conc=jnp.asarray(nr0, dtype=jnp.float64) if nr0 is not None else None,
+    )
+    if abflux_state is not None:
+        state = replace(state, abflux_state=abflux_state)
+
+    meta: dict[str, object] = {
+        "source_path": str(p),
+        "t_idx": int(sel),
+        "grid_shape": [int(nz), int(ny), int(nx)],
+    }
+    if ts_sel[0] > 0:
+        meta["restart_timestamp"] = [int(ts_sel[0]), int(ts_sel[1])]
+    return state, meta
 
 
 def _pack_aero_payload(prefix: str, aero: AeroState, dtype: np.dtype | type) -> dict[str, np.ndarray]:
@@ -2862,13 +3096,49 @@ def _read_beis_norm_emis(
 def _read_beis_soilinp(
     path: str | Path, ny: int, nx: int, *, start_hour: int = 0
 ) -> SoilNoState:
-    """Read CMAQ ``BEIS_SOILINP`` / ``BEIS_SOILOUT`` NetCDF file into a :class:`SoilNoState`."""
+    """Read CMAQ ``BEIS_SOILINP``/``BEIS_SOILOUT`` NetCDF or CMAQ-JAX ``beis_soilout.npz``."""
+    p = Path(path)
+    if p.suffix.lower() == ".npz":
+        with np.load(p) as data:
+            rain_24 = np.asarray(data["rainfall_24h"], dtype=np.float64)
+            ptype = np.asarray(data["ptype"], dtype=np.int32)
+            pulse_sec = np.asarray(data["pulse_sec"], dtype=np.int64)
+            if rain_24.shape != (MXRHRS, ny, nx) or ptype.shape != (ny, nx) or pulse_sec.shape != (ny, nx):
+                raise ValueError(
+                    f"BEIS soil state .npz {p} shape mismatch: rainfall_24h={rain_24.shape}, "
+                    f"ptype={ptype.shape}, pulse_sec={pulse_sec.shape}, expected ({MXRHRS}, {ny}, {nx}) / ({ny}, {nx})."
+                )
+            st = init_soil_no_state(
+                (ny, nx),
+                new_start=False,
+                start_hour=start_hour,
+                rainfall_24h=rain_24,
+                ptype=ptype,
+                pulse_sec=pulse_sec,
+            )
+            if "rain_idx" in data or "hours_recorded" in data:
+                r_idx = int(np.asarray(data["rain_idx"]).item()) if "rain_idx" in data else st.rain_idx
+                h_rec = (
+                    int(np.asarray(data["hours_recorded"]).item())
+                    if "hours_recorded" in data
+                    else st.hours_recorded
+                )
+                return SoilNoState(
+                    rainfall_24h=st.rainfall_24h,
+                    ptype=st.ptype,
+                    pulse_sec=st.pulse_sec,
+                    rain_idx=r_idx,
+                    hours_recorded=h_rec,
+                    new_start=bool(h_rec < MXRHRS),
+                )
+            return st
+
     import netCDF4
 
     rain_24 = np.zeros((MXRHRS, ny, nx), dtype=np.float64)
     ptype = np.zeros((ny, nx), dtype=np.int32)
     pulse_sec = np.zeros((ny, nx), dtype=np.int64)
-    with netCDF4.Dataset(path, "r") as ds:
+    with netCDF4.Dataset(p, "r") as ds:
         avail_upper = {v.upper(): v for v in ds.variables.keys()}
         if "PTYPE" in avail_upper:
             arr = _read_nc_var(ds, avail_upper["PTYPE"], t_idx=0)
@@ -2899,6 +3169,141 @@ def _read_beis_soilinp(
         ptype=ptype,
         pulse_sec=pulse_sec,
     )
+
+
+def save_beis_soilout_npz(
+    path: str | Path,
+    soil_state: SoilNoState,
+    *,
+    metadata: Mapping[str, object] | None = None,
+) -> Path:
+    """Save end-of-bundle BEIS4 :class:`SoilNoState` to ``beis_soilout.npz`` for day-to-day chaining."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, np.ndarray] = {
+        "rainfall_24h": np.asarray(soil_state.rainfall_24h, dtype=np.float64),
+        "ptype": np.asarray(soil_state.ptype, dtype=np.int32),
+        "pulse_sec": np.asarray(soil_state.pulse_sec, dtype=np.int64),
+        "rain_idx": np.asarray(int(soil_state.rain_idx), dtype=np.int32),
+        "hours_recorded": np.asarray(int(soil_state.hours_recorded), dtype=np.int32),
+    }
+    if metadata is not None:
+        payload["_meta_json"] = np.asarray(json.dumps(dict(metadata), sort_keys=True))
+    np.savez(out_path, **payload)
+    return out_path
+
+
+def write_beis_soilout_netcdf(
+    path: str | Path,
+    soil_state: SoilNoState,
+    *,
+    crs_meta: Mapping[str, object] | None = None,
+    jdate: int = 0,
+    jtime: int = 0,
+) -> Path:
+    """Write a CMAQ-compatible IOAPI ``BEIS_SOILOUT`` NetCDF file from :class:`SoilNoState`."""
+    import netCDF4
+
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    rain_24 = np.asarray(soil_state.rainfall_24h, dtype=np.float32)
+    ptype = np.asarray(soil_state.ptype, dtype=np.int32)
+    pulse_sec = np.asarray(soil_state.pulse_sec, dtype=np.int64)
+    _, ny, nx = rain_24.shape
+
+    uniq_secs, inv = np.unique(pulse_sec.ravel(), return_inverse=True)
+    uniq_jd = np.zeros(len(uniq_secs), dtype=np.int32)
+    uniq_jt = np.zeros(len(uniq_secs), dtype=np.int32)
+    for idx_u, sec_val in enumerate(uniq_secs):
+        jd_u, jt_u = epoch_sec_to_ioapi(int(sec_val))
+        uniq_jd[idx_u] = jd_u
+        uniq_jt[idx_u] = jt_u
+    pdate_2d = uniq_jd[inv].reshape(ny, nx)
+    ptime_2d = uniq_jt[inv].reshape(ny, nx)
+
+    var_names = [f"RAINFALL{h + 1:02d}" for h in range(MXRHRS)] + [
+        "PTYPE",
+        "PULSEDATE",
+        "PULSETIME",
+    ]
+    n_vars = len(var_names)
+
+    with netCDF4.Dataset(out_path, "w", format="NETCDF4_CLASSIC") as ds:
+        ds.createDimension("TSTEP", 1)
+        ds.createDimension("DATE-TIME", 2)
+        ds.createDimension("LAY", 1)
+        ds.createDimension("VAR", n_vars)
+        ds.createDimension("ROW", ny)
+        ds.createDimension("COL", nx)
+
+        ds.FTYPE = np.int32(1)
+        ds.SDATE = np.int32(int(jdate))
+        ds.STIME = np.int32(int(jtime))
+        ds.TSTEP = np.int32(10000)
+        ds.NTHIK = np.int32(1)
+        ds.NCOLS = np.int32(nx)
+        ds.NROWS = np.int32(ny)
+        ds.NLAYS = np.int32(1)
+        ds.NVARS = np.int32(n_vars)
+        if crs_meta is not None:
+            for k, attr in (
+                ("gdtyp", "GDTYP"),
+                ("vgtyp", "VGTYP"),
+            ):
+                if k in crs_meta and crs_meta[k] is not None:
+                    setattr(ds, attr, np.int32(int(crs_meta[k])))
+            for k, attr in (
+                ("p_alp", "P_ALP"),
+                ("p_bet", "P_BET"),
+                ("p_gam", "P_GAM"),
+                ("xcent", "XCENT"),
+                ("ycent", "YCENT"),
+                ("xorig", "XORIG"),
+                ("yorig", "YORIG"),
+                ("xcell", "XCELL"),
+                ("ycell", "YCELL"),
+                ("vgtop", "VGTOP"),
+            ):
+                if k in crs_meta and crs_meta[k] is not None:
+                    setattr(ds, attr, np.float64(float(crs_meta[k])))
+            if "gdnam" in crs_meta and crs_meta["gdnam"]:
+                ds.GDNAM = f"{str(crs_meta['gdnam']):<16}"[:16]
+        setattr(ds, "VAR-LIST", "".join(f"{v:<16}" for v in var_names))
+        ds.FILEDESC = "CMAQ-JAX BEIS4 soil NO restart state (BEIS_SOILOUT)"
+
+        tf = ds.createVariable("TFLAG", "i4", ("TSTEP", "VAR", "DATE-TIME"))
+        tf.units = "<YYYYDDD,HHMMSS>"
+        tf.long_name = "TFLAG"
+        tf.var_desc = "Timestep-valid flags:  (1) YYYYDDD or (2) HHMMSS"
+        tf[0, :, 0] = int(jdate)
+        tf[0, :, 1] = int(jtime)
+
+        for h in range(MXRHRS):
+            v = ds.createVariable(f"RAINFALL{h + 1:02d}", "f4", ("TSTEP", "LAY", "ROW", "COL"))
+            v.units = "cm"
+            v.long_name = f"RAINFALL{h + 1:02d}"
+            v.var_desc = f"Hourly rainfall slot {h + 1:02d} (RN+RC)"
+            v[0, 0, :, :] = rain_24[h]
+
+        v_pt = ds.createVariable("PTYPE", "i4", ("TSTEP", "LAY", "ROW", "COL"))
+        v_pt.units = "1"
+        v_pt.long_name = "PTYPE"
+        v_pt.var_desc = "BEIS4 YL95 rainfall pulse type (0..3)"
+        v_pt[0, 0, :, :] = ptype
+
+        v_pd = ds.createVariable("PULSEDATE", "i4", ("TSTEP", "LAY", "ROW", "COL"))
+        v_pd.units = "YYYYDDD"
+        v_pd.long_name = "PULSEDATE"
+        v_pd.var_desc = "Pulse start Julian date YYYYDDD"
+        v_pd[0, 0, :, :] = pdate_2d
+
+        v_ptm = ds.createVariable("PULSETIME", "i4", ("TSTEP", "LAY", "ROW", "COL"))
+        v_ptm.units = "HHMMSS"
+        v_ptm.long_name = "PULSETIME"
+        v_ptm.var_desc = "Pulse start UTC time HHMMSS"
+        v_ptm[0, 0, :, :] = ptime_2d
+
+    return out_path
 
 
 def _read_aero_bcon_nc(
@@ -3001,14 +3406,24 @@ def _load_epic_abflux_daily(
     ny: int,
     nx: int,
     start_jdate: int,
+    media_conc_path: str | Path | None = None,
+    new_start: bool = True,
+    target_ts0: tuple[int, int] | None = None,
 ) -> tuple[AbfluxState, dict[int, dict[str, np.ndarray | float]], list[int]]:
     """Read EPIC ``E2C_LU``, ``E2C_SOIL``, and daily ``E2C_CHEM`` files for STAGE NH3 BIDI.
 
     Matches CMAQ v6.0 ``centralized_io_module.F`` ``depv_data_setup`` (L5514-5792) and
     ``NH3_BIDI_MOD.F`` ``Init_NH3_Bidi`` (L199-374):
-      - Day 1 (earliest date / ``start_jdate``) uses ``medc_avail=False`` to initialize
-        ``AbfluxState(gamma1, gamma2)`` and daily soil forcing.
-      - Day 2+ uses ``medc_avail=True`` to compute daily ``delta_gamma1_day`` /
+      - When ``media_conc_path`` is ``None`` (cold start), Day 1 initializes
+        ``init_abflux_state`` using ``medc_avail=False`` while still computing
+        ``medc_avail=True`` ``delta_gamma1_day``/``delta_gamma2_day`` so runtime
+        cross-bundle restarts can apply Day-1 fertilization cleanly if resumed from
+        a prior day's ``restart_hour_*.npz``.
+      - When ``media_conc_path`` is provided (restart), Day 1 initializes
+        ``init_abflux_state`` from ``MEDIA_CONC`` (``Gamma1``/``Gamma2``) or a
+        CMAQ-JAX ``restart_hour_*.npz``, and computes ``medc_avail=True`` daily
+        increments to be applied at ``t=0`` by ``apply_daily_abflux_fert``.
+      - Day 2+ always uses ``medc_avail=True`` to compute daily ``delta_gamma1_day`` /
         ``delta_gamma2_day`` increments (from ``L1_ANH3``, ``L2_ANH3``, and ``GMN``)
         and refreshed daily ``mhp*``, ``bds*``, ``knit*``, ``c_gam``.
 
@@ -3051,6 +3466,24 @@ def _load_epic_abflux_daily(
     epic_by_jdate: dict[int, dict[str, np.ndarray | float]] = {}
     init_abflux_state: AbfluxState | None = None
 
+    gamma_prev_pair: tuple[np.ndarray, np.ndarray] | None = None
+    if media_conc_path is not None:
+        gamma_prev_pair = load_media_conc(
+            media_conc_path,
+            ny=ny,
+            nx=nx,
+            target_ts=target_ts0,
+        )
+    elif not new_start:
+        warnings.warn(
+            "enable_abflux=True with new_start=False but no media_conc_path was supplied; "
+            "initializing init_state.npz Gamma1/Gamma2 from EPIC cold-start values. "
+            "Pass --media-conc (or runtime --resume-from with a prior restart_hour_*.npz) "
+            "to carry forward the previous day's soil NH3 pool.",
+            UserWarning,
+            stacklevel=2,
+        )
+
     for jd in sorted_jdates:
         p = chem_records[jd]
         with netCDF4.Dataset(p, "r") as ds_c:
@@ -3078,8 +3511,8 @@ def _load_epic_abflux_daily(
                 else None
             )
 
-        is_cold_start = jd == first_jdate
-        ep = init_nh3_bidi_epic_np(
+        is_first_day = jd == first_jdate
+        ep_restart = init_nh3_bidi_epic_np(
             beld_ag_pct=beld_ag_pct,
             phs1=phs1,
             phs2=phs2,
@@ -3095,13 +3528,50 @@ def _load_epic_abflux_daily(
             f1_nh4=f1_nh4,
             f2_nh4=f2_nh4,
             jdate=jd,
-            medc_avail=(not is_cold_start),
+            medc_avail=True,
+            gamma1_prev=gamma_prev_pair[0] if (is_first_day and gamma_prev_pair is not None) else None,
+            gamma2_prev=gamma_prev_pair[1] if (is_first_day and gamma_prev_pair is not None) else None,
         )
-        if is_cold_start:
-            init_abflux_state = AbfluxState.from_gammas(
-                jnp.asarray(ep["gamma1"], dtype=jnp.float64),
-                jnp.asarray(ep["gamma2"], dtype=jnp.float64),
-            )
+        if is_first_day:
+            if gamma_prev_pair is not None:
+                # Store pre-fertilization previous-day Gamma1/2 in init_state.npz;
+                # hour_0000 carries apply_daily_fert=True so run_3d_hour applies
+                # delta_gamma1_day/delta_gamma2_day once at t=0.
+                init_abflux_state = AbfluxState.from_gammas(
+                    jnp.asarray(gamma_prev_pair[0], dtype=jnp.float64),
+                    jnp.asarray(gamma_prev_pair[1], dtype=jnp.float64),
+                )
+                ep = ep_restart
+            else:
+                ep_cold = init_nh3_bidi_epic_np(
+                    beld_ag_pct=beld_ag_pct,
+                    phs1=phs1,
+                    phs2=phs2,
+                    nh4ps1=nh4ps1,
+                    nh4ps2=nh4ps2,
+                    nit1=nit1,
+                    nit2=nit2,
+                    l1_on=l1_on,
+                    l2_on=l2_on,
+                    bdc1=bdc1,
+                    bdc2=bdc2,
+                    gmn=gmn,
+                    f1_nh4=f1_nh4,
+                    f2_nh4=f2_nh4,
+                    jdate=jd,
+                    medc_avail=False,
+                )
+                init_abflux_state = AbfluxState.from_gammas(
+                    jnp.asarray(ep_cold["gamma1"], dtype=jnp.float64),
+                    jnp.asarray(ep_cold["gamma2"], dtype=jnp.float64),
+                )
+                # Preserve true medc_avail=True daily deltas in hour_0000.npz (ignored when
+                # apply_daily_fert=False on cold start, ready if resumed cross-bundle at runtime).
+                ep = dict(ep_cold)
+                ep["delta_gamma1_day"] = ep_restart["delta_gamma1_day"]
+                ep["delta_gamma2_day"] = ep_restart["delta_gamma2_day"]
+        else:
+            ep = ep_restart
         epic_by_jdate[jd] = ep
 
     assert init_abflux_state is not None
@@ -3116,7 +3586,11 @@ def preprocess_cmaq_netcdf_case(
     metcro3d_path: str | Path | Sequence[str | Path],
     metdot3d_path: str | Path | Sequence[str | Path],
     metcro2d_path: str | Path | Sequence[str | Path],
-    icon_path: str | Path,
+    icon_path: str | Path | None = None,
+    cgrid_path: str | Path | None = None,
+    init_state_npz_path: str | Path | None = None,
+    new_start: bool | None = None,
+    init_tstep: int | None = None,
     mech_species: Sequence[str],
     bcon_path: str | Path | Sequence[str | Path] | None = None,
     metbdy3d_path: str | Path | Sequence[str | Path] | None = None,
@@ -3155,7 +3629,8 @@ def preprocess_cmaq_netcdf_case(
     beis4_profile: str | None = None,
     enable_soil_no: bool = True,
     beis_soilinp_path: str | Path | None = None,
-    beis_new_start: bool = True,
+    beis_soilout_path: str | Path | None = None,
+    beis_new_start: bool | None = None,
     enable_ssemis: bool = False,
     enable_ltng: bool = False,
     ltng_data_path: str | Path | Sequence[str | Path] | None = None,
@@ -3172,6 +3647,7 @@ def preprocess_cmaq_netcdf_case(
     e2c_soil_path: str | Path | None = None,
     e2c_chem_path: str | Path | Sequence[str | Path] | None = None,
     e2c_lu_path: str | Path | None = None,
+    media_conc_path: str | Path | None = None,
     wrf_v4p_soil: bool = True,
     enable_wbdust: bool = False,
     wbdust_brown_veg: bool = True,
@@ -3222,6 +3698,50 @@ def preprocess_cmaq_netcdf_case(
     out_dir = Path(output_dir)
     hourly_dir = out_dir / "hourly"
     hourly_dir.mkdir(parents=True, exist_ok=True)
+
+    provided_init_sources = [
+        name
+        for name, val in (
+            ("icon_path", icon_path),
+            ("cgrid_path", cgrid_path),
+            ("init_state_npz_path", init_state_npz_path),
+        )
+        if val is not None
+    ]
+    if len(provided_init_sources) > 1:
+        raise ValueError(
+            f"Initial condition sources are mutually exclusive; got {provided_init_sources}. "
+            "Specify exactly one of icon_path (new start), cgrid_path (CMAQ restart), "
+            "or init_state_npz_path (CMAQ-JAX continue_from)."
+        )
+    if len(provided_init_sources) == 0:
+        raise ValueError(
+            "preprocess_cmaq_netcdf_case requires one of `icon_path` (new start), "
+            "`cgrid_path` (CMAQ restart), or `init_state_npz_path` (CMAQ-JAX restart)."
+        )
+
+    is_restart_source = (cgrid_path is not None) or (init_state_npz_path is not None)
+    if new_start is True and is_restart_source:
+        raise ValueError(
+            f"new_start=True is incompatible with restart source {provided_init_sources[0]!r}. "
+            "Use icon_path for a new start, or set new_start=False for a restart."
+        )
+    if new_start is False and not is_restart_source:
+        raise ValueError(
+            "new_start=False requires a restart initial state (`cgrid_path` or `init_state_npz_path`), "
+            "not `icon_path`."
+        )
+
+    eff_new_start = (
+        bool(new_start)
+        if new_start is not None
+        else (not is_restart_source)
+    )
+    eff_beis_new_start = (
+        bool(beis_new_start)
+        if beis_new_start is not None
+        else (eff_new_start and beis_soilinp_path is None)
+    )
 
     mech_spec = get_mechanism_spec(mech_name) if mech_name is not None else None
     gc_nml_eff = (
@@ -3361,11 +3881,13 @@ def preprocess_cmaq_netcdf_case(
             stream_readers.append(("ALL", _MultiFileIOAPI(item)))  # type: ignore[arg-type]
 
     pt3d_readers: list[_PointStreamReader] = []
+    soil_no_handoff: SoilNoState | None = None
+    soil_no_handoff_ts: tuple[int, int] = (0, 0)
+    crs_meta: dict[str, object] = {}
     try:
         with (
             netCDF4.Dataset(gridcro2d_path, "r") as ds_gcro,
             netCDF4.Dataset(griddot2d_path, "r") as ds_gdot,
-            netCDF4.Dataset(icon_path, "r") as ds_icon,
         ):
             ds_m3d0 = mf_m3d.datasets[0]
             gdtyp_grid = int(getattr(ds_gcro, "GDTYP", getattr(ds_m3d0, "GDTYP", 2)))
@@ -3547,7 +4069,7 @@ def preprocess_cmaq_netcdf_case(
                     )
                 else:
                     soil_no_state = init_soil_no_state(
-                        (ny, nx), new_start=bool(beis_new_start), start_hour=st_hr
+                        (ny, nx), new_start=eff_beis_new_start, start_hour=st_hr
                     )
 
             water_frac_2d = _water_fraction_from_lufrac(
@@ -3594,37 +4116,118 @@ def preprocess_cmaq_netcdf_case(
             epic_by_jdate: dict[int, dict[str, np.ndarray | float]] = {}
             epic_sorted_jdates: list[int] = []
             init_abflux_state: AbfluxState | None = None
-            if enable_abflux:
-                assert e2c_lu_path is not None and e2c_soil_path is not None and e2c_chem_path is not None
-                start_jdate0 = int(mf_m3d.timestamps[0][0])
-                init_abflux_state, epic_by_jdate, epic_sorted_jdates = _load_epic_abflux_daily(
-                    e2c_lu_path=e2c_lu_path,
-                    e2c_soil_path=e2c_soil_path,
-                    e2c_chem_paths=_normalize_path_seq(e2c_chem_path),
-                    ny=ny,
-                    nx=nx,
-                    start_jdate=start_jdate0,
-                )
+            target_ts0 = mf_m3d.timestamps[0] if len(mf_m3d.timestamps) > 0 else None
+            abflux_loaded_from_restart = False
 
-            conc0 = _stack_species_nc(ds_icon, mech_species, t_idx=0, spatial_shape=(nz, ny, nx))
-            aero0 = (
-                _read_aero_init_nc(ds_icon, aero_table, t_idx=0, spatial_shape=(nz, ny, nx))
-                if aero_table is not None
-                else None
+            if init_state_npz_path is not None:
+                init_source_kind = "continue_from"
+                init_file_name = str(Path(init_state_npz_path).name)
+                state0, _ = load_init_state_bundle(init_state_npz_path)
+                prev_meta = load_init_state_metadata(init_state_npz_path)
+                if tuple(int(x) for x in state0.conc.shape) != (nz, ny, nx, n_spc):
+                    raise ValueError(
+                        f"Restart .npz {init_state_npz_path} conc shape {tuple(state0.conc.shape)} "
+                        f"!= expected {(nz, ny, nx, n_spc)}."
+                    )
+                if (
+                    target_ts0 is not None
+                    and target_ts0[0] > 0
+                    and "restart_timestamp" in prev_meta
+                    and [int(prev_meta["restart_timestamp"][0]), int(prev_meta["restart_timestamp"][1])]
+                    != [int(target_ts0[0]), int(target_ts0[1])]
+                ):
+                    warnings.warn(
+                        f"Restart .npz {init_state_npz_path} timestamp {prev_meta['restart_timestamp']} "
+                        f"differs from bundle start timestamp {[int(target_ts0[0]), int(target_ts0[1])]}.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                # Effective media_conc source when continuing from a CMAQ-JAX restart_hour_*.npz
+                eff_media_conc = (
+                    media_conc_path
+                    if media_conc_path is not None
+                    else (init_state_npz_path if state0.abflux_state is not None else None)
+                )
+                if enable_abflux:
+                    assert e2c_lu_path is not None and e2c_soil_path is not None and e2c_chem_path is not None
+                    start_jdate0 = int(mf_m3d.timestamps[0][0])
+                    init_abflux_state, epic_by_jdate, epic_sorted_jdates = _load_epic_abflux_daily(
+                        e2c_lu_path=e2c_lu_path,
+                        e2c_soil_path=e2c_soil_path,
+                        e2c_chem_paths=_normalize_path_seq(e2c_chem_path),
+                        ny=ny,
+                        nx=nx,
+                        start_jdate=start_jdate0,
+                        media_conc_path=eff_media_conc,
+                        new_start=eff_new_start,
+                        target_ts0=target_ts0,
+                    )
+                    abflux_loaded_from_restart = eff_media_conc is not None
+                    state0 = replace(state0, abflux_state=init_abflux_state)
+            else:
+                if enable_abflux:
+                    assert e2c_lu_path is not None and e2c_soil_path is not None and e2c_chem_path is not None
+                    start_jdate0 = int(mf_m3d.timestamps[0][0])
+                    init_abflux_state, epic_by_jdate, epic_sorted_jdates = _load_epic_abflux_daily(
+                        e2c_lu_path=e2c_lu_path,
+                        e2c_soil_path=e2c_soil_path,
+                        e2c_chem_paths=_normalize_path_seq(e2c_chem_path),
+                        ny=ny,
+                        nx=nx,
+                        start_jdate=start_jdate0,
+                        media_conc_path=media_conc_path,
+                        new_start=eff_new_start,
+                        target_ts0=target_ts0,
+                    )
+                    abflux_loaded_from_restart = media_conc_path is not None
+
+                init_nc_path = cgrid_path if cgrid_path is not None else icon_path
+                assert init_nc_path is not None
+                init_source_kind = "cgrid" if cgrid_path is not None else "icon"
+                init_file_name = str(Path(init_nc_path).name)
+                state0, init_nc_meta = load_cmaq_cgrid_state(
+                    init_nc_path,
+                    mech_species,
+                    aero_table=aero_table,
+                    nr_names=nr_names_eff if (use_nr and len(nr_names_eff) > 0) else None,
+                    spatial_shape=(nz, ny, nx),
+                    t_idx=init_tstep,
+                    target_ts=target_ts0 if cgrid_path is not None else None,
+                )
+                if (
+                    cgrid_path is not None
+                    and target_ts0 is not None
+                    and target_ts0[0] > 0
+                    and "restart_timestamp" in init_nc_meta
+                    and list(init_nc_meta["restart_timestamp"]) != [int(target_ts0[0]), int(target_ts0[1])]
+                ):
+                    warnings.warn(
+                        f"CGRID file {cgrid_path} timestamp {init_nc_meta['restart_timestamp']} "
+                        f"differs from bundle start timestamp {[int(target_ts0[0]), int(target_ts0[1])]}.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                if init_abflux_state is not None:
+                    state0 = replace(state0, abflux_state=init_abflux_state)
+
+            aero0 = state0.aero
+            init_meta: dict[str, object] = {
+                "new_start": bool(eff_new_start),
+                "init_source": init_source_kind,
+                "init_file": init_file_name,
+                "restart_hour": 0,
+                "grid_shape": [int(nz), int(ny), int(nx)],
+            }
+            if mech_spec is not None:
+                init_meta["mech"] = mech_spec.name
+            if target_ts0 is not None and target_ts0[0] > 0:
+                init_meta["restart_timestamp"] = [int(target_ts0[0]), int(target_ts0[1])]
+            save_init_state_bundle(
+                out_dir / "init_state.npz",
+                state0,
+                dtype=np.float64 if is_restart_source else np.float32,
+                metadata=init_meta,
             )
-            nr0 = (
-                _stack_species_nc(ds_icon, nr_names_eff, t_idx=0, spatial_shape=(nz, ny, nx))
-                if use_nr and len(nr_names_eff) > 0
-                else None
-            )
-            state0 = State3D.from_conc(
-                jnp.asarray(conc0, dtype=jnp.float64),
-                aero=aero0,
-                nr_conc=jnp.asarray(nr0, dtype=jnp.float64) if nr0 is not None else None,
-            )
-            if init_abflux_state is not None:
-                state0 = replace(state0, abflux_state=init_abflux_state)
-            save_init_state_bundle(out_dir / "init_state.npz", state0)
 
             aero_sfc_ref: AeroState | None = None
             if enable_aero_depv:
@@ -3680,6 +4283,7 @@ def preprocess_cmaq_netcdf_case(
             metstep_hr = float(m2d_step_sec) / 3600.0 if m2d_step_sec > 0 else 1.0
 
             prev_jdate: int | None = None
+            soil_handoff_t = (n_steps - 2) if n_steps >= 2 else 0
             for t in range(n_steps):
                 target_ts = mf_m3d.timestamps[t]
                 jdate, jtime = target_ts
@@ -3689,7 +4293,10 @@ def preprocess_cmaq_netcdf_case(
                 if enable_abflux:
                     if jdate in epic_by_jdate:
                         ep_day = epic_by_jdate[jdate]
-                        apply_daily_fert_t = (t > 0) and (prev_jdate is not None) and (jdate != prev_jdate)
+                        apply_daily_fert_t = (
+                            (t == 0 and abflux_loaded_from_restart)
+                            or ((t > 0) and (prev_jdate is not None) and (jdate != prev_jdate))
+                        )
                     else:
                         # Endpoint hour (e.g. Day N+1 00Z) falls back to latest available EPIC day
                         prior = [d for d in epic_sorted_jdates if d <= jdate]
@@ -4101,6 +4708,13 @@ def preprocess_cmaq_netcdf_case(
                             np.asarray(nopol_2d, dtype=np.float64) * HR2SEC,
                             0.0,
                         )
+                        if t == soil_handoff_t:
+                            soil_no_handoff = soil_no_state
+                            soil_no_handoff_ts = (
+                                mf_m3d.timestamps[n_steps - 1]
+                                if n_steps >= 2
+                                else target_ts
+                            )
                         biog_mol_s = biog_mol_s + no_empl_2d[..., None] * np.asarray(
                             beis4_table.no_mlfac, dtype=np.float64
                         )
@@ -4898,6 +5512,30 @@ def preprocess_cmaq_netcdf_case(
                     omit_rj=omit_rj_eff,
                     compress=compress,
                 )
+
+            if soil_no_handoff is not None:
+                soil_meta: dict[str, object] = {
+                    "handoff_hour": int(soil_handoff_t + 1),
+                    "grid_shape": [int(ny), int(nx)],
+                }
+                if soil_no_handoff_ts[0] > 0:
+                    soil_meta["restart_timestamp"] = [
+                        int(soil_no_handoff_ts[0]),
+                        int(soil_no_handoff_ts[1]),
+                    ]
+                save_beis_soilout_npz(
+                    out_dir / "beis_soilout.npz",
+                    soil_no_handoff,
+                    metadata=soil_meta,
+                )
+                if beis_soilout_path is not None:
+                    write_beis_soilout_netcdf(
+                        beis_soilout_path,
+                        soil_no_handoff,
+                        crs_meta=crs_meta,
+                        jdate=int(soil_no_handoff_ts[0]),
+                        jtime=int(soil_no_handoff_ts[1]),
+                    )
     finally:
         mf_m3d.close()
         mf_mdot.close()

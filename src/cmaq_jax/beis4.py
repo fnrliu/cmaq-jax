@@ -565,6 +565,19 @@ def ioapi_to_epoch_sec(jdate: int, jtime: int) -> int:
     return int(dt.timestamp())
 
 
+def epoch_sec_to_ioapi(sec: int) -> tuple[int, int]:
+    """Convert integer UTC epoch seconds to CMAQ IOAPI ``(YYYYDDD, HHMMSS)``.
+
+    Exact inverse of :func:`ioapi_to_epoch_sec` (returns ``(0, 0)`` for ``sec == 0``).
+    """
+    s = int(sec)
+    if s == 0:
+        return (0, 0)
+    dt = datetime.fromtimestamp(s, tz=timezone.utc)
+    doy = dt.timetuple().tm_yday
+    return (dt.year * 1000 + doy, dt.hour * 10000 + dt.minute * 100 + dt.second)
+
+
 def growseason_day(jdate: int) -> int:
     """Compute day of the growing season (``GROWSEASON`` in CMAQ ``hrno.F``).
 

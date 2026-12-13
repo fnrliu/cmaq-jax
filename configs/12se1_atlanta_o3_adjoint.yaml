@@ -8,12 +8,7 @@
 #
 # Usage (GPU):
 #   XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py \
-#     --config configs/12se1_atlanta_o3_adjoint.yaml
-#
-# Alternative (shorter afternoon window using a matched forward restart):
-#   ... --config configs/12se1_atlanta_o3_adjoint.yaml \
-#       --start-hour 15 --hours 8 \
-#       --resume-from ./outputs/fwd_48h/restart_hour_0015.npz
+#     configs/12se1_atlanta_o3_adjoint.yaml
 # =============================================================================
 
 run:
@@ -30,20 +25,7 @@ run:
 
   physics:
     cmaq_iso_compat: true
-    enable_sfc_hono: true            # Match 48h 12SE1 benchmark parity physics
-
-  solver:
-    rtol: 1.0e-3
-    atol: 1.0e-7
-    ros3_max_steps: 32
-
-  # Reverse-mode adjoint chunking (tuned for H100/A100 80-94 GB; use
-  # chem_chunk_size: 1024, aero_chunk_z: 1, phot_chunk_y: 16, cld_chunk_y: 16 on 24 GB GPUs)
-  chunking:
-    chem_chunk_size: 8192
-    aero_chunk_z: 7
-    phot_chunk_y: 40
-    cld_chunk_y: 40
+    sfc_hono: true                   # Match 48h 12SE1 benchmark parity physics
 
   # Receptor & control specification
   sensitivity:
@@ -54,3 +36,15 @@ run:
     objective_hours: "15:23"         # Half-open absolute bundle hours [15, 23) (11-19 EDT)
     spatial_controls: true           # 2D (ny, nx, n_ctrl) emission footprint per hour
     ctrl_species: ["NO", "NO2", "ISOP", "TERP", "FORM", "OLE", "TOL", "XYLMN", "NH3", "SO2"]
+
+  # Advanced: hardware auto-chunking & solver budgets
+  advanced:
+    chem_chunk_size: auto
+    aero_chunk_z: auto
+    phot_chunk_y: auto
+    cld_chunk_y: auto
+    checkpoint_chunks: auto
+    checkpoint_operators: auto
+    rtol: 1.0e-3
+    atol: 1.0e-7
+    ros3_max_steps: 32

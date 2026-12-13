@@ -1267,16 +1267,23 @@ def test_evaluate_12se1_scores_nh3_bidi_emis_breakdown(tmp_path: Path) -> None:
         },
     )
 
-    summary = eval_mod.main(
-        [
-            "--jax-dir", str(jax_dir),
-            "--ref-dir", str(ref_dir),
-            "--bundle-dir", str(bundle_dir),
-            "--output-dir", str(out_dir),
-            "--dates", "2022-07-01",
-            "--no-plots",
-        ]
+    import json
+
+    eval_cfg = tmp_path / "eval_abflux.json"
+    eval_cfg.write_text(
+        json.dumps(
+            {
+                "jax_dir": str(jax_dir),
+                "ref_dir": str(ref_dir),
+                "bundle_dir": str(bundle_dir),
+                "output_dir": str(out_dir),
+                "dates": "2022-07-01",
+                "no_plots": True,
+            }
+        ),
+        encoding="utf-8",
     )
+    summary = eval_mod.main([str(eval_cfg)])
     dd = summary["drydep_kg_ha"]
     for key in ("NH3", "NH3_Emis", "NH3_Emis_Ag", "NH3_Emis_Bio", "NH3_Flux"):
         assert key in dd, f"Missing {key} in drydep_kg_ha summary"

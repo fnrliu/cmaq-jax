@@ -1,17 +1,16 @@
-"""YAML / JSON configuration loading and CLI merging for CMAQ-JAX workflows.
+"""YAML / JSON configuration loading and schema validation for CMAQ-JAX workflows.
 
-Supports both unified multi-stage configuration files (containing top-level
-``preprocess``, ``run``, ``evaluate``, and/or ``verify`` sections) and
-single-stage configuration files in either YAML (``.yaml`` / ``.yml``) or
-JSON (``.json``) format.
+Supports both:
+  1. **Standalone single-stage YAML/JSON files** (e.g. one YAML for preprocessing,
+     one YAML for simulation).
+  2. **Unified multi-stage YAML/JSON files** (containing top-level ``preprocess``,
+     ``run``, ``evaluate``, and/or ``verify`` sections, plus optional ``shared``).
 
-Precedence order:
-    ``built-in parser defaults < --config file < explicit CLI flags``
-
-One level of grouping subsections (e.g., ``physics:``, ``solver:``,
-``chunking:``, ``sensitivity:``, ``paths:``) inside a stage section is
-automatically flattened to match flat CLI argument names (with ``-`` normalized
-to ``_``). Unknown keys raise a descriptive ``ValueError`` immediately.
+One level (or nested levels) of grouping subsections (e.g., ``restart:``,
+``physics:``, ``deposition:``, ``emissions:``, ``solver:``, ``chunking:``,
+``sensitivity:``) inside a stage section are automatically flattened to match
+canonical ``snake_case`` option names (with ``-`` normalized to ``_``). Unknown
+keys raise a descriptive ``ValueError`` immediately.
 """
 
 from __future__ import annotations
@@ -23,6 +22,130 @@ from typing import Any, Mapping, Sequence
 
 KNOWN_SECTIONS: tuple[str, ...] = ("preprocess", "run", "evaluate", "verify")
 _SHARED_KEYS: tuple[str, ...] = ("shared", "common")
+
+# Section-scoped positive/legacy YAML key aliases:
+#   alias_key -> (canonical_dest, invert_bool)
+# Allows clean positive CMAQ-style YAML keys (`beis4: true`, `aero: true`,
+# `sfc_hono: true`, `prefetch: true`, `checkpoint_chunks: auto`) while keeping
+# older `disable_*` / `enable_*` / `no_*` keys backward-compatible.
+_SECTION_KEY_ALIASES: dict[str, dict[str, tuple[str, bool]]] = {
+    "preprocess": {
+        "abflux": ("enable_abflux", False),
+        "bidi_fert_nh3": ("no_bidi_fert_nh3", True),
+        "beis4": ("disable_beis4", True),
+        "soil_no": ("disable_soil_no", True),
+        "pt3d": ("disable_pt3d", True),
+        "ssemis": ("disable_ssemis", True),
+        "ltng": ("disable_ltng", True),
+        "wbdust": ("enable_wbdust", False),
+        "brown_veg": ("disable_brown_veg", True),
+        "pvo3": ("enable_pvo3", False),
+        "cldproc": ("disable_cldproc", True),
+    },
+    "run": {
+        "aero": ("disable_aero", True),
+        "grav_setl": ("disable_grav_setl", True),
+        "pvo3": ("disable_pvo3", True),
+        "cldproc": ("disable_cldproc", True),
+        "phot_cloud_optics": ("disable_phot_cloud_optics", True),
+        "phot_acm_cloud": ("disable_phot_acm_cloud", True),
+        "online_aero_depv": ("disable_online_aero_depv", True),
+        "abflux": ("disable_abflux", True),
+        "sfc_hono": ("enable_sfc_hono", False),
+        "prefetch": ("no_prefetch", True),
+        "no_checkpoint_chunks": ("checkpoint_chunks", True),
+        "no_checkpoint_operators": ("checkpoint_operators", True),
+    },
+    "verify": {
+        "aero": ("disable_aero", True),
+        "grav_setl": ("disable_grav_setl", True),
+        "pvo3": ("disable_pvo3", True),
+        "cldproc": ("disable_cldproc", True),
+        "phot_cloud_optics": ("disable_phot_cloud_optics", True),
+        "phot_acm_cloud": ("disable_phot_acm_cloud", True),
+        "online_aero_depv": ("disable_online_aero_depv", True),
+        "abflux": ("disable_abflux", True),
+        "sfc_hono": ("enable_sfc_hono", False),
+        "prefetch": ("no_prefetch", True),
+        "no_checkpoint_chunks": ("checkpoint_chunks", True),
+        "no_checkpoint_operators": ("checkpoint_operators", True),
+    },
+    "evaluate": {
+        "plots": ("no_plots", True),
+    },
+}
+
+
+def parse_int_or_auto(val: Any) -> int | str:
+    """Coerce an integer chunk size or ``'auto'``."""
+    if isinstance(val, bool):
+        raise ValueError(f"Expected integer or 'auto', got boolean {val!r}.")
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s == "auto":
+            return "auto"
+        return int(s)
+    return int(val)
+
+
+def parse_bool_or_auto(val: Any) -> bool | str:
+    """Coerce a strict YAML 1.2 boolean (true/false) or ``'auto'``."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str) and val.strip().lower() == "auto":
+        return "auto"
+    raise ValueError(
+        f"Expected boolean (true/false) or 'auto', got {val!r} ({type(val).__name__})."
+    )
+
+
+def _resolve_section_aliases(
+    raw_flat: Mapping[str, Any],
+    *,
+    section: str,
+    actions_by_dest: Mapping[str, argparse.Action],
+    strict: bool,
+) -> dict[str, Any]:
+    """Translate positive/legacy aliases into canonical ``actions_by_dest`` keys."""
+    aliases = _SECTION_KEY_ALIASES.get(section, {})
+    resolved: dict[str, Any] = {}
+    origin_key: dict[str, str] = {}
+
+    for k, v in raw_flat.items():
+        if k in actions_by_dest:
+            dest, invert = k, False
+        elif k in aliases and aliases[k][0] in actions_by_dest:
+            dest, invert = aliases[k]
+        else:
+            if strict:
+                resolved[k] = v  # Keep so unknown-key validator reports it cleanly
+            continue
+
+        if dest in resolved:
+            raise ValueError(
+                f"Conflicting config keys {origin_key[dest]!r} and {k!r} in section={section!r} "
+                f"(both control {dest!r}). Specify only one."
+            )
+
+        if invert:
+            if v is None:
+                raise ValueError(
+                    f"Config key {k!r} cannot be blank/null; specify true or false, "
+                    "or omit the key to use the default."
+                )
+            elif isinstance(v, bool):
+                eff_v = not v
+            else:
+                raise ValueError(
+                    f"Config key {k!r} expects a boolean (true/false), got {v!r} ({type(v).__name__})."
+                )
+        else:
+            eff_v = v
+
+        resolved[dest] = eff_v
+        origin_key[dest] = k
+
+    return resolved
 
 
 def load_config_file(path: str | Path) -> dict[str, Any]:
@@ -161,6 +284,11 @@ def _coerce_value_for_action(
 ) -> Any:
     """Validate and coerce a config value according to an argparse ``Action``."""
     if val is None:
+        if action.default is not None:
+            raise ValueError(
+                f"Config key {key!r} cannot be blank/null; provide a valid value "
+                f"(default: {action.default!r}) or omit the key."
+            )
         return None
 
     # Boolean store_true / store_false / BooleanOptionalAction flags
@@ -178,8 +306,8 @@ def _coerce_value_for_action(
             )
         return val
 
-    # Multi-value arguments (e.g. nargs="+")
-    if action.nargs in ("+", "*"):
+    # Multi-value arguments (e.g. nargs="+" or action="append" like emis/pt3d)
+    if action.nargs in ("+", "*") or isinstance(action, argparse._AppendAction):
         items = val if isinstance(val, list) else [val]
         if action.type is not None:
             coerced = [action.type(x) for x in items]
@@ -191,6 +319,10 @@ def _coerce_value_for_action(
     if action.type is str and isinstance(val, list):
         coerced_val: Any = ",".join(str(x) for x in val)
     elif action.type is Path:
+        if isinstance(val, str) and not val.strip():
+            raise ValueError(
+                f"Config key {key!r} cannot be an empty path string; provide a path or set it to null."
+            )
         coerced_val = Path(val)
     elif action.type is int:
         if isinstance(val, bool):
@@ -246,14 +378,24 @@ def parse_args_with_config(
 
         # Apply matching shared keys first (non-matching shared keys are ignored so
         # one unified config can share paths like bundle_dir/cache_dir across stages)
-        shared_raw = _extract_shared_config(raw)
+        shared_raw = _resolve_section_aliases(
+            _extract_shared_config(raw),
+            section=section,
+            actions_by_dest=actions_by_dest,
+            strict=False,
+        )
         coerced_defaults: dict[str, Any] = {}
         for k, v in shared_raw.items():
             if k in actions_by_dest:
                 coerced_defaults[k] = _coerce_value_for_action(k, v, actions_by_dest[k])
 
         # Apply section-specific keys with strict validation against parser flags
-        sec_raw = extract_section_config(raw, section)
+        sec_raw = _resolve_section_aliases(
+            extract_section_config(raw, section),
+            section=section,
+            actions_by_dest=actions_by_dest,
+            strict=True,
+        )
         unknown_keys = sorted(k for k in sec_raw if k not in actions_by_dest)
         if unknown_keys:
             raise ValueError(
@@ -274,6 +416,138 @@ def parse_args_with_config(
             f"the following arguments are required (via CLI or --config): {flags}"
         )
     return args
+
+
+def build_yaml_cli_parser(
+    *,
+    description: str,
+    section: str,
+    template_hint: str | None = None,
+) -> argparse.ArgumentParser:
+    """Build a minimal CLI parser accepting ONLY a YAML/JSON configuration file."""
+    epilog = (
+        f"All `{section}` options are configured inside the YAML/JSON file "
+        f"(either a standalone file or a unified multi-stage config containing a `{section}:` section)."
+    )
+    if template_hint:
+        epilog += f" See {template_hint} for a documented template."
+    p = argparse.ArgumentParser(description=description, epilog=epilog)
+    p.add_argument(
+        "config_pos",
+        nargs="?",
+        type=Path,
+        default=None,
+        metavar="CONFIG.yaml",
+        help="Path to a YAML (.yaml/.yml) or JSON (.json) configuration file.",
+    )
+    p.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        dest="config_opt",
+        metavar="CONFIG.yaml",
+        help="Path to a YAML (.yaml/.yml) or JSON (.json) configuration file.",
+    )
+    return p
+
+
+def load_config_namespace(
+    config_path: str | Path,
+    schema_parser: argparse.ArgumentParser,
+    *,
+    section: str,
+    required_fields: Sequence[str] = (),
+) -> argparse.Namespace:
+    """Load, validate, and coerce a YAML/JSON config file against ``schema_parser``."""
+    cfg_path = Path(config_path)
+    raw = load_config_file(cfg_path)
+    actions_by_dest: dict[str, argparse.Action] = {
+        a.dest: a for a in schema_parser._actions if a.dest not in ("help", "config")
+    }
+
+    # Start from schema defaults
+    values: dict[str, Any] = {
+        dest: schema_parser.get_default(dest) for dest in actions_by_dest
+    }
+    values["config"] = cfg_path
+
+    # Apply matching shared keys first (for unified multi-stage configs)
+    shared_raw = _resolve_section_aliases(
+        _extract_shared_config(raw),
+        section=section,
+        actions_by_dest=actions_by_dest,
+        strict=False,
+    )
+    for k, v in shared_raw.items():
+        if k in actions_by_dest:
+            values[k] = _coerce_value_for_action(k, v, actions_by_dest[k])
+
+    # Apply section-specific keys with strict validation
+    sec_raw = _resolve_section_aliases(
+        extract_section_config(raw, section),
+        section=section,
+        actions_by_dest=actions_by_dest,
+        strict=True,
+    )
+    unknown_keys = sorted(k for k in sec_raw if k not in actions_by_dest)
+    if unknown_keys:
+        valid_sample = ", ".join(sorted(actions_by_dest.keys()))
+        raise ValueError(
+            f"Unknown config key(s) in {cfg_path} (section={section!r}): "
+            f"{unknown_keys}. Valid keys: {valid_sample}"
+        )
+    for k, v in sec_raw.items():
+        values[k] = _coerce_value_for_action(k, v, actions_by_dest[k])
+
+    args = argparse.Namespace(**values)
+    missing = [f for f in required_fields if getattr(args, f, None) is None]
+    if missing:
+        keys_str = ", ".join(missing)
+        raise ValueError(
+            f"Missing required config key(s) in {cfg_path} (section={section!r}): {keys_str}"
+        )
+    return args
+
+
+def parse_yaml_only_config(
+    schema_parser: argparse.ArgumentParser,
+    argv: Sequence[str] | str | Path | None = None,
+    *,
+    section: str,
+    required_fields: Sequence[str] = (),
+    description: str | None = None,
+    template_hint: str | None = None,
+) -> argparse.Namespace:
+    """Parse a strict YAML-only CLI (accepting only ``CONFIG.yaml`` or ``--config CONFIG.yaml``).
+
+    All workflow parameters must live in the YAML/JSON file; passing per-option
+    ``--flag`` arguments on the command line is rejected cleanly to eliminate
+    CLI-vs.-YAML ambiguity.
+    """
+    if isinstance(argv, (str, Path)):
+        argv_list: Sequence[str] | None = [str(argv)]
+    else:
+        argv_list = argv
+
+    cli_parser = build_yaml_cli_parser(
+        description=description or (schema_parser.description or f"Run CMAQ-JAX `{section}` stage."),
+        section=section,
+        template_hint=template_hint,
+    )
+    cli_args = cli_parser.parse_args(argv_list)
+    if cli_args.config_pos is not None and cli_args.config_opt is not None:
+        cli_parser.error("Specify the config file either positionally or via --config, not both.")
+    cfg_path = cli_args.config_opt if cli_args.config_opt is not None else cli_args.config_pos
+    if cfg_path is None:
+        cli_parser.error(
+            "A YAML/JSON configuration file is required (e.g. `CONFIG.yaml` or `--config CONFIG.yaml`)."
+        )
+    return load_config_namespace(
+        cfg_path,
+        schema_parser,
+        section=section,
+        required_fields=required_fields,
+    )
 
 
 def _json_safe(obj: Any) -> Any:
@@ -315,3 +589,22 @@ def save_resolved_config(
     target = out_path / "resolved_config.json"
     target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return target
+
+
+def format_cmaq_jax_banner(subtitle: str | None = None) -> str:
+    """Return the startup ASCII banner for CMAQ-JAX workflow scripts."""
+    from cmaq_jax import __version__
+
+    rule = "=" * 72
+    lines = [
+        rule,
+        r"     ____  __  __    _      ___                _     _    __  __  ",
+        r"    / ___||  \/  |  / \    / _ \              | |   / \   \ \/ /  ",
+        r"   | |    | |\/| | / _ \  | | | |   ____   _  | |  / _ \   \  /   ",
+        r"   | |___ | |  | |/ ___ \ | |_| |  |____| | |_| | / ___ \  /  \   ",
+        r"    \____||_|  |_/_/   \_\ \__\_\          \___/ /_/   \_\/_/\_\  ",
+        rule,
+        f"  CMAQ-JAX v{__version__}" + (f"  |  {subtitle}" if subtitle else ""),
+        rule,
+    ]
+    return "\n".join(lines)

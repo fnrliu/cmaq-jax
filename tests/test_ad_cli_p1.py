@@ -216,42 +216,49 @@ def _build_mini_bundle(
     return model, amap, grid, state0, mets
 
 
-def _common_cli_flags(
+def _common_run_cfg(
     bundle_dir: Path,
     out_dir: Path,
     *,
     hours: int = 2,
     cache_dir: Path | None = None,
     disable_aero: bool = False,
+    **extra: object,
 ) -> list[str]:
-    flags = [
-        "--bundle-dir", str(bundle_dir),
-        "--output-dir", str(out_dir),
-        "--hours", str(hours),
-        "--steps-per-hour", "1",
-        "--dt-sec", "60.0",
-        "--rtol", "1e-4",
-        "--atol", "1e-9",
-        "--chem-chunk-size", "12",
-        "--aero-chunk-z", "3",
-        "--phot-chunk-y", "2",
-        "--cld-chunk-y", "2",
-        "--cld-res-batch-size", "12",
-        "--cld-conv-batch-size", "4",
-        "--vdiff-n-substeps", "2",
-        "--hadv-n-substeps", "1",
-        "--hdiff-n-substeps", "1",
-        "--grav-setl-n-substeps", "1",
-        "--volinorg-n-substeps", "1",
-        "--no-checkpoint-chunks",
-        "--no-checkpoint-operators",
-        "--no-prefetch",
-    ]
+    import json
+
+    payload: dict[str, object] = {
+        "bundle_dir": str(bundle_dir),
+        "output_dir": str(out_dir),
+        "hours": hours,
+        "steps_per_hour": 1,
+        "dt_sec": 60.0,
+        "rtol": 1e-4,
+        "atol": 1e-9,
+        "chem_chunk_size": 12,
+        "aero_chunk_z": 3,
+        "phot_chunk_y": 2,
+        "cld_chunk_y": 2,
+        "cld_res_batch_size": 12,
+        "cld_conv_batch_size": 4,
+        "vdiff_n_substeps": 2,
+        "hadv_n_substeps": 1,
+        "hdiff_n_substeps": 1,
+        "grav_setl_n_substeps": 1,
+        "volinorg_n_substeps": 1,
+        "no_checkpoint_chunks": True,
+        "no_checkpoint_operators": True,
+        "no_prefetch": True,
+    }
     if cache_dir is not None:
-        flags.extend(["--cache-dir", str(cache_dir)])
+        payload["cache_dir"] = str(cache_dir)
     if disable_aero:
-        flags.append("--disable-aero")
-    return flags
+        payload["disable_aero"] = True
+    payload.update(extra)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cfg_p = out_dir / "_test_run_cfg.json"
+    cfg_p.write_text(json.dumps(payload), encoding="utf-8")
+    return [str(cfg_p)]
 
 
 def test_p1_tangent_parsing_and_hvp_linearity(tmp_path: Path) -> None:
@@ -285,35 +292,43 @@ def test_p1_tangent_parsing_and_hvp_linearity(tmp_path: Path) -> None:
     # Run HVP with tangent v1 (NO:1.0, NO2:0.0, hour 0 only)
     out_v1 = tmp_path / "hvp_v1"
     s_v1 = runner.main(
-        _common_cli_flags(bundle_dir, out_v1, hours=2, cache_dir=cache_dir, disable_aero=True)
-        + [
-            "--mode", "hvp",
-            "--objective", "o3",
-            "--ctrl-species", "NO,NO2",
-            "--spatial-controls",
-            "--tangent-weights", "NO:1.0",
-            "--tangent-hours", "0:1",
-            "--tangent-mask", str(mask_path),
-            "--state0-tangent", str(s0_t_path),
-        ]
+        _common_run_cfg(
+            bundle_dir,
+            out_v1,
+            hours=2,
+            cache_dir=cache_dir,
+            disable_aero=True,
+            mode="hvp",
+            objective="o3",
+            ctrl_species="NO,NO2",
+            spatial_controls=True,
+            tangent_weights="NO:1.0",
+            tangent_hours="0:1",
+            tangent_mask=str(mask_path),
+            state0_tangent=str(s0_t_path),
+        )
     )
 
     # Run HVP with tangent v2 (NO:0.0, NO2:1.0, hour 1 only)
     out_v2 = tmp_path / "hvp_v2"
     s_v2 = runner.main(
-        _common_cli_flags(bundle_dir, out_v2, hours=2, cache_dir=cache_dir, disable_aero=True)
-        + [
-            "--mode", "hvp",
-            "--objective", "o3",
-            "--ctrl-species", "NO,NO2",
-            "--spatial-controls",
-            "--tangent-weights", "NO2:1.0",
-            "--tangent-hours", "1:2",
-            "--tangent-mask", str(mask_path),
-        ]
+        _common_run_cfg(
+            bundle_dir,
+            out_v2,
+            hours=2,
+            cache_dir=cache_dir,
+            disable_aero=True,
+            mode="hvp",
+            objective="o3",
+            ctrl_species="NO,NO2",
+            spatial_controls=True,
+            tangent_weights="NO2:1.0",
+            tangent_hours="1:2",
+            tangent_mask=str(mask_path),
+        )
     )
 
-    # Run HVP with combined tangent v = 0.3 * v1 - 0.6 * v2 via --tangent-file
+    # Run HVP with combined tangent v = 0.3 * v1 - 0.6 * v2 via tangent_file
     t_file = tmp_path / "tangent_combo.npy"
     with np.load(s_v1["output_file"]) as d1, np.load(s_v2["output_file"]) as d2:
         t_combo = 0.3 * d1["tangent"] - 0.6 * d2["tangent"]
@@ -326,16 +341,20 @@ def test_p1_tangent_parsing_and_hvp_linearity(tmp_path: Path) -> None:
 
     out_combo = tmp_path / "hvp_combo"
     s_combo = runner.main(
-        _common_cli_flags(bundle_dir, out_combo, hours=2, cache_dir=cache_dir, disable_aero=True)
-        + [
-            "--mode", "hvp",
-            "--objective", "o3",
-            "--ctrl-species", "NO,NO2",
-            "--spatial-controls",
-            "--tangent-file", str(t_file),
-            "--state0-tangent", str(s0_t_combo),
-            "--save-full-state0-grad",
-        ]
+        _common_run_cfg(
+            bundle_dir,
+            out_combo,
+            hours=2,
+            cache_dir=cache_dir,
+            disable_aero=True,
+            mode="hvp",
+            objective="o3",
+            ctrl_species="NO,NO2",
+            spatial_controls=True,
+            tangent_file=str(t_file),
+            state0_tangent=str(s0_t_combo),
+            save_full_state0_grad=True,
+        )
     )
     with np.load(s_combo["output_file"]) as dc:
         np.testing.assert_allclose(dc["total_hvp"], 0.3 * hvp1 - 0.6 * hvp2, rtol=1e-10, atol=1e-12)
@@ -346,27 +365,35 @@ def test_p1_tangent_parsing_and_hvp_linearity(tmp_path: Path) -> None:
     # Cross-check DDM and HDDM with the exact same combo tangent
     out_ddm = tmp_path / "ddm_combo"
     s_ddm = runner.main(
-        _common_cli_flags(bundle_dir, out_ddm, hours=2, cache_dir=cache_dir, disable_aero=True)
-        + [
-            "--mode", "ddm",
-            "--objective", "o3",
-            "--ctrl-species", "NO,NO2",
-            "--spatial-controls",
-            "--tangent-file", str(t_file),
-            "--state0-tangent", str(s0_t_combo),
-        ]
+        _common_run_cfg(
+            bundle_dir,
+            out_ddm,
+            hours=2,
+            cache_dir=cache_dir,
+            disable_aero=True,
+            mode="ddm",
+            objective="o3",
+            ctrl_species="NO,NO2",
+            spatial_controls=True,
+            tangent_file=str(t_file),
+            state0_tangent=str(s0_t_combo),
+        )
     )
     out_hddm = tmp_path / "hddm_combo"
     s_hddm = runner.main(
-        _common_cli_flags(bundle_dir, out_hddm, hours=2, cache_dir=cache_dir, disable_aero=True)
-        + [
-            "--mode", "hddm",
-            "--objective", "o3",
-            "--ctrl-species", "NO,NO2",
-            "--spatial-controls",
-            "--tangent-file", str(t_file),
-            "--state0-tangent", str(s0_t_combo),
-        ]
+        _common_run_cfg(
+            bundle_dir,
+            out_hddm,
+            hours=2,
+            cache_dir=cache_dir,
+            disable_aero=True,
+            mode="hddm",
+            objective="o3",
+            ctrl_species="NO,NO2",
+            spatial_controls=True,
+            tangent_file=str(t_file),
+            state0_tangent=str(s0_t_combo),
+        )
     )
     np.testing.assert_allclose(s_ddm["loss_dot"], s_combo["loss_dot"], rtol=1e-10, atol=1e-12)
     np.testing.assert_allclose(s_hddm["d1_loss"], s_combo["loss_dot"], rtol=1e-10, atol=1e-12)
@@ -384,31 +411,35 @@ def test_p1_aero_controls_and_layer_modes_vs_fd(tmp_path: Path) -> None:
     # 1. Primary aerosol control (AEC, AERO_ALL) with moments ON vs OFF
     out_adj = tmp_path / "adj_aero"
     s_adj = runner.main(
-        _common_cli_flags(bundle_dir, out_adj, hours=1, cache_dir=cache_dir)
-        + [
-            "--mode", "adjoint",
-            "--objective", "pm25",
-            "--ctrl-species", "AEC,APOC",
-        ]
+        _common_run_cfg(
+            bundle_dir, out_adj, hours=1, cache_dir=cache_dir,
+            mode="adjoint", objective="pm25", ctrl_species="AEC,APOC",
+        )
     )
     assert np.all(np.isfinite(s_adj["total_grad"]))
     assert all(g > 0.0 for g in s_adj["total_grad"])
 
-    # Verify --emis-layer-mode: all == surface + elevated (using fast DDM forward-mode JVP)
+    # Verify emis_layer_mode: all == surface + elevated (using fast DDM forward-mode JVP)
     out_all = tmp_path / "ddm_all"
     out_sfc = tmp_path / "ddm_sfc"
     out_elv = tmp_path / "ddm_elv"
     s_all = runner.main(
-        _common_cli_flags(bundle_dir, out_all, hours=1, cache_dir=cache_dir)
-        + ["--mode", "ddm", "--objective", "o3_pm25", "--ctrl-species", "NO,AERO_ALL", "--emis-layer-mode", "all"]
+        _common_run_cfg(
+            bundle_dir, out_all, hours=1, cache_dir=cache_dir,
+            mode="ddm", objective="o3_pm25", ctrl_species="NO,AERO_ALL", emis_layer_mode="all",
+        )
     )
     s_sfc = runner.main(
-        _common_cli_flags(bundle_dir, out_sfc, hours=1, cache_dir=cache_dir)
-        + ["--mode", "ddm", "--objective", "o3_pm25", "--ctrl-species", "NO,AERO_ALL", "--emis-layer-mode", "surface"]
+        _common_run_cfg(
+            bundle_dir, out_sfc, hours=1, cache_dir=cache_dir,
+            mode="ddm", objective="o3_pm25", ctrl_species="NO,AERO_ALL", emis_layer_mode="surface",
+        )
     )
     s_elv = runner.main(
-        _common_cli_flags(bundle_dir, out_elv, hours=1, cache_dir=cache_dir)
-        + ["--mode", "ddm", "--objective", "o3_pm25", "--ctrl-species", "NO,AERO_ALL", "--emis-layer-mode", "elevated"]
+        _common_run_cfg(
+            bundle_dir, out_elv, hours=1, cache_dir=cache_dir,
+            mode="ddm", objective="o3_pm25", ctrl_species="NO,AERO_ALL", emis_layer_mode="elevated",
+        )
     )
     np.testing.assert_allclose(
         s_all["loss_dot"],
@@ -417,16 +448,13 @@ def test_p1_aero_controls_and_layer_modes_vs_fd(tmp_path: Path) -> None:
         atol=1e-12,
     )
 
-    # Verify --no-aero-emis-scale-moments runs cleanly and is finite
+    # Verify aero_emis_scale_moments=False runs cleanly and is finite
     out_nomom = tmp_path / "ddm_nomom"
     s_nomom = runner.main(
-        _common_cli_flags(bundle_dir, out_nomom, hours=1, cache_dir=cache_dir)
-        + [
-            "--mode", "ddm",
-            "--objective", "pm25",
-            "--ctrl-species", "AERO_ALL",
-            "--no-aero-emis-scale-moments",
-        ]
+        _common_run_cfg(
+            bundle_dir, out_nomom, hours=1, cache_dir=cache_dir,
+            mode="ddm", objective="pm25", ctrl_species="AERO_ALL", aero_emis_scale_moments=False,
+        )
     )
     assert np.isfinite(s_nomom["loss_dot"])
 
@@ -471,65 +499,50 @@ def test_p1_objectives_vertical_weights_and_full_state0_export(tmp_path: Path) -
 
     out_sp = tmp_path / "ddm_species_ak"
     s_sp = runner.main(
-        _common_cli_flags(bundle_dir, out_sp, hours=1, cache_dir=cache_dir, disable_aero=True)
-        + [
-            "--mode", "ddm",
-            "--objective", "species",
-            "--objective-species", "NO2",
-            "--vertical-weights", str(ak_path),
-            "--ctrl-species", "NO,NO2",
-        ]
+        _common_run_cfg(
+            bundle_dir, out_sp, hours=1, cache_dir=cache_dir, disable_aero=True,
+            mode="ddm", objective="species", objective_species="NO2",
+            vertical_weights=str(ak_path), ctrl_species="NO,NO2",
+        )
     )
     assert np.isfinite(s_sp["loss_dot"]) and s_sp["loss"] > 0.0
 
-    # Verify --vertical-layer 1 works
+    # Verify vertical_layer: 1 works
     out_l1 = tmp_path / "ddm_l1"
     s_l1 = runner.main(
-        _common_cli_flags(bundle_dir, out_l1, hours=1, cache_dir=cache_dir, disable_aero=True)
-        + [
-            "--mode", "ddm",
-            "--objective", "o3",
-            "--vertical-layer", "1",
-            "--ctrl-species", "NO",
-        ]
+        _common_run_cfg(
+            bundle_dir, out_l1, hours=1, cache_dir=cache_dir, disable_aero=True,
+            mode="ddm", objective="o3", vertical_layer=1, ctrl_species="NO",
+        )
     )
     assert np.isfinite(s_l1["loss_dot"]) and s_l1["loss"] > 0.0
 
-    # 2. --objective ddep and --objective wdep
+    # 2. objective: ddep and objective: wdep
     out_dd = tmp_path / "ddm_ddep"
     s_dd = runner.main(
-        _common_cli_flags(bundle_dir, out_dd, hours=1, cache_dir=cache_dir, disable_aero=True)
-        + [
-            "--mode", "ddm",
-            "--objective", "ddep",
-            "--objective-species", "O3",
-            "--ctrl-species", "NO,NO2",
-        ]
+        _common_run_cfg(
+            bundle_dir, out_dd, hours=1, cache_dir=cache_dir, disable_aero=True,
+            mode="ddm", objective="ddep", objective_species="O3", ctrl_species="NO,NO2",
+        )
     )
     assert np.isfinite(s_dd["loss_dot"]) and s_dd["loss"] > 0.0
 
     out_wd = tmp_path / "ddm_wdep"
     s_wd = runner.main(
-        _common_cli_flags(bundle_dir, out_wd, hours=1, cache_dir=cache_dir, disable_aero=True)
-        + [
-            "--mode", "ddm",
-            "--objective", "wdep",
-            "--objective-species", "HNO3",
-            "--ctrl-species", "NO,NO2",
-        ]
+        _common_run_cfg(
+            bundle_dir, out_wd, hours=1, cache_dir=cache_dir, disable_aero=True,
+            mode="ddm", objective="wdep", objective_species="HNO3", ctrl_species="NO,NO2",
+        )
     )
     assert np.isfinite(s_wd["loss_dot"]) and s_wd["loss"] >= 0.0
 
-    # 3. --save-full-state0-grad in HVP mode + export_netcdf.py compatibility (with aero enabled)
+    # 3. save_full_state0_grad in HVP mode + export_netcdf.py compatibility (with aero enabled)
     out_hvp = tmp_path / "hvp_full_s0"
     runner.main(
-        _common_cli_flags(bundle_dir, out_hvp, hours=1, cache_dir=cache_dir, disable_aero=False)
-        + [
-            "--mode", "hvp",
-            "--objective", "o3_pm25",
-            "--ctrl-species", "NO,AEC",
-            "--save-full-state0-grad",
-        ]
+        _common_run_cfg(
+            bundle_dir, out_hvp, hours=1, cache_dir=cache_dir, disable_aero=False,
+            mode="hvp", objective="o3_pm25", ctrl_species="NO,AEC", save_full_state0_grad=True,
+        )
     )
     with np.load(out_hvp["output_file"] if "output_file" in locals() else out_hvp / "hvp_sensitivities.npz") as d:
         for key in (

@@ -32,15 +32,17 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timedelta, timezone
 import glob as pyglob
+import json
 from pathlib import Path
 import re
+import time
 from typing import Sequence
 
 import numpy as np
 
 from cmaq_jax.aero import build_aero_mech_map
 from cmaq_jax.box import CB6r5Model
-from cmaq_jax.config import parse_args_with_config, save_resolved_config
+from cmaq_jax.config import format_cmaq_jax_banner, parse_yaml_only_config, save_resolved_config
 from cmaq_jax.io_cmaq import (
     load_grid_metadata,
     preprocess_cmaq_netcdf_case,
@@ -320,6 +322,8 @@ def discover_cmaq_inputs(
     metcro2d_override: Sequence[str | Path] | None = None,
     metbdy3d_override: Sequence[str | Path] | None = None,
     icon_override: Path | None = None,
+    cgrid_override: Path | None = None,
+    skip_icon: bool = False,
     bcon_override: Path | None = None,
     ocean_override: Path | None = None,
     beis_override: Path | None = None,
@@ -581,10 +585,15 @@ def discover_cmaq_inputs(
         if rwc_emis_list:
             emis_streams.append(("GR_RES_FIRES", rwc_emis_list))
 
-    # 6) ICON / BCON / OCEAN / BEIS4
+    # 6) ICON / CGRID / BCON / OCEAN / BEIS4
+    cgrid_path: Path | None = None
+    if cgrid_override is not None:
+        cgrid_path = _expand_path_specs([cgrid_override], "CGRID")[0]
+
+    icon_path: Path | None = None
     if icon_override is not None:
         icon_path = _expand_path_specs([icon_override], "ICON")[0]
-    else:
+    elif cgrid_path is None and not skip_icon:
         icon_cands = [d / "ICON.nc" for d in icbc_dirs]
         icon_path = _find_first(
             icbc_dirs,
@@ -791,6 +800,7 @@ def discover_cmaq_inputs(
         "metbdy3d_path": metbdy3d_list if metbdy3d_list else None,
         "lufrac_cro_path": lufrac_final,
         "icon_path": icon_path,
+        "cgrid_path": cgrid_path,
         "bcon_path": bcon_path,
         "ocean_path": ocean_path,
         "beis_norm_emis_path": beis_path,
@@ -971,11 +981,13 @@ def _write_bundle_manifest(
         "CMAQ-JAX BUNDLE MANIFEST",
         "========================================================================",
         f"Generated UTC  : {now_utc}",
+        f"Config file    : {physics.get('config_file')}",
         f"Bundle dir     : {bundle_dir}",
         f"Domain (GDNAM) : {domain_str}",
         f"Grid shape     : nz={nz}, ny={ny}, nx={nx} ({nz * ny * nx:,} cells)",
         f"CRS            : {crs_str}",
         f"Time span      : {time_str}",
+        f"Elapsed time   : {float(summary.get('total_wall_s', 0.0)):.2f}s",
         "",
         "[Input Sources]",
         f"  GRIDCRO2D    : {discovered['gridcro2d_path']}",
@@ -986,6 +998,11 @@ def _write_bundle_manifest(
         f"  METBDY3D     : {[str(p) for p in (discovered['metbdy3d_path'] or [])]}",
         f"  LUFRAC_CRO   : {discovered['lufrac_cro_path']}",
         f"  ICON         : {discovered['icon_path']}",
+        f"  CGRID        : {physics.get('cgrid')}",
+        f"  CONTINUE_FROM: {physics.get('continue_from')}",
+        f"  MEDIA_CONC   : {physics.get('media_conc')}",
+        f"  BEIS_SOILINP : {physics.get('beis_soilinp')}",
+        f"  NEW_START    : {physics.get('new_start')}",
         f"  BCON         : {discovered['bcon_path']}",
         f"  OCEAN        : {discovered['ocean_path']}",
         f"  BEIS_NORM    : {discovered['beis_norm_emis_path']}",
@@ -1111,11 +1128,67 @@ def build_arg_parser(*, default_dates: str | None = None) -> argparse.ArgumentPa
         help="Explicit PT3D stream 'LABEL:STACK_GROUPS_GLOB:INLN_GLOB' (repeatable).",
     )
     p.add_argument("--ltng-data", type=str, nargs="+", default=None, help="Explicit path(s) or glob(s) for lightning strike NetCDFs.")
-    p.add_argument("--icon", type=Path, default=None, help="Optional override path for ICON NetCDF.")
+    p.add_argument("--icon", type=Path, default=None, help="Optional override path for ICON NetCDF (new start).")
+    p.add_argument(
+        "--cgrid",
+        type=Path,
+        default=None,
+        help="Optional CMAQ CCTM_CGRID restart NetCDF file (restart mode; mutually exclusive with icon/cmaq_restart_dir/continue_from).",
+    )
+    p.add_argument(
+        "--cmaq-restart-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Optional EPA CMAQ output directory from the prior day: auto-discovers CCTM_CGRID*.nc "
+            "(plus optional CCTM_MEDIA_CONC and BEIS_SOILOUT when present and enabled)."
+        ),
+    )
+    p.add_argument(
+        "--continue-from",
+        type=Path,
+        default=None,
+        help=(
+            "Optional prior CMAQ-JAX run output directory (or restart_hour_*.npz): loads its latest "
+            "restart_hour_*.npz into init_state.npz (plus optional beis_soilout.npz from its bundle)."
+        ),
+    )
+    p.add_argument(
+        "--new-start",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Explicitly set CMAQ NEW_START semantics (default: auto — True for ICON, "
+            "False when cgrid, cmaq_restart_dir, or continue_from is supplied)."
+        ),
+    )
+    p.add_argument(
+        "--init-tstep",
+        type=int,
+        default=None,
+        help="Optional explicit timestep index when reading ICON or CGRID NetCDF.",
+    )
     p.add_argument("--bcon", type=Path, default=None, help="Optional override path for BCON NetCDF.")
     p.add_argument("--ocean", type=Path, default=None, help="Optional override path for OCEAN NetCDF.")
     p.add_argument("--beis-norm-emis", type=Path, default=None, help="Optional override path for BEIS_NORM_EMIS.")
-    p.add_argument("--beis-soilinp", type=Path, default=None, help="Optional CMAQ BEIS_SOILINP restart file for soil NO pulses.")
+    p.add_argument(
+        "--beis-soilinp",
+        type=Path,
+        default=None,
+        help="Optional CMAQ BEIS_SOILINP/BEIS_SOILOUT NetCDF or CMAQ-JAX beis_soilout.npz for soil NO restart.",
+    )
+    p.add_argument(
+        "--beis-soilout",
+        type=Path,
+        default=None,
+        help="Optional output path to also write a CMAQ-compatible IOAPI BEIS_SOILOUT NetCDF (beis_soilout.npz is always saved when soil NO is enabled).",
+    )
+    p.add_argument(
+        "--media-conc",
+        type=Path,
+        default=None,
+        help="Optional CMAQ CCTM_MEDIA_CONC NetCDF or CMAQ-JAX restart_hour_*.npz for STAGE NH3 bidirectional soil restart (Gamma1/Gamma2).",
+    )
     p.add_argument("--lufrac-cro", type=Path, default=None, help="Optional override path for LUFRAC_CRO.")
     p.add_argument(
         "--desid-nml",
@@ -1183,24 +1256,133 @@ def build_arg_parser(*, default_dates: str | None = None) -> argparse.ArgumentPa
     return p
 
 
+def _resolve_continue_from(continue_from: Path) -> tuple[Path, Path | None]:
+    """Resolve ``continue_from`` (CMAQ-JAX run dir or ``restart_hour_*.npz``) -> ``(restart_npz, optional_beis_soilout)``."""
+    p = Path(continue_from)
+    if p.is_file():
+        restart_npz = p
+        run_dir = p.parent
+    elif p.is_dir():
+        cands = sorted(p.glob("restart_hour_*.npz"))
+        if not cands:
+            raise FileNotFoundError(
+                f"continue_from directory {p} contains no restart_hour_*.npz checkpoints."
+            )
+        restart_npz = cands[-1]
+        run_dir = p
+    else:
+        raise FileNotFoundError(f"continue_from path does not exist: {p}")
+
+    beis_soilout: Path | None = None
+    cfg_p = run_dir / "resolved_config.json"
+    if cfg_p.is_file():
+        try:
+            cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+            bdir = cfg.get("options", {}).get("bundle_dir")
+            if bdir:
+                cand = Path(bdir) / "beis_soilout.npz"
+                if cand.is_file():
+                    beis_soilout = cand
+        except Exception:
+            pass
+    return restart_npz, beis_soilout
+
+
+def _resolve_cmaq_restart_dir(
+    restart_dir: Path,
+    *,
+    start_date: datetime | None,
+    enable_abflux: bool,
+    enable_soil_no: bool,
+) -> dict[str, Path | None]:
+    """Auto-discover ``CCTM_CGRID`` (required) + optional ``CCTM_MEDIA_CONC`` / ``BEIS_SOILOUT`` in an EPA CMAQ output dir."""
+    rdir = Path(restart_dir)
+    if not rdir.is_dir():
+        raise FileNotFoundError(f"cmaq_restart_dir does not exist or is not a directory: {rdir}")
+
+    date_tags: list[str] = []
+    if start_date is not None:
+        date_tags.append((start_date - timedelta(days=1)).strftime("%Y%m%d"))
+        date_tags.append(start_date.strftime("%Y%m%d"))
+
+    def _pick(prefixes: Sequence[str], required: bool) -> Path | None:
+        for tag in date_tags:
+            for pref in prefixes:
+                hits = sorted(p for p in rdir.glob(f"{pref}*{tag}*.nc*") if p.is_file())
+                if hits:
+                    return hits[-1]
+        for pref in prefixes:
+            hits = sorted(p for p in rdir.glob(f"{pref}*.nc*") if p.is_file())
+            if hits:
+                return hits[-1]
+        if required:
+            raise FileNotFoundError(
+                f"Could not find any {prefixes[0]}*.nc* file in cmaq_restart_dir={rdir}."
+            )
+        return None
+
+    cgrid_p = _pick(("CCTM_CGRID", "CGRID"), required=True)
+    media_p = _pick(("CCTM_MEDIA_CONC", "MEDIA_CONC"), required=False) if enable_abflux else None
+    soil_p = (
+        _pick(("BEIS_SOILOUT", "CCTM_SOILOUT", "SOILOUT"), required=False)
+        if enable_soil_no
+        else None
+    )
+    return {"cgrid": cgrid_p, "media_conc": media_p, "beis_soilinp": soil_p}
+
+
 def main(
-    argv: Sequence[str] | None = None,
+    argv: Sequence[str] | str | Path | None = None,
     *,
     default_dates: str | None = None,
     default_domain: str | None = None,
 ) -> dict[str, object]:
-    args = parse_args_with_config(
+    t_pre_start = time.perf_counter()
+    args = parse_yaml_only_config(
         build_arg_parser(default_dates=default_dates),
         argv,
         section="preprocess",
         required_fields=("output_dir",),
+        description="CMAQ-JAX offline CPU preprocessor (YAML config driven).",
+        template_hint="configs/preprocess_12se1.yaml",
     )
     if args.input_dir is None and (
         args.gridcro2d is None or args.griddot2d is None or args.metcro3d is None
     ):
         raise ValueError(
-            "Provide --input-dir or explicit --gridcro2d, --griddot2d, --metcro3d, "
-            "--metdot3d, --metcro2d, and --icon overrides."
+            "Specify `input_dir` (or explicit `gridcro2d`, `griddot2d`, `metcro3d`, "
+            "`metdot3d`, and `metcro2d`) in the preprocess YAML config."
+        )
+
+    # Enforce strict mutual exclusivity among initial-condition / restart sources
+    init_sources_set = [
+        name
+        for name, val in (
+            ("icon", args.icon),
+            ("cgrid", args.cgrid),
+            ("cmaq_restart_dir", args.cmaq_restart_dir),
+            ("continue_from", args.continue_from),
+        )
+        if val is not None
+    ]
+    if len(init_sources_set) > 1:
+        raise ValueError(
+            f"Restart/initial-condition keys {init_sources_set} are mutually exclusive. "
+            "Specify at most one of: icon (new start), cgrid, cmaq_restart_dir, or continue_from."
+        )
+
+    has_restart_source = any(
+        val is not None for val in (args.cgrid, args.cmaq_restart_dir, args.continue_from)
+    )
+    if args.new_start is True and has_restart_source:
+        raise ValueError(
+            f"restart.new_start=true cannot be combined with restart source {init_sources_set[0]!r}. "
+            "Set new_start=false (or omit it) for a restart, or remove the restart source for a new start from ICON."
+        )
+    if args.new_start is False and not has_restart_source:
+        raise ValueError(
+            "restart.new_start=false requires one of `cgrid`, `cmaq_restart_dir`, or `continue_from` "
+            "(matching EPA CMAQ NEW_START=FALSE)."
         )
 
     dates = _parse_dates(args.dates) if args.dates else None
@@ -1218,6 +1400,8 @@ def main(
         metcro2d_override=args.metcro2d,
         metbdy3d_override=args.metbdy3d,
         icon_override=args.icon,
+        cgrid_override=args.cgrid,
+        skip_icon=(args.continue_from is not None or args.cmaq_restart_dir is not None),
         bcon_override=args.bcon,
         ocean_override=args.ocean,
         beis_override=args.beis_norm_emis,
@@ -1277,19 +1461,98 @@ def main(
 
     domain_label = discovered["domain"] or "auto"
     eff_dates: list[datetime] = discovered["dates"]  # type: ignore[assignment]
-    print(f"=== CMAQ-JAX CPU Preprocessor (domain={domain_label}) ===")
-    print(f"Input dir    : {args.input_dir}")
-    print(f"Output dir   : {args.output_dir}")
-    print(f"Dates        : {[d.strftime('%Y-%m-%d') for d in eff_dates]}")
-    print(f"Mechanism    : {mech_spec.name} ({model.mech.n_species} gas/het, {aero_map.aero_table.n_aerospc} AE, {aero_map.n_nr} NR)")
-    print(f"METCRO3D     : {[p.name for p in discovered['metcro3d_path']]}")
-    print(f"EMIS streams : {[(lbl, [p.name for p in ps]) for lbl, ps in discovered['emis_paths']]}")
+    eff_new_start = bool(args.new_start) if args.new_start is not None else (not has_restart_source)
+
+    eff_cgrid_path: Path | None = discovered["cgrid_path"]  # type: ignore[assignment]
+    eff_init_npz_path: Path | None = None
+    eff_media_conc_path: Path | None = args.media_conc
+    eff_beis_soilinp_path: Path | None = args.beis_soilinp
+
+    if args.continue_from is not None:
+        eff_init_npz_path, auto_soil_npz = _resolve_continue_from(args.continue_from)
+        if eff_beis_soilinp_path is None and enable_soil_no and auto_soil_npz is not None:
+            eff_beis_soilinp_path = auto_soil_npz
+    elif args.cmaq_restart_dir is not None:
+        cmaq_rst = _resolve_cmaq_restart_dir(
+            args.cmaq_restart_dir,
+            start_date=eff_dates[0] if eff_dates else None,
+            enable_abflux=enable_abflux,
+            enable_soil_no=enable_soil_no,
+        )
+        eff_cgrid_path = cmaq_rst["cgrid"]
+        if eff_media_conc_path is None:
+            eff_media_conc_path = cmaq_rst["media_conc"]
+        if eff_beis_soilinp_path is None:
+            eff_beis_soilinp_path = cmaq_rst["beis_soilinp"]
+
+    if eff_init_npz_path is not None:
+        init_mode_label = f"RESTART (continue_from={eff_init_npz_path})"
+    elif eff_cgrid_path is not None:
+        init_mode_label = f"RESTART (CGRID={eff_cgrid_path})"
+    else:
+        assert discovered["icon_path"] is not None
+        init_mode_label = f"NEW_START (ICON={discovered['icon_path'].name})"
+
+    def _fmt_paths(val: object) -> str:
+        if isinstance(val, (list, tuple)):
+            return str([Path(p).name for p in val])
+        return Path(val).name  # type: ignore[arg-type]
+
+    print(format_cmaq_jax_banner(f"CPU Preprocessor (domain={domain_label})"), flush=True)
+    if getattr(args, "config", None) is not None:
+        print(f"Config       : {args.config}", flush=True)
+    print(f"Input dir    : {args.input_dir}", flush=True)
+    print(f"Output dir   : {args.output_dir}", flush=True)
+    print(f"Dates        : {[d.strftime('%Y-%m-%d') for d in eff_dates]}", flush=True)
+    print(f"Mechanism    : {mech_spec.name} ({model.mech.n_species} gas/het, {aero_map.aero_table.n_aerospc} AE, {aero_map.n_nr} NR)", flush=True)
+    print(f"Init mode    : {init_mode_label}", flush=True)
+    if eff_media_conc_path is not None:
+        print(f"MEDIA_CONC   : {eff_media_conc_path}", flush=True)
+    if eff_beis_soilinp_path is not None:
+        print(f"BEIS_SOILINP : {eff_beis_soilinp_path}", flush=True)
+    print(f"GRIDCRO2D    : {_fmt_paths(discovered['gridcro2d_path'])}", flush=True)
+    print(f"GRIDDOT2D    : {_fmt_paths(discovered['griddot2d_path'])}", flush=True)
+    print(f"METCRO3D     : {_fmt_paths(discovered['metcro3d_path'])}", flush=True)
+    print(f"METDOT3D     : {_fmt_paths(discovered['metdot3d_path'])}", flush=True)
+    print(f"METCRO2D     : {_fmt_paths(discovered['metcro2d_path'])}", flush=True)
+    if discovered["metbdy3d_path"]:
+        print(f"METBDY3D     : {_fmt_paths(discovered['metbdy3d_path'])}", flush=True)
+    if discovered["lufrac_cro_path"]:
+        print(f"LUFRAC_CRO   : {_fmt_paths(discovered['lufrac_cro_path'])}", flush=True)
+    if discovered["bcon_path"]:
+        print(f"BCON         : {_fmt_paths(discovered['bcon_path'])}", flush=True)
+    if discovered["ocean_path"]:
+        print(f"OCEAN        : {_fmt_paths(discovered['ocean_path'])}", flush=True)
+    print(f"EMIS streams : {[(lbl, [p.name for p in ps]) for lbl, ps in discovered['emis_paths']]}", flush=True)
     print(
         f"PT3D streams : {len(discovered['pt3d_streams'])} discovered "
         f"(enabled={enable_pt3d}, ipvert={args.pt3d_ipvert}): "
-        f"{[lbl for lbl, _, _ in discovered['pt3d_streams']]}"
+        f"{[lbl for lbl, _, _ in discovered['pt3d_streams']]}",
+        flush=True,
     )
-
+    if enable_beis4 and discovered["beis_norm_emis_path"] is not None:
+        print(f"BEIS_NORM    : {_fmt_paths(discovered['beis_norm_emis_path'])}", flush=True)
+    if enable_ltng and discovered["ltng_parms_path"] is not None:
+        print(
+            f"LTNG files   : parms={_fmt_paths(discovered['ltng_parms_path'])}, "
+            f"data={_fmt_paths(discovered['ltng_data_path'] or [])}",
+            flush=True,
+        )
+    if enable_abflux:
+        print(
+            f"EPIC files   : soil={_fmt_paths(discovered['e2c_soil_path'])}, "
+            f"lu={_fmt_paths(discovered['e2c_lu_path'])}, "
+            f"chem={_fmt_paths(discovered['e2c_chem_path'] or [])}",
+            flush=True,
+        )
+    if enable_wbdust and wbdust_brown_veg:
+        print(
+            f"WBDUST veg   : pv={_fmt_paths(discovered['pv_avg_path'])}, "
+            f"npv={_fmt_paths(discovered['npv_avg_path'])}",
+            flush=True,
+        )
+    if desid_nml_eff is not None:
+        print(f"DESID nml    : {Path(desid_nml_eff).name}", flush=True)
     preprocess_cmaq_netcdf_case(
         args.output_dir,
         gridcro2d_path=discovered["gridcro2d_path"],
@@ -1299,7 +1562,11 @@ def main(
         metcro2d_path=discovered["metcro2d_path"],
         metbdy3d_path=discovered["metbdy3d_path"],
         lufrac_cro_path=discovered["lufrac_cro_path"],
-        icon_path=discovered["icon_path"],
+        icon_path=discovered["icon_path"] if (eff_cgrid_path is None and eff_init_npz_path is None) else None,
+        cgrid_path=eff_cgrid_path,
+        init_state_npz_path=eff_init_npz_path,
+        new_start=eff_new_start,
+        init_tstep=args.init_tstep,
         bcon_path=discovered["bcon_path"],
         ocean_path=discovered["ocean_path"],
         emis_paths=discovered["emis_paths"],
@@ -1323,7 +1590,8 @@ def main(
         beis_norm_emis_path=discovered["beis_norm_emis_path"],
         beis4_profile=mech_spec.beis4_profile,
         enable_soil_no=enable_soil_no,
-        beis_soilinp_path=args.beis_soilinp,
+        beis_soilinp_path=eff_beis_soilinp_path,
+        beis_soilout_path=args.beis_soilout,
         enable_ssemis=enable_ssemis,
         enable_ltng=enable_ltng,
         ltng_data_path=discovered["ltng_data_path"],
@@ -1337,6 +1605,7 @@ def main(
         e2c_soil_path=discovered["e2c_soil_path"] if enable_abflux else None,
         e2c_chem_path=discovered["e2c_chem_path"] if enable_abflux else None,
         e2c_lu_path=discovered["e2c_lu_path"] if enable_abflux else None,
+        media_conc_path=eff_media_conc_path,
         enable_wbdust=enable_wbdust,
         wbdust_brown_veg=wbdust_brown_veg,
         pv_avg_path=discovered["pv_avg_path"] if (enable_wbdust and wbdust_brown_veg) else None,
@@ -1346,15 +1615,16 @@ def main(
     )
 
     summary = validate_and_summarize_bundle(args.output_dir, model.mech.species)
-    save_resolved_config(args.output_dir, section="preprocess", args=args)
+    resolved_cfg_path = save_resolved_config(args.output_dir, section="preprocess", args=args)
     grid_meta = load_grid_metadata(args.output_dir)
 
     sim_hours = max(1, int(summary["n_hourly_files"]) - 1) if int(summary["n_hourly_files"]) > 1 else 1
     out_run_dir = Path("outputs") / f"{args.output_dir.name}_forward"
     next_steps = {
         "run_forward": (
-            f"python scripts/run_12se1_gpu.py --bundle-dir {args.output_dir} "
-            f"--output-dir {out_run_dir} --mode forward --hours {sim_hours}"
+            f"python scripts/run_12se1_gpu.py {args.config}"
+            if getattr(args, "config", None) is not None
+            else "python scripts/run_12se1_gpu.py configs/run_12se1.yaml"
         ),
         "view_info": f"python scripts/view_npz.py {args.output_dir} --info",
         "export_nc": (
@@ -1363,8 +1633,18 @@ def main(
         ),
     }
 
+    total_wall_s = time.perf_counter() - t_pre_start
+    summary["total_wall_s"] = total_wall_s
+    summary["config_file"] = str(args.config) if getattr(args, "config", None) is not None else None
+
     physics_info = {
+        "config_file": summary["config_file"],
         "mech": mech_spec.name,
+        "new_start": eff_new_start,
+        "cgrid": str(eff_cgrid_path) if eff_cgrid_path is not None else None,
+        "continue_from": str(eff_init_npz_path) if eff_init_npz_path is not None else None,
+        "media_conc": str(eff_media_conc_path) if eff_media_conc_path is not None else None,
+        "beis_soilinp": str(eff_beis_soilinp_path) if eff_beis_soilinp_path is not None else None,
         "n_gas": model.mech.n_species,
         "n_aero": aero_map.aero_table.n_aerospc,
         "n_nr": aero_map.n_nr,
@@ -1413,7 +1693,9 @@ def main(
     print(f"  Frames / Size : {summary['n_hourly_files']} hourly files | {summary['total_size_mb']:.2f} MB")
     print(f"  Emissions     : {summary['n_active_gas_emis_species']} active gas spc | max_lays={summary['max_emis_lays']} | aero_emis={summary['has_aero_emis']}")
     print(f"  Sanity audit  : all_finite={summary['all_finite']} | max_O3_Vd={summary['max_o3_vd_m_s']:.4e} m/s")
+    print(f"  Elapsed time  : {total_wall_s:.2f}s")
     print(f"  Manifest      : {manifest_path}")
+    print(f"  Resolved cfg  : {resolved_cfg_path}")
     print("\n--- [Physics] ---")
     print(f"  Mechanism     : {mech_spec.name} ({model.mech.n_species} gas/het, {aero_map.aero_table.n_aerospc} AE, {aero_map.n_nr} NR)")
     print(f"  Dry dep       : scheme={args.depv_scheme}, online_aero_depv={effective_online_aero_depv}, abflux={enable_abflux}")

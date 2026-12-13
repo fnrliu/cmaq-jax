@@ -1,0 +1,69 @@
+# =============================================================================
+# CMAQ-JAX Standalone 3D Simulation Configuration (EPA CMAQ v6.0 12SE1)
+# =============================================================================
+# Usage (NVIDIA GPU or CPU):
+#   XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py configs/run_12se1.yaml
+#
+# All physics toggles are positive (true = enabled, matching CMAQ `Y`).
+# Hardware chunking and rematerialization are auto-tuned to your GPU/CPU by
+# default — see the `advanced:` block only if you need manual overrides.
+# =============================================================================
+
+bundle_dir: ./data/bundle_12se1_48h
+output_dir: ./outputs/fwd_48h
+cache_dir: ./outputs/xla_cache
+
+mode: forward                      # forward | ddm | adjoint | hddm | hvp
+precision: fp64                    # fp64 (default) | mixed (recommended for 24 GB GPUs)
+start_hour: null                   # null = 0 for new start, or auto-inferred from restart.resume_from
+hours: 48
+dt_sec: 300.0                      # Fixed synchronization time step [s]
+steps_per_hour: 12                 # 12 x 300 s = 1 hour
+
+# -----------------------------------------------------------------------------
+# Restart Checkpoints & Resuming
+# -----------------------------------------------------------------------------
+restart:
+  restart_every: 24                # Write float64 restart_hour_XXXX.npz every N hours
+  restart_hours: null              # Optional explicit list, e.g. [15, 24, 48]
+  resume_from: null                # Prior run dir (auto-picks latest restart_hour_*.npz), .npz file, or EPA CCTM_CGRID*.nc
+  resume_tstep: null               # Optional timestep index for multi-step CGRID NetCDF
+  media_conc: null                 # Optional CCTM_MEDIA_CONC*.nc (only if resuming from CGRID with CTM_ABFLUX=Y)
+
+# -----------------------------------------------------------------------------
+# Physics Toggles (true = enabled, matching CMAQ run_cctm.csh)
+# -----------------------------------------------------------------------------
+physics:
+  aero: true                       # AERO7 modal aerosols + ISORROPIA II + ORGAER
+  grav_setl: true                  # CTM_GRAV_SETL=Y
+  pvo3: true                       # CTM_PVO3=Y (if present in bundle)
+  cldproc: true                    # ACM_AE7 resolved + convective clouds & AQCHEM
+  phot_cloud_optics: true          # PHOT QR/QS/QG cloud optics + CAL_CFRAC_3D
+  phot_acm_cloud: true             # USE_ACM_CLOUD=Y (2-pass subgrid convective attenuation)
+  online_aero_depv: true           # Online STAGE Emerson (2020) aerosol Vd
+  abflux: true                     # CTM_ABFLUX=Y (if present in bundle)
+  sfc_hono: true                   # CTM_SFC_HONO=Y (coupled surface 2 NO2 -> HONO + HNO3)
+  cmaq_iso_compat: true            # CMAQ v6.0 ISORROPIA II compatibility (forward M8 clamp + reverse CALCACT1)
+
+# -----------------------------------------------------------------------------
+# Advanced — Solver Budgets & Hardware Chunking (auto-detected by default)
+# -----------------------------------------------------------------------------
+advanced:
+  # Chunking & rematerialization: "auto" detects your GPU VRAM / CPU and domain size
+  chem_chunk_size: auto
+  aero_chunk_z: auto
+  phot_chunk_y: auto
+  cld_chunk_y: auto
+  checkpoint_chunks: auto
+  checkpoint_operators: auto
+  prefetch: true
+
+  # Gas solver & bounded substep budgets
+  rtol: 1.0e-3
+  atol: 1.0e-7
+  ros3_max_steps: 32
+  aqchem_max_substeps: 256
+  vdiff_max_substeps: 64
+  hadv_max_substeps: 16
+  hdiff_max_substeps: 32
+  grav_setl_max_substeps: 11

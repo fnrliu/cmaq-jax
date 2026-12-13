@@ -242,12 +242,22 @@ def test_step5_cli_preprocess_and_gpu_runner_all_modes(tmp_path: Path) -> None:
     bundle_dir = tmp_path / "bundle_12se1"
     cache_dir = tmp_path / "xla_cache"
 
-    # 1) Offline CPU preprocessor CLI
+    def _wcfg(name: str, payload: dict[str, object]) -> str:
+        p = tmp_path / name
+        p.write_text(json.dumps(payload), encoding="utf-8")
+        return str(p)
+
+    # 1) Offline CPU preprocessor (YAML/JSON config driven)
     prep_summary = preprocess_mod.main(
         [
-            "--input-dir", str(raw_dir),
-            "--output-dir", str(bundle_dir),
-            "--dates", "2022-07-01,2022-07-02",
+            _wcfg(
+                "prep.json",
+                {
+                    "input_dir": str(raw_dir),
+                    "output_dir": str(bundle_dir),
+                    "dates": "2022-07-01,2022-07-02",
+                },
+            )
         ]
     )
     assert prep_summary["all_finite"] is True
@@ -259,30 +269,30 @@ def test_step5_cli_preprocess_and_gpu_runner_all_modes(tmp_path: Path) -> None:
     assert prep_summary["n_active_gas_emis_species"] >= 8
     assert prep_summary["total_size_mb"] > 0.0
 
-    common_run = [
-        "--bundle-dir", str(bundle_dir),
-        "--cache-dir", str(cache_dir),
-        "--hours", "2",
-        "--steps-per-hour", "1",
-        "--dt-sec", "60.0",
-        "--chem-chunk-size", "9",
-        "--aero-chunk-z", "1",
-        "--phot-chunk-y", "1",
-        "--rtol", "1e-5",
-        "--atol", "1e-10",
-        "--ros3-max-steps", "32",
-        "--vdiff-n-substeps", "2",
-        "--hadv-n-substeps", "1",
-        "--hdiff-n-substeps", "1",
-        "--volinorg-n-substeps", "1",
-        "--ctrl-species", "NO,SO2,NH3",
-        "--no-prefetch",
-    ]
+    common_run: dict[str, object] = {
+        "bundle_dir": str(bundle_dir),
+        "cache_dir": str(cache_dir),
+        "hours": 2,
+        "steps_per_hour": 1,
+        "dt_sec": 60.0,
+        "chem_chunk_size": 9,
+        "aero_chunk_z": 1,
+        "phot_chunk_y": 1,
+        "rtol": 1e-5,
+        "atol": 1e-10,
+        "ros3_max_steps": 32,
+        "vdiff_n_substeps": 2,
+        "hadv_n_substeps": 1,
+        "hdiff_n_substeps": 1,
+        "volinorg_n_substeps": 1,
+        "ctrl_species": "NO,SO2,NH3",
+        "no_prefetch": True,
+    }
 
     # 2) Forward mode (2h, restart every 1h) + verify restart resumption parity on hour 1
     fwd_dir = tmp_path / "out_forward"
     fwd_summary = runner_mod.main(
-        ["--output-dir", str(fwd_dir), "--mode", "forward", "--restart-every", "1", *common_run]
+        [_wcfg("run_fwd.json", {**common_run, "output_dir": str(fwd_dir), "mode": "forward", "restart_every": 1})]
     )
     assert (fwd_dir / "aconc_aelmo_hour_0000.npz").is_file()
     assert (fwd_dir / "aconc_aelmo_hour_0001.npz").is_file()
@@ -299,26 +309,17 @@ def test_step5_cli_preprocess_and_gpu_runner_all_modes(tmp_path: Path) -> None:
     resumed_dir = tmp_path / "out_resumed"
     runner_mod.main(
         [
-            "--bundle-dir", str(bundle_dir),
-            "--cache-dir", str(cache_dir),
-            "--output-dir", str(resumed_dir),
-            "--mode", "forward",
-            "--start-hour", "1",
-            "--hours", "1",
-            "--steps-per-hour", "1",
-            "--dt-sec", "60.0",
-            "--chem-chunk-size", "9",
-            "--aero-chunk-z", "1",
-            "--phot-chunk-y", "1",
-            "--rtol", "1e-5",
-            "--atol", "1e-10",
-            "--ros3-max-steps", "32",
-            "--vdiff-n-substeps", "2",
-            "--hadv-n-substeps", "1",
-            "--hdiff-n-substeps", "1",
-            "--volinorg-n-substeps", "1",
-            "--resume-from", str(fwd_dir / "restart_hour_0001.npz"),
-            "--no-prefetch",
+            _wcfg(
+                "run_resumed.json",
+                {
+                    **common_run,
+                    "output_dir": str(resumed_dir),
+                    "mode": "forward",
+                    "start_hour": 1,
+                    "hours": 1,
+                    "resume_from": str(fwd_dir / "restart_hour_0001.npz"),
+                },
+            )
         ]
     )
     with np.load(fwd_dir / "aconc_aelmo_hour_0001.npz") as orig, np.load(
@@ -328,17 +329,13 @@ def test_step5_cli_preprocess_and_gpu_runner_all_modes(tmp_path: Path) -> None:
         np.testing.assert_allclose(resm["aelmo_PM25_TOT"], orig["aelmo_PM25_TOT"], rtol=1e-7, atol=1e-12)
 
     # 3) All 4 sensitivity modes (adjoint, ddm, hddm, hvp) + cross-mode AD consistency checks
-    #    - Full coupled AERO7 + inline photolysis verified in adjoint & ddm (1st order)
-    #    - 2nd-order hddm & hvp cross-checked on the same CLI pipeline (--disable-aero keeps
-    #      CPU CI compile under ~2 min; full AERO7 2nd-order AD is already verified in
-    #      tests/test_higher_order_ad.py and tests/test_streaming_and_memory.py)
     adj_dir = tmp_path / "out_adjoint"
     ddm_dir = tmp_path / "out_ddm"
     hddm_dir = tmp_path / "out_hddm"
     hvp_dir = tmp_path / "out_hvp"
 
-    adj_res = runner_mod.main(["--output-dir", str(adj_dir), "--mode", "adjoint", *common_run])
-    ddm_res = runner_mod.main(["--output-dir", str(ddm_dir), "--mode", "ddm", *common_run])
+    adj_res = runner_mod.main([_wcfg("run_adj.json", {**common_run, "output_dir": str(adj_dir), "mode": "adjoint"})])
+    ddm_res = runner_mod.main([_wcfg("run_ddm.json", {**common_run, "output_dir": str(ddm_dir), "mode": "ddm"})])
 
     # 1st-order full-physics cross-check (gas + AERO7 + inline photolysis):
     # sum(adjoint total_grad) == DDM loss_dot
@@ -348,9 +345,9 @@ def test_step5_cli_preprocess_and_gpu_runner_all_modes(tmp_path: Path) -> None:
     np.testing.assert_allclose(ddm_res["loss_dot"], adj_d1, rtol=1e-5, atol=1e-8)
 
     # 2nd-order cross-check (HDDM vs HVP): d1_loss == loss_dot and sum(HVP total_hvp) == HDDM d2_loss
-    second_order_run = [*common_run, "--disable-aero", "--objective", "o3", "--ctrl-species", "NO,SO2"]
-    hddm_res = runner_mod.main(["--output-dir", str(hddm_dir), "--mode", "hddm", *second_order_run])
-    hvp_res = runner_mod.main(["--output-dir", str(hvp_dir), "--mode", "hvp", *second_order_run])
+    second_order_run = {**common_run, "disable_aero": True, "objective": "o3", "ctrl_species": "NO,SO2"}
+    hddm_res = runner_mod.main([_wcfg("run_hddm.json", {**second_order_run, "output_dir": str(hddm_dir), "mode": "hddm"})])
+    hvp_res = runner_mod.main([_wcfg("run_hvp.json", {**second_order_run, "output_dir": str(hvp_dir), "mode": "hvp"})])
 
     hvp_d2 = float(np.sum(hvp_res["total_hvp"]))
     assert np.isfinite(hvp_d2)
@@ -403,9 +400,12 @@ def test_spatial_receptor_adjoint_and_objective_hours(tmp_path: Path) -> None:
     raw_dir = _build_epa_layout_mini_12se1(tmp_path / "raw_spatial")
     bundle_dir = tmp_path / "bundle_spatial"
     cache_dir = tmp_path / "xla_cache_spatial"
-    preprocess_mod.main(
-        ["--input-dir", str(raw_dir), "--output-dir", str(bundle_dir), "--dates", "2022-07-01,2022-07-02"]
+    prep_sp_cfg = tmp_path / "prep_spatial.json"
+    prep_sp_cfg.write_text(
+        json.dumps({"input_dir": str(raw_dir), "output_dir": str(bundle_dir), "dates": "2022-07-01,2022-07-02"}),
+        encoding="utf-8",
     )
+    preprocess_mod.main([str(prep_sp_cfg)])
 
     model = CB6r5Model.from_def()
     loader = HourlyBundleLoader(bundle_dir, n_spc=model.mech.n_species, prefetch=False)
@@ -414,38 +414,42 @@ def test_spatial_receptor_adjoint_and_objective_hours(tmp_path: Path) -> None:
     resume_ckpt = tmp_path / "restart_hour_0001.npz"
     save_init_state_bundle(resume_ckpt, ramped_state, dtype=np.float64)
 
-    common = [
-        "--bundle-dir", str(bundle_dir),
-        "--cache-dir", str(cache_dir),
-        "--resume-from", str(resume_ckpt),
-        "--start-hour", "1",
-        "--hours", "2",
-        "--steps-per-hour", "1",
-        "--dt-sec", "60.0",
-        "--chem-chunk-size", "9",
-        "--aero-chunk-z", "1",
-        "--phot-chunk-y", "1",
-        "--rtol", "1e-5",
-        "--atol", "1e-10",
-        "--ros3-max-steps", "128",
-        "--vdiff-n-substeps", "2",
-        "--hadv-n-substeps", "1",
-        "--hdiff-n-substeps", "1",
-        "--disable-aero",
-        "--objective", "o3",
-        "--receptor-y", "0",
-        "--receptor-x", "1",
-        "--receptor-radius", "0",
-        "--objective-hours", "2:3",
-        "--spatial-controls",
-        "--ctrl-species", "NO,ISOP",
-        "--no-prefetch",
-    ]
+    common = {
+        "bundle_dir": str(bundle_dir),
+        "cache_dir": str(cache_dir),
+        "resume_from": str(resume_ckpt),
+        "start_hour": 1,
+        "hours": 2,
+        "steps_per_hour": 1,
+        "dt_sec": 60.0,
+        "chem_chunk_size": 9,
+        "aero_chunk_z": 1,
+        "phot_chunk_y": 1,
+        "rtol": 1e-5,
+        "atol": 1e-10,
+        "ros3_max_steps": 128,
+        "vdiff_n_substeps": 2,
+        "hadv_n_substeps": 1,
+        "hdiff_n_substeps": 1,
+        "disable_aero": True,
+        "objective": "o3",
+        "receptor_y": 0,
+        "receptor_x": 1,
+        "receptor_radius": 0,
+        "objective_hours": "2:3",
+        "spatial_controls": True,
+        "ctrl_species": "NO,ISOP",
+        "no_prefetch": True,
+    }
 
     adj_dir = tmp_path / "out_spatial_adj"
     ddm_dir = tmp_path / "out_spatial_ddm"
-    adj_res = runner_mod.main(["--output-dir", str(adj_dir), "--mode", "adjoint", *common])
-    ddm_res = runner_mod.main(["--output-dir", str(ddm_dir), "--mode", "ddm", *common])
+    adj_cfg = tmp_path / "sp_adj.json"
+    ddm_cfg = tmp_path / "sp_ddm.json"
+    adj_cfg.write_text(json.dumps({**common, "output_dir": str(adj_dir), "mode": "adjoint"}), encoding="utf-8")
+    ddm_cfg.write_text(json.dumps({**common, "output_dir": str(ddm_dir), "mode": "ddm"}), encoding="utf-8")
+    adj_res = runner_mod.main([str(adj_cfg)])
+    ddm_res = runner_mod.main([str(ddm_cfg)])
 
     assert adj_res["spatial_controls"] is True
     assert adj_res["objective_hours"] == [2]
@@ -517,7 +521,7 @@ def test_colab_notebook_valid_structure() -> None:
     assert "test_higher_order_ad.py" in full_src
     assert "eval_summary.json" in full_src
     assert "run_12se1_gpu.py" in full_src
-    assert "--config" in full_src
+    assert "colab_fwd_1h.yaml" in full_src
     assert "12se1_cmaq_v6.0_benchmark_parity.yaml" in full_src
     assert "/Users/" not in full_src
 
@@ -557,13 +561,12 @@ def test_12se1_cli_ssemis_and_ltng_integration(tmp_path: Path) -> None:
             v[:] = arr
 
     bundle_on = tmp_path / "bundle_on"
-    summary_on = preprocess_mod.main(
-        [
-            "--input-dir", str(raw_dir),
-            "--output-dir", str(bundle_on),
-            "--dates", "2022-07-01,2022-07-02",
-        ]
+    cfg_on = tmp_path / "prep_on.json"
+    cfg_on.write_text(
+        json.dumps({"input_dir": str(raw_dir), "output_dir": str(bundle_on), "dates": "2022-07-01,2022-07-02"}),
+        encoding="utf-8",
     )
+    summary_on = preprocess_mod.main([str(cfg_on)])
     assert summary_on["all_finite"] is True
     assert summary_on["max_emis_lays"] == 3  # nz=3 reached by aloft lightning NO
 
@@ -583,17 +586,22 @@ def test_12se1_cli_ssemis_and_ltng_integration(tmp_path: Path) -> None:
     assert float(met_on.aero_emis.mass[0, 0, 2, aero_table.aseacat_idx, 2]) > 0.0
     assert float(met_on.aero_emis.mass[0, 0, 0, aero_table.ana_idx, 1]) == 0.0
 
-    # Verify --disable-ssemis and --disable-ltng cleanly disable both modules
+    # Verify disable_ssemis and disable_ltng cleanly disable both modules
     bundle_off = tmp_path / "bundle_off"
-    summary_off = preprocess_mod.main(
-        [
-            "--input-dir", str(raw_dir),
-            "--output-dir", str(bundle_off),
-            "--dates", "2022-07-01,2022-07-02",
-            "--disable-ssemis",
-            "--disable-ltng",
-        ]
+    cfg_off = tmp_path / "prep_off.json"
+    cfg_off.write_text(
+        json.dumps(
+            {
+                "input_dir": str(raw_dir),
+                "output_dir": str(bundle_off),
+                "dates": "2022-07-01,2022-07-02",
+                "disable_ssemis": True,
+                "disable_ltng": True,
+            }
+        ),
+        encoding="utf-8",
     )
+    summary_off = preprocess_mod.main([str(cfg_off)])
     assert summary_off["all_finite"] is True
     assert summary_off["max_emis_lays"] == 1
     loader_off = HourlyBundleLoader(bundle_off, n_spc=model.mech.n_species, prefetch=False)

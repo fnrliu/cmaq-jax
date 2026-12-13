@@ -12,6 +12,7 @@ import pytest
 from cmaq_jax.config import (
     load_config_file,
     parse_args_with_config,
+    parse_yaml_only_config,
     save_resolved_config,
 )
 
@@ -59,7 +60,9 @@ def test_bundled_parity_yaml_valid_for_all_four_scripts():
     assert run_args.hours == 48
     assert run_args.enable_sfc_hono is True
     assert run_args.cmaq_iso_compat is True
-    assert run_args.chem_chunk_size == 16384
+    assert run_args.chem_chunk_size == "auto"
+    assert run_args.aero_chunk_z == "auto"
+    assert run_args.checkpoint_chunks == "auto"
     assert run_args.bundle_dir == Path("./data/bundle_12se1_48h")
     assert run_args.cache_dir == Path("./outputs/xla_cache")
 
@@ -225,6 +228,59 @@ def test_config_validation_rejects_unknown_keys_bad_types_and_missing_required(t
         load_config_file(bad_ext)
 
 
+def test_standalone_preprocess_and_run_yamls_and_yaml_only_cli(tmp_path: Path):
+    """Standalone preprocess_12se1.yaml & run_12se1.yaml parse cleanly; YAML-only CLI rejects stray flags."""
+    pre_mod = _load_script_module("scripts/preprocess_cmaq.py", "_test_pre_standalone_cfg")
+    run_mod = _load_script_module("scripts/run_12se1_gpu.py", "_test_run_standalone_cfg")
+
+    pre_yaml = REPO_ROOT / "configs" / "preprocess_12se1.yaml"
+    run_yaml = REPO_ROOT / "configs" / "run_12se1.yaml"
+    assert pre_yaml.is_file() and run_yaml.is_file()
+
+    # Positional config path works
+    pre_args = parse_yaml_only_config(
+        pre_mod.build_arg_parser(),
+        [str(pre_yaml)],
+        section="preprocess",
+        required_fields=("output_dir",),
+    )
+    assert pre_args.new_start is True
+    assert pre_args.icon is None and pre_args.cgrid is None
+    assert pre_args.cmaq_restart_dir is None and pre_args.continue_from is None
+    assert pre_args.depv_scheme == "stage"
+    assert pre_args.enable_abflux is True
+
+    # --config flag form also works
+    run_args = parse_yaml_only_config(
+        run_mod.build_arg_parser(),
+        ["--config", str(run_yaml)],
+        section="run",
+        required_fields=("bundle_dir", "output_dir"),
+    )
+    assert run_args.mode == "forward"
+    assert run_args.start_hour is None
+    assert run_args.hours == 48
+    assert run_args.cmaq_iso_compat is True
+
+    # Passing per-option CLI flags is rejected
+    with pytest.raises(SystemExit):
+        parse_yaml_only_config(
+            run_mod.build_arg_parser(),
+            [str(run_yaml), "--hours", "1"],
+            section="run",
+            required_fields=("bundle_dir", "output_dir"),
+        )
+
+    # Missing config file argument is rejected
+    with pytest.raises(SystemExit):
+        parse_yaml_only_config(
+            run_mod.build_arg_parser(),
+            [],
+            section="run",
+            required_fields=("bundle_dir", "output_dir"),
+        )
+
+
 def test_yaml_preserves_unquoted_chemical_species_no(tmp_path: Path):
     """YAML 1.2 bool rules ensure unquoted `NO` (nitric oxide) is never parsed as False."""
     run_mod = _load_script_module("scripts/run_12se1_gpu.py", "_test_run_no_cfg")
@@ -244,3 +300,321 @@ def test_yaml_preserves_unquoted_chemical_species_no(tmp_path: Path):
     )
     assert args.ctrl_species == "NO,NO2,SO2,NH3"
     assert args.cmaq_iso_compat is True
+
+
+def test_positive_boolean_aliases_and_conflict_rejection(tmp_path: Path):
+    """Positive CMAQ-style YAML flags map cleanly, legacy disable_* stays compatible, and conflicts fail."""
+    pre_mod = _load_script_module("scripts/preprocess_cmaq.py", "_test_pre_pos_cfg")
+    run_mod = _load_script_module("scripts/run_12se1_gpu.py", "_test_run_pos_cfg")
+
+    pre_pos = tmp_path / "pre_pos.yaml"
+    pre_pos.write_text(
+        "input_dir: ./in\n"
+        "output_dir: ./out\n"
+        "deposition:\n"
+        "  abflux: true\n"
+        "  bidi_fert_nh3: false\n"
+        "emissions:\n"
+        "  beis4: false\n"
+        "  soil_no: false\n"
+        "  pt3d: true\n"
+        "  ssemis: false\n"
+        "  ltng: false\n"
+        "  wbdust: true\n"
+        "  brown_veg: false\n"
+        "  pvo3: true\n"
+        "  cldproc: false\n"
+    )
+    pa = parse_yaml_only_config(pre_mod.build_arg_parser(), [str(pre_pos)], section="preprocess")
+    assert pa.enable_abflux is True
+    assert pa.no_bidi_fert_nh3 is True
+    assert pa.disable_beis4 is True
+    assert pa.disable_soil_no is True
+    assert pa.disable_pt3d is False
+    assert pa.disable_ssemis is True
+    assert pa.disable_ltng is True
+    assert pa.enable_wbdust is True
+    assert pa.disable_brown_veg is True
+    assert pa.enable_pvo3 is True
+    assert pa.disable_cldproc is True
+
+    # Conflicting positive + legacy key raises ValueError
+    pre_conflict = tmp_path / "pre_conflict.yaml"
+    pre_conflict.write_text(
+        "input_dir: ./in\noutput_dir: ./out\nbeis4: true\ndisable_beis4: true\n"
+    )
+    with pytest.raises(ValueError, match="Conflicting config keys"):
+        parse_yaml_only_config(pre_mod.build_arg_parser(), [str(pre_conflict)], section="preprocess")
+
+    run_pos = tmp_path / "run_pos.yaml"
+    run_pos.write_text(
+        "bundle_dir: ./b\n"
+        "output_dir: ./o\n"
+        "physics:\n"
+        "  aero: false\n"
+        "  sfc_hono: true\n"
+        "  cldproc: false\n"
+        "advanced:\n"
+        "  prefetch: false\n"
+        "  checkpoint_chunks: false\n"
+        "  checkpoint_operators: auto\n"
+        "  chem_chunk_size: auto\n"
+    )
+    ra = parse_yaml_only_config(run_mod.build_arg_parser(), [str(run_pos)], section="run")
+    assert ra.disable_aero is True
+    assert ra.enable_sfc_hono is True
+    assert ra.disable_cldproc is True
+    assert ra.no_prefetch is True
+    assert ra.checkpoint_chunks is False
+    assert ra.checkpoint_operators == "auto"
+    assert ra.chem_chunk_size == "auto"
+
+    # Legacy no_checkpoint_chunks=true translates to checkpoint_chunks=False
+    run_leg = tmp_path / "run_leg.yaml"
+    run_leg.write_text("bundle_dir: ./b\noutput_dir: ./o\nno_checkpoint_chunks: true\n")
+    rl = parse_yaml_only_config(run_mod.build_arg_parser(), [str(run_leg)], section="run")
+    assert rl.checkpoint_chunks is False
+
+
+def test_hardware_auto_chunk_profile_continuous_scaling_and_overrides():
+    """Continuous memory-budget auto-chunking scales smoothly through H200/B200, large domains, and overrides."""
+    from cmaq_jax.hardware import (
+        HardwareInfo,
+        _parse_vram_gb_from_device_kind,
+        format_auto_chunk_summary,
+        resolve_auto_chunk_profile,
+    )
+
+    assert _parse_vram_gb_from_device_kind("NVIDIA H200") == 141.0
+    assert _parse_vram_gb_from_device_kind("NVIDIA B200") == 192.0
+    assert _parse_vram_gb_from_device_kind("NVIDIA H100 NVL") == 94.0
+
+    t4 = HardwareInfo(platform="gpu", device_kind="Tesla T4", vram_gb=15.0, cpu_ram_gb=12.0, cpu_count=2)
+    l4 = HardwareInfo(platform="gpu", device_kind="NVIDIA L4", vram_gb=22.5, cpu_ram_gb=50.0, cpu_count=12)
+    a100_40 = HardwareInfo(platform="gpu", device_kind="NVIDIA A100-PCIE-40GB", vram_gb=40.0, cpu_ram_gb=128.0, cpu_count=32)
+    h100_80 = HardwareInfo(platform="gpu", device_kind="NVIDIA H100 80GB HBM3", vram_gb=80.0, cpu_ram_gb=256.0, cpu_count=64)
+    h200 = HardwareInfo(platform="gpu", device_kind="NVIDIA H200", vram_gb=141.0, cpu_ram_gb=512.0, cpu_count=96)
+    b200 = HardwareInfo(platform="gpu", device_kind="NVIDIA B200", vram_gb=192.0, cpu_ram_gb=512.0, cpu_count=96)
+    cpu = HardwareInfo(platform="cpu", device_kind="cpu", vram_gb=None, cpu_ram_gb=32.0, cpu_count=10)
+
+    # 12SE1 (35x80x100) forward fp64 scales monotonically with VRAM
+    fwd_profiles = [
+        resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="forward", precision="fp64", hardware=hw)
+        for hw in (t4, l4, a100_40, h100_80, h200, b200)
+    ]
+    for lo, hi in zip(fwd_profiles, fwd_profiles[1:]):
+        assert lo.work_budget_gb < hi.work_budget_gb
+        assert lo.chem_chunk_size <= hi.chem_chunk_size
+        assert lo.aero_chunk_z <= hi.aero_chunk_z
+        assert lo.phot_chunk_y <= hi.phot_chunk_y
+        assert lo.cld_chunk_y <= hi.cld_chunk_y
+
+    p_t4, p_l4, p_a100, p_h100, p_h200, p_b200 = fwd_profiles
+    assert p_t4.checkpoint_chunks is True and p_t4.checkpoint_operators is True
+    assert p_h200.aero_chunk_z == 35 and p_h200.phot_chunk_y == 80
+    assert p_h200.checkpoint_chunks is False and p_h200.checkpoint_operators is False
+    assert "H200" in format_auto_chunk_summary(p_h200) and "budget=" in format_auto_chunk_summary(p_h200)
+
+    # Mixed precision increases available chunks on constrained GPUs
+    p_l4_mix = resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="forward", precision="mixed", hardware=l4)
+    assert p_l4_mix.chem_chunk_size > p_l4.chem_chunk_size
+    assert p_l4_mix.aero_chunk_z > p_l4.aero_chunk_z
+
+    # Reverse AD (adjoint / hvp) enables rematerialization and scales smoothly beyond 80 GB (H200 / B200)
+    p_adj_h100 = resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="adjoint", precision="fp64", hardware=h100_80)
+    p_adj_h200 = resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="adjoint", precision="fp64", hardware=h200)
+    assert p_adj_h100.checkpoint_chunks is True and p_adj_h100.checkpoint_operators is True
+    assert p_adj_h200.chem_chunk_size > p_adj_h100.chem_chunk_size
+    assert p_adj_h200.aero_chunk_z > p_adj_h100.aero_chunk_z
+    assert p_adj_h200.phot_chunk_y > p_adj_h100.phot_chunk_y
+
+    p_hvp_h100 = resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="hvp", precision="fp64", hardware=h100_80)
+    p_hvp_h200 = resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="hvp", precision="fp64", hardware=h200)
+    p_hvp_b200 = resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="hvp", precision="fp64", hardware=b200)
+    assert p_hvp_h100.checkpoint_chunks is True and p_hvp_h100.checkpoint_operators is True
+    assert p_hvp_h100.chem_chunk_size < p_hvp_h200.chem_chunk_size < p_hvp_b200.chem_chunk_size
+    assert p_hvp_h100.aero_chunk_z < p_hvp_h200.aero_chunk_z < p_hvp_b200.aero_chunk_z
+    assert p_hvp_h100.phot_chunk_y < p_hvp_h200.phot_chunk_y < p_hvp_b200.phot_chunk_y
+
+    # Large CONUS domain (12US1: 35x299x459) scales down automatically and benefits smoothly from H200/B200
+    p_conus_h100 = resolve_auto_chunk_profile(nz=35, ny=299, nx=459, mode="forward", precision="fp64", hardware=h100_80)
+    p_conus_h200 = resolve_auto_chunk_profile(nz=35, ny=299, nx=459, mode="forward", precision="fp64", hardware=h200)
+    p_conus_b200 = resolve_auto_chunk_profile(nz=35, ny=299, nx=459, mode="forward", precision="fp64", hardware=b200)
+    assert p_conus_h100.aero_chunk_z < p_h100.aero_chunk_z
+    assert p_conus_h100.phot_chunk_y < p_h100.phot_chunk_y
+    assert p_conus_h100.checkpoint_chunks is True
+    assert p_conus_h200.chem_chunk_size > p_conus_h100.chem_chunk_size
+    assert p_conus_b200.phot_chunk_y > p_conus_h200.phot_chunk_y
+
+    # Explicit user overrides always win over auto-detection (including 0 -> None / unchunked)
+    p_ovr = resolve_auto_chunk_profile(
+        nz=35, ny=80, nx=100, mode="forward", hardware=cpu,
+        chem_chunk_size=1234, aero_chunk_z=0, checkpoint_chunks=True,
+    )
+    assert p_ovr.chem_chunk_size == 1234
+    assert p_ovr.aero_chunk_z is None
+    assert p_ovr.checkpoint_chunks is True
+    assert p_ovr.checkpoint_operators is False
+
+    # Strict bool enforcement in resolve_auto_chunk_profile too
+    with pytest.raises(ValueError, match="Expected YAML boolean"):
+        resolve_auto_chunk_profile(nz=35, ny=80, nx=100, hardware=cpu, checkpoint_chunks="yes")
+
+    # Balanced scan tightening eliminates heavy lax.scan padding waste and stays strictly monotonic
+    import math
+    from cmaq_jax.hardware import _tighten_axis_chunk, _tighten_cell_chunk
+
+    for n in (35, 37, 80, 299):
+        vals = [_tighten_axis_chunk(n, c) for c in range(1, n + 1)]
+        for c_max, chosen in enumerate(vals, 1):
+            assert 1 <= chosen <= c_max
+        assert vals == sorted(vals)
+    # Specifically verify no wasteful near-full chunks on 12SE1 (nz=35, ny=80)
+    assert _tighten_axis_chunk(35, 34) == 18  # 2x18=36 (1 pad) instead of 2x34=68 (33 pad)
+    assert _tighten_axis_chunk(35, 6) == 5    # exact divisor 7x5=35 (0 pad)
+    assert _tighten_axis_chunk(35, 9) == 7    # exact divisor 5x7=35 (0 pad)
+    assert _tighten_axis_chunk(80, 59) == 40  # exact divisor 2x40=80 (0 pad)
+    assert _tighten_axis_chunk(299, 81) == 75 # 4x75=300 (1 pad) instead of 4x81=324 (25 pad)
+
+    # All resolved GPU profiles keep lax.scan padding overhead tightly bounded
+    for p in (*fwd_profiles, p_adj_h100, p_adj_h200, p_hvp_h100, p_hvp_h200, p_hvp_b200):
+        n_cells = 35 * 80 * 100
+        chem_pad = (math.ceil(n_cells / p.chem_chunk_size) * p.chem_chunk_size - n_cells) / n_cells
+        aero_pad = (math.ceil(35 / p.aero_chunk_z) * p.aero_chunk_z - 35) / 35
+        phot_pad = (math.ceil(80 / p.phot_chunk_y) * p.phot_chunk_y - 80) / 80
+        assert chem_pad <= 0.02
+        assert aero_pad <= 0.03
+        assert phot_pad <= 0.05
+
+    # Cell chunk tightening is monotonic and warp-aligned
+    prev_c = 0
+    for r in range(256, 33000, 127):
+        c = _tighten_cell_chunk(280000, float(r), low=256, high=32768)
+        assert c >= prev_c
+        assert c % 64 == 0
+        prev_c = c
+
+
+def test_strict_yaml12_booleans_reject_cmaq_and_yaml11_variants(tmp_path: Path):
+    """Only YAML 1.2 booleans (true/True/TRUE, false/False/FALSE) are accepted; Y/N/T/F/yes/no/1/0 fail."""
+    pre_mod = _load_script_module("scripts/preprocess_cmaq.py", "_test_pre_strict_bool")
+    run_mod = _load_script_module("scripts/run_12se1_gpu.py", "_test_run_strict_bool")
+
+    # Valid YAML 1.2 case spellings all succeed
+    ok_yaml = tmp_path / "ok_bools.yaml"
+    ok_yaml.write_text(
+        "bundle_dir: ./b\n"
+        "output_dir: ./o\n"
+        "physics:\n"
+        "  aero: True\n"
+        "  cldproc: FALSE\n"
+        "  sfc_hono: TRUE\n"
+        "  cmaq_iso_compat: False\n"
+        "advanced:\n"
+        "  checkpoint_chunks: true\n"
+        "  checkpoint_operators: auto\n"
+    )
+    ra = parse_yaml_only_config(
+        run_mod.build_arg_parser(), [str(ok_yaml)], section="run", required_fields=("bundle_dir", "output_dir")
+    )
+    assert ra.disable_aero is False
+    assert ra.disable_cldproc is True
+    assert ra.enable_sfc_hono is True
+    assert ra.cmaq_iso_compat is False
+    assert ra.checkpoint_chunks is True
+    assert ra.checkpoint_operators == "auto"
+
+    # Reject CMAQ (Y/N/T/F), YAML 1.1 (yes/no/on/off), numeric (1/0), and quoted strings ("true"/"false")
+    bad_variants = ["Y", "N", "T", "F", "yes", "no", "on", "off", "1", "0", '"true"', '"false"']
+    for raw_val in bad_variants:
+        # 1) Direct boolean flag
+        p_direct = tmp_path / "bad_direct.yaml"
+        p_direct.write_text(f"bundle_dir: ./b\noutput_dir: ./o\ncmaq_iso_compat: {raw_val}\n")
+        with pytest.raises(ValueError, match="expects a boolean"):
+            parse_yaml_only_config(run_mod.build_arg_parser(), [str(p_direct)], section="run")
+
+        # 2) Inverted positive alias (beis4 -> disable_beis4)
+        p_alias = tmp_path / "bad_alias.yaml"
+        p_alias.write_text(f"input_dir: ./in\noutput_dir: ./out\nbeis4: {raw_val}\n")
+        with pytest.raises(ValueError, match="expects a boolean"):
+            parse_yaml_only_config(pre_mod.build_arg_parser(), [str(p_alias)], section="preprocess")
+
+        # 3) bool-or-auto flag (checkpoint_chunks)
+        p_auto = tmp_path / "bad_auto.yaml"
+        p_auto.write_text(f"bundle_dir: ./b\noutput_dir: ./o\ncheckpoint_chunks: {raw_val}\n")
+        with pytest.raises(ValueError, match="Expected boolean"):
+            parse_yaml_only_config(run_mod.build_arg_parser(), [str(p_auto)], section="run")
+
+
+def test_blank_and_null_config_values_fail_clearly_on_non_nullable_keys(tmp_path: Path):
+    """Blank (`key:`) or `null` values fail clearly on non-nullable keys, while optional nullable keys still work."""
+    pre_mod = _load_script_module("scripts/preprocess_cmaq.py", "_test_pre_blank_cfg")
+    run_mod = _load_script_module("scripts/run_12se1_gpu.py", "_test_run_blank_cfg")
+
+    # Non-nullable run keys with blank value (parsed as None by YAML) must fail clearly
+    for bad_line in (
+        "hours:",
+        "hours: null",
+        "mode:",
+        "cmaq_iso_compat:",
+        "aero:",
+        "sfc_hono:",
+        "chem_chunk_size:",
+        "checkpoint_chunks:",
+    ):
+        cfg = tmp_path / "blank_run.yaml"
+        cfg.write_text(f"bundle_dir: ./b\noutput_dir: ./o\n{bad_line}\n")
+        with pytest.raises(ValueError, match="cannot be blank/null"):
+            parse_yaml_only_config(
+                run_mod.build_arg_parser(), [str(cfg)], section="run", required_fields=("bundle_dir", "output_dir")
+            )
+
+    # Non-nullable preprocess inverted alias with blank value must fail clearly
+    cfg_pre = tmp_path / "blank_pre.yaml"
+    cfg_pre.write_text("input_dir: ./in\noutput_dir: ./out\nbeis4:\n")
+    with pytest.raises(ValueError, match="cannot be blank/null"):
+        parse_yaml_only_config(
+            pre_mod.build_arg_parser(), [str(cfg_pre)], section="preprocess", required_fields=("output_dir",)
+        )
+
+    # Blank required key raises Missing required config key
+    cfg_req = tmp_path / "blank_req.yaml"
+    cfg_req.write_text("bundle_dir:\noutput_dir: ./o\n")
+    with pytest.raises(ValueError, match="Missing required config key"):
+        parse_yaml_only_config(
+            run_mod.build_arg_parser(), [str(cfg_req)], section="run", required_fields=("bundle_dir", "output_dir")
+        )
+
+    # Empty path string fails clearly
+    cfg_empty_path = tmp_path / "empty_path.yaml"
+    cfg_empty_path.write_text('bundle_dir: ./b\noutput_dir: ""\n')
+    with pytest.raises(ValueError, match="empty path string"):
+        parse_yaml_only_config(
+            run_mod.build_arg_parser(),
+            [str(cfg_empty_path)],
+            section="run",
+            required_fields=("bundle_dir", "output_dir"),
+        )
+
+    # Genuinely nullable optional keys still accept null cleanly
+    cfg_nullable = tmp_path / "nullable_ok.yaml"
+    cfg_nullable.write_text(
+        "bundle_dir: ./b\n"
+        "output_dir: ./o\n"
+        "start_hour: null\n"
+        "resume_from: null\n"
+        "restart_hours: null\n"
+    )
+    ra = parse_yaml_only_config(
+        run_mod.build_arg_parser(), [str(cfg_nullable)], section="run", required_fields=("bundle_dir", "output_dir")
+    )
+    assert ra.start_hour is None
+    assert ra.resume_from is None
+    assert ra.restart_hours is None
+
+    # Bundled cracmm3_template.yaml also parses cleanly
+    cracmm_cfg = REPO_ROOT / "configs" / "cracmm3_template.yaml"
+    ca = parse_yaml_only_config(
+        pre_mod.build_arg_parser(), [str(cracmm_cfg)], section="preprocess", required_fields=("output_dir",)
+    )
+    assert ca.mech == "cracmm3"

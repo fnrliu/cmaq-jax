@@ -952,17 +952,19 @@ def test_evaluate_12se1_explicit_hour_indices_and_deposition_nan_count(tmp_path:
     ref_dir = tmp_path / "empty_ref"
     ref_dir.mkdir()
     out_dir = tmp_path / "eval_out"
-    summary = eval_mod.main(
-        [
-            "--jax-dir",
-            str(jax_dir),
-            "--ref-dir",
-            str(ref_dir),
-            "--output-dir",
-            str(out_dir),
-            "--no-plots",
-        ]
+    eval_cfg = tmp_path / "eval_cfg.json"
+    eval_cfg.write_text(
+        json.dumps(
+            {
+                "jax_dir": str(jax_dir),
+                "ref_dir": str(ref_dir),
+                "output_dir": str(out_dir),
+                "no_plots": True,
+            }
+        ),
+        encoding="utf-8",
     )
+    summary = eval_mod.main([str(eval_cfg)])
     assert summary["hours"] == [15, 16]
     assert summary["non_finite_count"] == 1
 
@@ -1358,18 +1360,28 @@ def test_runner_resume_from_metadata_validation_and_hour_duration_warning(
 
     monkeypatch.setattr(runner_mod, "run_3d_hour", _stub_run_3d_hour)
 
+    def _wcfg(name: str, payload: dict[str, object]) -> str:
+        p = tmp_path / name
+        p.write_text(json.dumps(payload), encoding="utf-8")
+        return str(p)
+
     # 1) Forward run with dt_sec * steps_per_hour != 3600 emits warning, records summary fields, and writes restart metadata
     fwd_out = tmp_path / "fwd_out"
     summary = runner_mod.main(
         [
-            "--bundle-dir", str(bundle_dir),
-            "--output-dir", str(fwd_out),
-            "--mode", "forward",
-            "--hours", "1",
-            "--steps-per-hour", "2",
-            "--dt-sec", "60",
-            "--disable-aero",
-            "--no-prefetch",
+            _wcfg(
+                "fwd.json",
+                {
+                    "bundle_dir": str(bundle_dir),
+                    "output_dir": str(fwd_out),
+                    "mode": "forward",
+                    "hours": 1,
+                    "steps_per_hour": 2,
+                    "dt_sec": 60,
+                    "disable_aero": True,
+                    "no_prefetch": True,
+                },
+            )
         ]
     )
     out_txt = capsys.readouterr().out
@@ -1387,22 +1399,27 @@ def test_runner_resume_from_metadata_validation_and_hour_duration_warning(
     assert rmeta["grid_shape"] == [nz, ny, nx]
     assert isinstance(rmeta["bundle_fingerprint"], str) and len(rmeta["bundle_fingerprint"]) == 64
 
-    # 2) --resume-from rejects mismatched restart_hour (start_hour=0 vs restart_hour=1)
+    # 2) resume_from rejects mismatched restart_hour (start_hour=0 vs restart_hour=1)
     with pytest.raises(ValueError, match="restart_hour"):
         runner_mod.main(
             [
-                "--bundle-dir", str(bundle_dir),
-                "--output-dir", str(tmp_path / "bad_hr"),
-                "--mode", "forward",
-                "--start-hour", "0",
-                "--hours", "1",
-                "--resume-from", str(restart_h1),
-                "--disable-aero",
-                "--no-prefetch",
+                _wcfg(
+                    "bad_hr.json",
+                    {
+                        "bundle_dir": str(bundle_dir),
+                        "output_dir": str(tmp_path / "bad_hr"),
+                        "mode": "forward",
+                        "start_hour": 0,
+                        "hours": 1,
+                        "resume_from": str(restart_h1),
+                        "disable_aero": True,
+                        "no_prefetch": True,
+                    },
+                )
             ]
         )
 
-    # 3) --resume-from rejects mismatched mech, grid_shape, and bundle_fingerprint
+    # 3) resume_from rejects mismatched mech, grid_shape, and bundle_fingerprint
     bad_restart = tmp_path / "bad_meta_restart.npz"
     save_init_state_bundle(
         bad_restart,
@@ -1418,33 +1435,43 @@ def test_runner_resume_from_metadata_validation_and_hour_duration_warning(
     with pytest.raises(ValueError, match="mech.*grid_shape.*bundle_fingerprint"):
         runner_mod.main(
             [
-                "--bundle-dir", str(bundle_dir),
-                "--output-dir", str(tmp_path / "bad_all"),
-                "--mode", "forward",
-                "--start-hour", "1",
-                "--hours", "1",
-                "--resume-from", str(bad_restart),
-                "--disable-aero",
-                "--no-prefetch",
+                _wcfg(
+                    "bad_all.json",
+                    {
+                        "bundle_dir": str(bundle_dir),
+                        "output_dir": str(tmp_path / "bad_all"),
+                        "mode": "forward",
+                        "start_hour": 1,
+                        "hours": 1,
+                        "resume_from": str(bad_restart),
+                        "disable_aero": True,
+                        "no_prefetch": True,
+                    },
+                )
             ]
         )
 
-    # 4) --allow-checkpoint-mismatch overrides restart metadata mismatch with a warning
+    # 4) allow_checkpoint_mismatch overrides restart metadata mismatch with a warning
     override_out = tmp_path / "override_out"
     capsys.readouterr()
     runner_mod.main(
         [
-            "--bundle-dir", str(bundle_dir),
-            "--output-dir", str(override_out),
-            "--mode", "forward",
-            "--start-hour", "0",
-            "--hours", "1",
-            "--steps-per-hour", "12",
-            "--dt-sec", "300",
-            "--resume-from", str(restart_h1),
-            "--allow-checkpoint-mismatch",
-            "--disable-aero",
-            "--no-prefetch",
+            _wcfg(
+                "override.json",
+                {
+                    "bundle_dir": str(bundle_dir),
+                    "output_dir": str(override_out),
+                    "mode": "forward",
+                    "start_hour": 0,
+                    "hours": 1,
+                    "steps_per_hour": 12,
+                    "dt_sec": 300,
+                    "resume_from": str(restart_h1),
+                    "allow_checkpoint_mismatch": True,
+                    "disable_aero": True,
+                    "no_prefetch": True,
+                },
+            )
         ]
     )
     override_txt = capsys.readouterr().out
@@ -1474,15 +1501,20 @@ def test_runner_resume_from_metadata_validation_and_hour_duration_warning(
     for tag, vw_str in [("w1", "1.0,0.0"), ("w2", "0.0,1.0")]:
         runner_mod.main(
             [
-                "--bundle-dir", str(bundle_dir),
-                "--output-dir", str(tmp_path / f"adj_{tag}"),
-                "--mode", "adjoint",
-                "--hours", "1",
-                "--steps-per-hour", "12",
-                "--dt-sec", "300",
-                "--vertical-weights", vw_str,
-                "--disable-aero",
-                "--no-prefetch",
+                _wcfg(
+                    f"adj_{tag}.json",
+                    {
+                        "bundle_dir": str(bundle_dir),
+                        "output_dir": str(tmp_path / f"adj_{tag}"),
+                        "mode": "adjoint",
+                        "hours": 1,
+                        "steps_per_hour": 12,
+                        "dt_sec": 300,
+                        "vertical_weights": vw_str,
+                        "disable_aero": True,
+                        "no_prefetch": True,
+                    },
+                )
             ]
         )
     assert len(captured_metas) == 2
@@ -1553,16 +1585,21 @@ def test_evaluate_12se1_netcdf_hour_slicing_rho1_and_all_deposition_nans(tmp_pat
         )
 
     out_dir = tmp_path / "eval_out"
-    summary = eval_mod.main(
-        [
-            "--jax-dir", str(jax_dir),
-            "--ref-dir", str(ref_dir),
-            "--bundle-dir", str(bundle_dir),
-            "--output-dir", str(out_dir),
-            "--dates", "2022-07-01,2022-07-02",
-            "--no-plots",
-        ]
+    eval_cfg2 = tmp_path / "eval_slice_cfg.json"
+    eval_cfg2.write_text(
+        json.dumps(
+            {
+                "jax_dir": str(jax_dir),
+                "ref_dir": str(ref_dir),
+                "bundle_dir": str(bundle_dir),
+                "output_dir": str(out_dir),
+                "dates": "2022-07-01,2022-07-02",
+                "no_plots": True,
+            }
+        ),
+        encoding="utf-8",
     )
+    summary = eval_mod.main([str(eval_cfg2)])
     assert summary["hours"] == list(target_hours)
     assert summary["drydep_rho1_source"] == "bundle_airdens"
     assert summary["surface_gas_ppb"]["O3"]["rmse"] < 1.0e-9

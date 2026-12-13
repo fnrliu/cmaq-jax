@@ -1170,19 +1170,26 @@ def test_stage_bundle_roundtrip_and_cli_e2e(tmp_path):
     raw_dir = _build_epa_layout_mini_12se1(tmp_path / "raw_12se1")
     bundle_dir = tmp_path / "bundle_stage"
 
+    import json
+
     prep_mod = _load_script_module("scripts/preprocess_12se1.py", "preprocess_12se1_stage")
-    prep_summary = prep_mod.main(
-        [
-            "--input-dir", str(raw_dir),
-            "--output-dir", str(bundle_dir),
-            "--dates", "2022-07-01,2022-07-02",
-            "--hours", "2",
-            "--depv-scheme", "stage",
-            "--online-aero-depv",
-            "--disable-pt3d",
-            "--disable-ltng",
-        ]
+    prep_cfg = tmp_path / "prep_stage.json"
+    prep_cfg.write_text(
+        json.dumps(
+            {
+                "input_dir": str(raw_dir),
+                "output_dir": str(bundle_dir),
+                "dates": "2022-07-01,2022-07-02",
+                "hours": 2,
+                "depv_scheme": "stage",
+                "online_aero_depv": True,
+                "disable_pt3d": True,
+                "disable_ltng": True,
+            }
+        ),
+        encoding="utf-8",
     )
+    prep_summary = prep_mod.main([str(prep_cfg)])
     assert prep_summary["all_finite"] is True
     assert prep_summary["depv_scheme"] == "stage"
     assert prep_summary["online_aero_depv"] is True
@@ -1197,39 +1204,49 @@ def test_stage_bundle_roundtrip_and_cli_e2e(tmp_path):
     assert met0.stage_aero_met is not None
     assert met0.stage_aero_met.stage_lufrac.shape[-1] == N_STAGE_LU
 
-    # Forward run with online aero_depv_E20 enabled vs --disable-online-aero-depv
+    # Forward run with online aero_depv_E20 enabled vs disable_online_aero_depv
     run_mod = _load_script_module("scripts/run_12se1_gpu.py", "run_12se1_gpu_stage")
     out_on = tmp_path / "run_stage_online"
-    sum_on = run_mod.main(
-        [
-            "--bundle-dir", str(bundle_dir),
-            "--output-dir", str(out_on),
-            "--mode", "forward",
-            "--hours", "1",
-            "--steps-per-hour", "2",
-            "--dt-sec", "1800",
-            "--no-prefetch",
-            "--no-checkpoint-chunks",
-            "--no-checkpoint-operators",
-        ]
+    run_on_cfg = tmp_path / "run_on.json"
+    run_on_cfg.write_text(
+        json.dumps(
+            {
+                "bundle_dir": str(bundle_dir),
+                "output_dir": str(out_on),
+                "mode": "forward",
+                "hours": 1,
+                "steps_per_hour": 2,
+                "dt_sec": 1800,
+                "no_prefetch": True,
+                "no_checkpoint_chunks": True,
+                "no_checkpoint_operators": True,
+            }
+        ),
+        encoding="utf-8",
     )
+    sum_on = run_mod.main([str(run_on_cfg)])
     assert sum_on["online_aero_depv_enabled"] is True
 
     out_off = tmp_path / "run_stage_offline"
-    sum_off = run_mod.main(
-        [
-            "--bundle-dir", str(bundle_dir),
-            "--output-dir", str(out_off),
-            "--mode", "forward",
-            "--hours", "1",
-            "--steps-per-hour", "2",
-            "--dt-sec", "1800",
-            "--disable-online-aero-depv",
-            "--no-prefetch",
-            "--no-checkpoint-chunks",
-            "--no-checkpoint-operators",
-        ]
+    run_off_cfg = tmp_path / "run_off.json"
+    run_off_cfg.write_text(
+        json.dumps(
+            {
+                "bundle_dir": str(bundle_dir),
+                "output_dir": str(out_off),
+                "mode": "forward",
+                "hours": 1,
+                "steps_per_hour": 2,
+                "dt_sec": 1800,
+                "disable_online_aero_depv": True,
+                "no_prefetch": True,
+                "no_checkpoint_chunks": True,
+                "no_checkpoint_operators": True,
+            }
+        ),
+        encoding="utf-8",
     )
+    sum_off = run_mod.main([str(run_off_cfg)])
     assert sum_off["online_aero_depv_enabled"] is False
 
     # Both outputs must be finite and include aerosol DRYDEP

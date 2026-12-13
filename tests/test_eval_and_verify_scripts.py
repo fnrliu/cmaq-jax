@@ -175,16 +175,23 @@ def test_evaluate_12se1_smoke(tmp_path: Path) -> None:
         aelmo_PM25_TOT=np.full((2, ny, nx), pm25_ref * 0.8, dtype=np.float32),
     )
 
-    summary = eval_mod.main(
-        [
-            "--jax-dir", str(jax_dir),
-            "--ref-dir", str(ref_dir),
-            "--output-dir", str(out_dir),
-            "--baseline-npz", str(base_npz),
-            "--dates", "2022-07-01",
-            "--no-plots",
-        ]
+    import json
+
+    cfg_ev1 = tmp_path / "eval_smoke.json"
+    cfg_ev1.write_text(
+        json.dumps(
+            {
+                "jax_dir": str(jax_dir),
+                "ref_dir": str(ref_dir),
+                "output_dir": str(out_dir),
+                "baseline_npz": str(base_npz),
+                "dates": "2022-07-01",
+                "no_plots": True,
+            }
+        ),
+        encoding="utf-8",
     )
+    summary = eval_mod.main([str(cfg_ev1)])
     assert summary["non_finite_count"] == 0
     assert "O3" in summary["surface_gas_ppb"]
     assert "PM25_TOT" in summary["surface_elmo_ugm3"]
@@ -323,15 +330,22 @@ def test_evaluate_12se1_hplus_units_and_nh3_hcl(tmp_path: Path) -> None:
         },
     )
 
-    summary = eval_mod.main(
-        [
-            "--jax-dir", str(jax_dir),
-            "--ref-dir", str(ref_dir),
-            "--output-dir", str(out_dir),
-            "--dates", "2022-07-01",
-            "--no-plots",
-        ]
+    import json
+
+    cfg_ev2 = tmp_path / "eval_hplus.json"
+    cfg_ev2.write_text(
+        json.dumps(
+            {
+                "jax_dir": str(jax_dir),
+                "ref_dir": str(ref_dir),
+                "output_dir": str(out_dir),
+                "dates": "2022-07-01",
+                "no_plots": True,
+            }
+        ),
+        encoding="utf-8",
     )
+    summary = eval_mod.main([str(cfg_ev2)])
 
     # 1. HPLUS raw [mm mol L^-1] parity (must NOT apply spurious 1.00794e-2 scaling)
     assert summary["drydep_rho1_source"] == "constant_fallback_1.18"
@@ -365,41 +379,53 @@ def test_verify_12se1_sensitivities_smoke(tmp_path: Path) -> None:
     bundle_dir = tmp_path / "bundle_mini"
     out_dir = tmp_path / "verify_out"
 
-    preprocess_mod.main(
-        [
-            "--input-dir", str(raw_dir),
-            "--output-dir", str(bundle_dir),
-            "--dates", "2022-07-01",
-            "--hours", "2",
-            "--disable-cldproc",  # Keep CPU smoke test < 30s; CLDPROC AD is verified in test_cldproc.py
-        ]
-    )
+    import json
 
-    summary = verify_mod.main(
-        [
-            "--bundle-dir", str(bundle_dir),
-            "--output-dir", str(out_dir),
-            "--start-hour", "0",
-            "--hours", "1",
-            "--steps-per-hour", "1",
-            "--dt-sec", "60.0",
-            "--objective", "o3",
-            "--ctrl-species", "NO,NO2",
-            "--fd-eps", "1e-4",
-            "--taylor-deltas", "-0.2",
-            "--rtol", "1e-6",
-            "--atol", "1e-10",
-            "--ros3-max-steps", "64",
-            "--disable-aero",
-            "--disable-cldproc",
-            "--vdiff-n-substeps", "4",
-            "--hadv-n-substeps", "2",
-            "--hdiff-n-substeps", "2",
-            "--no-checkpoint-chunks",
-            "--no-checkpoint-operators",
-            "--no-prefetch",
-        ]
+    prep_cfg = tmp_path / "prep_verify.json"
+    prep_cfg.write_text(
+        json.dumps(
+            {
+                "input_dir": str(raw_dir),
+                "output_dir": str(bundle_dir),
+                "dates": "2022-07-01",
+                "hours": 2,
+                "disable_cldproc": True,  # Keep CPU smoke test < 30s; CLDPROC AD is verified in test_cldproc.py
+            }
+        ),
+        encoding="utf-8",
     )
+    preprocess_mod.main([str(prep_cfg)])
+
+    ver_cfg = tmp_path / "verify_cfg.json"
+    ver_cfg.write_text(
+        json.dumps(
+            {
+                "bundle_dir": str(bundle_dir),
+                "output_dir": str(out_dir),
+                "start_hour": 0,
+                "hours": 1,
+                "steps_per_hour": 1,
+                "dt_sec": 60.0,
+                "objective": "o3",
+                "ctrl_species": "NO,NO2",
+                "fd_eps": 1e-4,
+                "taylor_deltas": "-0.2",
+                "rtol": 1e-6,
+                "atol": 1e-10,
+                "ros3_max_steps": 64,
+                "disable_aero": True,
+                "disable_cldproc": True,
+                "vdiff_n_substeps": 4,
+                "hadv_n_substeps": 2,
+                "hdiff_n_substeps": 2,
+                "no_checkpoint_chunks": True,
+                "no_checkpoint_operators": True,
+                "no_prefetch": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    summary = verify_mod.main([str(ver_cfg)])
 
     assert (out_dir / "sensitivity_verification.json").is_file()
     assert summary["volinorg_stop_grad_coarse_rev"] is True
