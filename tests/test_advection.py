@@ -1297,49 +1297,63 @@ def test_runtime_errors_on_overflow_and_invalid_inputs():
     case_h = _make_hadv_case(nz=2, ny=4, nx=5, n_spc=2, seed=901, wind_scale=25.0)
     # Adaptive HADV substeps exceed max_substeps=1
     with pytest.raises(Exception, match="max_substeps"):
-        hadv_step(
-            case_h["conc"], case_h["rhoj"], case_h["u"], case_h["v"],
-            case_h["dx1"], case_h["dx2"], 600.0, bcon=case_h["bcon"], max_substeps=1,
+        jax.block_until_ready(
+            hadv_step(
+                case_h["conc"], case_h["rhoj"], case_h["u"], case_h["v"],
+                case_h["dx1"], case_h["dx2"], 600.0, bcon=case_h["bcon"], max_substeps=1,
+            )
         )
     # Explicit per-layer n_substeps array exceeds max_substeps=2
     with pytest.raises(Exception, match="max_substeps"):
-        hadv_step(
-            case_h["conc"], case_h["rhoj"], case_h["u"], case_h["v"],
-            case_h["dx1"], case_h["dx2"], 300.0, bcon=case_h["bcon"],
-            n_substeps=jnp.array([1, 4], dtype=jnp.int32), max_substeps=2,
+        jax.block_until_ready(
+            hadv_step(
+                case_h["conc"], case_h["rhoj"], case_h["u"], case_h["v"],
+                case_h["dx1"], case_h["dx2"], 300.0, bcon=case_h["bcon"],
+                n_substeps=jnp.array([1, 4], dtype=jnp.int32), max_substeps=2,
+            )
         )
     # Negative dt_sec in HADV
     with pytest.raises(Exception, match="dt_sec"):
-        hadv_step(
-            case_h["conc"], case_h["rhoj"], case_h["u"], case_h["v"],
-            case_h["dx1"], case_h["dx2"], -10.0, bcon=case_h["bcon"],
+        jax.block_until_ready(
+            hadv_step(
+                case_h["conc"], case_h["rhoj"], case_h["u"], case_h["v"],
+                case_h["dx1"], case_h["dx2"], -10.0, bcon=case_h["bcon"],
+            )
         )
 
     case_z = _make_pbl_top_cfl_zadv_case(ny=2, nx=2, n_spc=2, seed=902)
     # ZADV CFL subcycling exceeds max_cfl_iter=1 when CC > 2
     with pytest.raises(Exception, match="max_cfl_iter"):
-        zadv_step(
-            case_z["conc"], case_z["rhoj_init"], case_z["rhoj_met_start"],
-            600.0, x3face=case_z["x3face"], max_cfl_iter=1,
+        jax.block_until_ready(
+            zadv_step(
+                case_z["conc"], case_z["rhoj_init"], case_z["rhoj_met_start"],
+                600.0, x3face=case_z["x3face"], max_cfl_iter=1,
+            )
         )
     # ZADV VPPM velocity adjustment fails to converge in max_vel_iter=1 with tight epsf
     with pytest.raises(Exception, match="max_vel_iter"):
-        zadv_step(
-            case_z["conc"], case_z["rhoj_init"], case_z["rhoj_met_start"],
-            600.0, x3face=case_z["x3face"], epsf=1e-12, max_vel_iter=1,
+        jax.block_until_ready(
+            zadv_step(
+                case_z["conc"], case_z["rhoj_init"], case_z["rhoj_met_start"],
+                600.0, x3face=case_z["x3face"], epsf=1e-12, max_vel_iter=1,
+            )
         )
     # Negative dt_sec and non-positive ds in ZADV
     with pytest.raises(Exception, match="dt_sec"):
-        zadv_step(
-            case_z["conc"], case_z["rhoj_init"], case_z["rhoj_met_start"],
-            -1.0, x3face=case_z["x3face"],
+        jax.block_until_ready(
+            zadv_step(
+                case_z["conc"], case_z["rhoj_init"], case_z["rhoj_met_start"],
+                -1.0, x3face=case_z["x3face"],
+            )
         )
     bad_ds = case_z["ds"].copy()
     bad_ds[3] = 0.0
     with pytest.raises(Exception, match="ds"):
-        zadv_step(
-            case_z["conc"], case_z["rhoj_init"], case_z["rhoj_met_start"],
-            300.0, ds=bad_ds,
+        jax.block_until_ready(
+            zadv_step(
+                case_z["conc"], case_z["rhoj_init"], case_z["rhoj_met_start"],
+                300.0, ds=bad_ds,
+            )
         )
 
 

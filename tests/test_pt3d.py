@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 import netCDF4
 import numpy as np
+import pytest
 
 from cmaq_jax.aero import build_aero_mech_map
 from cmaq_jax.box import CB6r5Model

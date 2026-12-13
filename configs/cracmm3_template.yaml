@@ -80,7 +80,7 @@ run:
     prefetch: true
     rtol: 1.0e-3
     atol: 1.0e-7
-    ros3_max_steps: 32
+    ros3_max_steps: 128
     aqchem_max_substeps: 256
     vdiff_max_substeps: 64
     hadv_max_substeps: 16

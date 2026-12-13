@@ -19,6 +19,11 @@ from .mechparse.ir import Mechanism
         "stoich_rows",
         "stoich_cols",
         "stoich_vals",
+        "stoich_s_cols",
+        "stoich_s_vals",
+        "stoich_b_cols",
+        "stoich_b_vals",
+        "stoich_out_perm",
         "rxn_inv_perm",
         "idx_r0",
         "idx_r1",
@@ -31,7 +36,7 @@ from .mechparse.ir import Mechanism
         "r3_s1",
         "r3_s2",
     ],
-    meta_fields=["n_species", "n_reactions"],
+    meta_fields=["n_species", "n_reactions", "stoich_n_zero"],
 )
 @dataclass(frozen=True)
 class KineticsTable:
@@ -39,13 +44,20 @@ class KineticsTable:
 
     n_species: int
     n_reactions: int
+    stoich_n_zero: int
 
     # Net stoichiometry matrix S[i, r] = prod_coeff(i, r) - loss_count(i, r)
     stoich: jax.Array  # (n_species, n_reactions), float64
-    # Row-sorted sparse COO representation of `stoich` for fast `segment_sum` tendencies
+    # Row-sorted sparse COO representation of `stoich`
     stoich_rows: jax.Array  # (nnz_stoich,), int32, sorted non-decreasing
     stoich_cols: jax.Array  # (nnz_stoich,), int32
     stoich_vals: jax.Array  # (nnz_stoich,), float64
+    # Zero-scatter 2-bucket padded gather-sum tables for deterministic GPU tendencies
+    stoich_s_cols: jax.Array  # (n_small, max_small_deg), int32
+    stoich_s_vals: jax.Array  # (n_small, max_small_deg), float64
+    stoich_b_cols: jax.Array  # (n_big, max_big_deg), int32
+    stoich_b_vals: jax.Array  # (n_big, max_big_deg), float64
+    stoich_out_perm: jax.Array  # (n_species,), int32
     # Inverse permutation mapping concatenated [r0, r1, r2, r3] -> reaction index 0..n_reactions-1
     rxn_inv_perm: jax.Array  # (n_reactions,), int32
 
@@ -102,6 +114,44 @@ def build_kinetics_table(mech: Mechanism) -> KineticsTable:
 
     s_rows, s_cols = np.nonzero(stoich)
     s_vals = stoich[s_rows, s_cols].astype(np.float64)
+
+    # Pack 2-bucket padded gather-sum tables so forward `tendencies` has zero scatters
+    # (deterministic summation order on GPU, no atomicAdd contention).
+    small_thresh = 12
+    row_entries: list[list[tuple[int, float]]] = [[] for _ in range(n_spc)]
+    for rr, cc, vv in zip(s_rows, s_cols, s_vals):
+        row_entries[int(rr)].append((int(cc), float(vv)))
+
+    small_ids = [i for i, e in enumerate(row_entries) if 0 < len(e) <= small_thresh]
+    big_ids = [i for i, e in enumerate(row_entries) if len(e) > small_thresh]
+    zero_ids = [i for i, e in enumerate(row_entries) if len(e) == 0]
+
+    max_s = max((len(row_entries[i]) for i in small_ids), default=0)
+    max_b = max((len(row_entries[i]) for i in big_ids), default=0)
+    s_c = np.zeros((len(small_ids), max_s), dtype=np.int32)
+    s_v = np.zeros((len(small_ids), max_s), dtype=np.float64)
+    for k, i in enumerate(small_ids):
+        for m, (cc, vv) in enumerate(row_entries[i]):
+            s_c[k, m] = cc
+            s_v[k, m] = vv
+
+    b_c = np.zeros((len(big_ids), max_b), dtype=np.int32)
+    b_v = np.zeros((len(big_ids), max_b), dtype=np.float64)
+    for k, i in enumerate(big_ids):
+        for m, (cc, vv) in enumerate(row_entries[i]):
+            b_c[k, m] = cc
+            b_v[k, m] = vv
+
+    out_perm = np.zeros((n_spc,), dtype=np.int32)
+    for k, i in enumerate(small_ids):
+        out_perm[i] = k
+    off_b = len(small_ids)
+    for k, i in enumerate(big_ids):
+        out_perm[i] = off_b + k
+    zero_slot = off_b + len(big_ids)
+    for i in zero_ids:
+        out_perm[i] = zero_slot
+
     rxn_order = np.concatenate(
         [
             np.array(idx_r0, dtype=np.int32),
@@ -115,10 +165,16 @@ def build_kinetics_table(mech: Mechanism) -> KineticsTable:
     return KineticsTable(
         n_species=n_spc,
         n_reactions=n_rxn,
+        stoich_n_zero=len(zero_ids),
         stoich=stoich,
         stoich_rows=s_rows.astype(np.int32),
         stoich_cols=s_cols.astype(np.int32),
         stoich_vals=s_vals,
+        stoich_s_cols=s_c,
+        stoich_s_vals=s_v,
+        stoich_b_cols=b_c,
+        stoich_b_vals=b_v,
+        stoich_out_perm=out_perm,
         rxn_inv_perm=rxn_inv_perm,
         idx_r0=np.array(idx_r0, dtype=np.int32),
         idx_r1=np.array(idx_r1, dtype=np.int32),
@@ -161,10 +217,12 @@ def reaction_rates(ktab: KineticsTable, conc: jax.Array, rki: jax.Array) -> jax.
 
 
 def tendencies(ktab: KineticsTable, conc: jax.Array, rki: jax.Array) -> jax.Array:
-    """Compute species tendencies ``dC/dt`` via sparse ``segment_sum``.
+    """Compute species tendencies ``dC/dt`` via zero-scatter 2-bucket padded gather-sum.
 
-    Avoids the dense ``(n_species, n_reactions)`` GEMM (~97% zeros on CB6r5/CRACMM)
-    while remaining bit-accurate and natively differentiable (1st- and 2nd-order AD).
+    Avoids both the dense ``(n_species, n_reactions)`` GEMM (~97% zeros on
+    CB6r5/CRACMM) and non-deterministic GPU ``atomicAdd`` scatters from
+    ``segment_sum``, while remaining bit-accurate and natively differentiable
+    for 1st- and 2nd-order AD.
 
     Args:
         ktab: Compiled ``KineticsTable``.
@@ -177,11 +235,24 @@ def tendencies(ktab: KineticsTable, conc: jax.Array, rki: jax.Array) -> jax.Arra
     rxrat = reaction_rates(ktab, conc, rki)
     if len(ktab.stoich_rows) == 0:
         return jnp.zeros((ktab.n_species,), dtype=jnp.float64)
-    return jax.ops.segment_sum(
-        jnp.asarray(ktab.stoich_vals, dtype=jnp.float64) * rxrat[ktab.stoich_cols],
-        ktab.stoich_rows,
-        num_segments=ktab.n_species,
-    )
+    parts = []
+    if ktab.stoich_s_cols.shape[0] > 0:
+        parts.append(
+            jnp.sum(
+                jnp.asarray(ktab.stoich_s_vals, dtype=jnp.float64) * rxrat[ktab.stoich_s_cols],
+                axis=-1,
+            )
+        )
+    if ktab.stoich_b_cols.shape[0] > 0:
+        parts.append(
+            jnp.sum(
+                jnp.asarray(ktab.stoich_b_vals, dtype=jnp.float64) * rxrat[ktab.stoich_b_cols],
+                axis=-1,
+            )
+        )
+    if ktab.stoich_n_zero > 0:
+        parts.append(jnp.zeros((1,), dtype=jnp.float64))
+    return jnp.concatenate(parts, axis=0)[ktab.stoich_out_perm]
 
 
 def jacobian(ktab: KineticsTable, conc: jax.Array, rki: jax.Array) -> jax.Array:

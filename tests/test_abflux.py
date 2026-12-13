@@ -442,29 +442,30 @@ def test_one_minus_exp_neg_over_u_taylor_seam() -> None:
     assert abs(float(df(jnp.asarray(0.0))) - (-0.5)) < 1.0e-15
     assert abs(float(d2f(jnp.asarray(0.0))) - (1.0 / 3.0)) < 1.0e-15
 
-    # Exact 50-digit reference derivatives at u = 1e-2 (Taylor side vs. exact side across seam)
+    # Exact 50-digit reference derivatives at u = 1e-2 and across the u = 0.1 Taylor/exact seam
     import decimal
 
-    with decimal.localcontext() as ctx:
-        ctx.prec = 50
-        ud = decimal.Decimal("0.01")
-        ed = (-ud).exp()
-        f_exact = float((1 - ed) / ud)
-        df_exact = float((ud * ed - (1 - ed)) / (ud**2))
-        d2f_exact = float((-(ud**2) * ed - 2 * ud * ed + 2 * (1 - ed)) / (ud**3))
+    for u_str in ("0.01", "0.1"):
+        with decimal.localcontext() as ctx:
+            ctx.prec = 50
+            ud = decimal.Decimal(u_str)
+            ed = (-ud).exp()
+            f_exact = float((1 - ed) / ud)
+            df_exact = float((ud * ed - (1 - ed)) / (ud**2))
+            d2f_exact = float((-(ud**2) * ed - 2 * ud * ed + 2 * (1 - ed)) / (ud**3))
 
-    u0 = 1.0e-2
-    u_lo = jnp.asarray(u0)  # hits Taylor branch (|u| <= 1e-2)
-    u_hi = jnp.asarray(u0 + 1.0e-15)  # hits exact branch (|u| > 1e-2)
-    assert abs(float(f(u_lo)) - f_exact) < 1.0e-14
-    assert abs(float(f(u_hi)) - f_exact) < 1.0e-14
-    assert abs(float(df(u_lo)) - df_exact) < 1.0e-13
-    assert abs(float(df(u_hi)) - df_exact) < 1.0e-13
-    assert abs(float(d2f(u_lo)) - d2f_exact) < 2.0e-13
-    assert abs(float(d2f(u_hi)) - d2f_exact) < 1.0e-12
-    assert abs(float(f(u_lo)) - float(f(u_hi))) < 1.0e-14
-    assert abs(float(df(u_lo)) - float(df(u_hi))) < 1.0e-13
-    assert abs(float(d2f(u_lo)) - float(d2f(u_hi))) < 1.0e-12
+        u0 = float(u_str)
+        u_lo = jnp.asarray(u0)
+        u_hi = jnp.asarray(u0 + 1.0e-15)
+        assert abs(float(f(u_lo)) - f_exact) < 1.0e-14
+        assert abs(float(f(u_hi)) - f_exact) < 1.0e-14
+        assert abs(float(df(u_lo)) - df_exact) < 1.0e-13
+        assert abs(float(df(u_hi)) - df_exact) < 1.0e-13
+        assert abs(float(d2f(u_lo)) - d2f_exact) < 2.0e-13
+        assert abs(float(d2f(u_hi)) - d2f_exact) < 1.0e-12
+        assert abs(float(f(u_lo)) - float(f(u_hi))) < 1.0e-14
+        assert abs(float(df(u_lo)) - float(df(u_hi))) < 1.0e-13
+        assert abs(float(d2f(u_lo)) - float(d2f(u_hi))) < 1.0e-12
 
 
 def _build_mini_vdiff_grid_and_state() -> tuple[State3D, Met3D, int]:

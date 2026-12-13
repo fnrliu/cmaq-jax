@@ -1688,13 +1688,12 @@ class AbfluxState:
         """Construct an :class:`AbfluxState` with zero cumulative NH3 emissions."""
         g1 = jnp.asarray(gamma1, dtype=jnp.float64)
         g2 = jnp.asarray(gamma2, dtype=jnp.float64)
-        z = jnp.zeros_like(g1, dtype=jnp.float64)
         return cls(
             gamma1=g1,
             gamma2=g2,
-            nh3_bidi_emis=z,
-            nh3_bidi_emis_ag=z,
-            nh3_bidi_emis_bio=z,
+            nh3_bidi_emis=jnp.zeros_like(g1, dtype=jnp.float64),
+            nh3_bidi_emis_ag=jnp.zeros_like(g1, dtype=jnp.float64),
+            nh3_bidi_emis_bio=jnp.zeros_like(g1, dtype=jnp.float64),
         )
 
 
@@ -2069,8 +2068,8 @@ def apply_daily_abflux_fert(
 
 
 def _one_minus_exp_neg_over_u(u: jax.Array) -> jax.Array:
-    """Smooth ``(1 - exp(-u)) / u`` for 1st/2nd-order AD (~1e-13 accuracy across ``u = 1e-2``)."""
-    small = jnp.abs(u) <= 1.0e-2
+    """Smooth ``(1 - exp(-u)) / u`` for 1st/2nd-order AD (~1e-14 accuracy across ``u = 0.1``)."""
+    small = jnp.abs(u) <= 1.0e-1
     u_safe = jnp.where(small, 1.0, u)
     exact = -jnp.expm1(-u_safe) / u_safe
     taylor = (
@@ -2081,7 +2080,31 @@ def _one_minus_exp_neg_over_u(u: jax.Array) -> jax.Array:
             + u
             * (
                 1.0 / 6.0
-                + u * (-1.0 / 24.0 + u * (1.0 / 120.0 + u * (-1.0 / 720.0 + u / 5040.0)))
+                + u
+                * (
+                    -1.0 / 24.0
+                    + u
+                    * (
+                        1.0 / 120.0
+                        + u
+                        * (
+                            -1.0 / 720.0
+                            + u
+                            * (
+                                1.0 / 5040.0
+                                + u
+                                * (
+                                    -1.0 / 40320.0
+                                    + u
+                                    * (
+                                        1.0 / 362880.0
+                                        + u * (-1.0 / 3628800.0 + u / 39916800.0)
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
             )
         )
     )

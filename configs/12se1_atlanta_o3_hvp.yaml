@@ -55,4 +55,4 @@ run:
     checkpoint_operators: auto
     rtol: 1.0e-3
     atol: 1.0e-7
-    ros3_max_steps: 32
+    ros3_max_steps: 128
