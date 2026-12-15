@@ -1,0 +1,33 @@
+# Step 4: 8-hour second-order HVP (H * v_NOx) from the ROS3 hour-15 restart (step 2).
+shared:
+  bundle_dir: ${BUNDLE_DIR}
+  cache_dir: ${CACHE_DIR}
+run:
+  output_dir: ${OUT_ROOT}/04_hvp_8h_atlanta
+  checkpoint_dir: ${OUT_ROOT}/04_hvp_8h_atlanta_ckpt
+  resume: true
+  mode: hvp
+  precision: fp64
+  start_hour: 15
+  hours: 8
+  dt_sec: 300.0
+  steps_per_hour: 12
+  restart:
+    resume_from: ${OUT_ROOT}/02_ros3_forward_48h/restart_hour_0015.npz
+  physics:
+    sfc_hono: true
+    isorropia_reverse_bugfix: false
+  sensitivity:
+    objective: o3
+    receptor_y: 39
+    receptor_x: 30
+    receptor_radius: 2
+    objective_hours: "15:23"
+    spatial_controls: true
+    ctrl_species: ["NO", "NO2", "ISOP", "TERP", "FORM", "OLE", "TOL", "XYLMN", "NH3", "SO2"]
+    tangent_weights: "NO:1.0,NO2:1.0"
+  advanced:
+    chem_solver: ros3
+    ros3_max_steps: 128
+  guardrails:
+    fail_on_ros3_unfinished: true

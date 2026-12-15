@@ -1,0 +1,22 @@
+# Step 6 (optional): step 2 again with a 4x larger ROS3 step budget, to show results do not depend on it.
+shared:
+  bundle_dir: ${BUNDLE_DIR}
+  cache_dir: ${CACHE_DIR}
+run:
+  output_dir: ${OUT_ROOT}/06_ros3_maxsteps512_48h
+  mode: forward
+  precision: fp64
+  start_hour: 0
+  hours: 48
+  dt_sec: 300.0
+  steps_per_hour: 12
+  physics:
+    sfc_hono: true
+    isorropia_reverse_bugfix: false
+  advanced:
+    chem_solver: ros3
+    rtol: 1.0e-3
+    atol: 1.0e-7
+    ros3_max_steps: 512
+  guardrails:
+    fail_on_ros3_unfinished: false

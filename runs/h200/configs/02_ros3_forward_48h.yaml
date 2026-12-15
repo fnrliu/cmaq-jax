@@ -1,0 +1,35 @@
+# Step 2: the same 48-hour forward with ROS3 (the solver used for all sensitivities).
+# Also writes the hour-15 and hour-16 restarts that steps 4 and 5 start from.
+# The evaluation reports ROS3 vs EPA, and ROS3 vs EBI (step 1) as a before/after delta.
+shared:
+  bundle_dir: ${BUNDLE_DIR}
+  cache_dir: ${CACHE_DIR}
+  dates: ["2022-07-01", "2022-07-02"]
+run:
+  output_dir: ${OUT_ROOT}/02_ros3_forward_48h
+  mode: forward
+  precision: fp64
+  start_hour: 0
+  hours: 48
+  dt_sec: 300.0
+  steps_per_hour: 12
+  restart:
+    restart_every: 24
+    restart_hours: [15, 16, 24, 48]
+  physics:
+    sfc_hono: true
+    isorropia_reverse_bugfix: false
+  advanced:
+    chem_solver: ros3
+    rtol: 1.0e-3
+    atol: 1.0e-7
+    ros3_max_steps: 128
+  guardrails:
+    fail_on_ros3_unfinished: false
+evaluate:
+  jax_dir: ${OUT_ROOT}/02_ros3_forward_48h
+  ref_dir: ${REF_DIR}
+  output_dir: ${OUT_ROOT}/02_ros3_eval_48h
+  ref_solver: ebi
+  ref_sync_step: advstep
+  baseline_npz: ${OUT_ROOT}/01_ebi_eval_48h/surface_48h.npz

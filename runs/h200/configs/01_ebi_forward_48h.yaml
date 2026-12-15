@@ -1,0 +1,29 @@
+# Step 1: 48-hour forward with CMAQ's EBI gas solver -> parity against the EPA reference (which used EBI).
+shared:
+  bundle_dir: ${BUNDLE_DIR}
+  cache_dir: ${CACHE_DIR}
+  dates: ["2022-07-01", "2022-07-02"]
+run:
+  output_dir: ${OUT_ROOT}/01_ebi_forward_48h
+  mode: forward
+  precision: fp64
+  start_hour: 0
+  hours: 48
+  dt_sec: 300.0
+  steps_per_hour: 12
+  restart:
+    restart_every: 24
+    restart_hours: [24, 48]
+  physics:
+    sfc_hono: true
+    isorropia_reverse_bugfix: false
+  advanced:
+    chem_solver: ebi
+  guardrails:
+    fail_on_ros3_unfinished: false
+evaluate:
+  jax_dir: ${OUT_ROOT}/01_ebi_forward_48h
+  ref_dir: ${REF_DIR}
+  output_dir: ${OUT_ROOT}/01_ebi_eval_48h
+  ref_solver: ebi
+  ref_sync_step: advstep

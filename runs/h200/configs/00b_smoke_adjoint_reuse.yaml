@@ -1,0 +1,23 @@
+# Step 0b: 2-hour adjoint that reuses step 0a's forward checkpoints (skips the forward sweep).
+# This is the configuration that ran out of memory on a 24 GB L4.
+shared:
+  bundle_dir: ${BUNDLE_DIR}
+  cache_dir: ${CACHE_DIR}
+run:
+  output_dir: ${OUT_ROOT}/00b_smoke_adjoint_reuse
+  mode: adjoint
+  precision: fp64
+  start_hour: 0
+  hours: 2
+  reuse_forward_dir: ${OUT_ROOT}/00a_smoke_forward_ckpt
+  physics:
+    sfc_hono: true
+    aqchem_smooth_ph: true
+    isorropia_reverse_bugfix: false
+  sensitivity:
+    objective: o3_pm25
+    ctrl_species: ["NO", "NO2", "SO2", "NH3"]
+  advanced:
+    chem_solver: ros3
+  guardrails:
+    fail_on_ros3_unfinished: true

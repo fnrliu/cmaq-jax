@@ -1,0 +1,91 @@
+# cmaq-jax runs on one H200
+
+This folder runs every simulation needed for the cmaq-jax papers on **one** NVIDIA H200 (any GPU with 80 GB or more works), with a single command. You only edit one file of paths.
+
+## What you need
+
+- One H200 GPU node with an NVIDIA driver, plus Python 3.11 or newer. The pip-installed JAX ships its own CUDA, so no CUDA module is needed.
+- About **200 GB of free disk** for outputs. The adjoint and HVP runs write large checkpoints, so use scratch if you have it.
+- About **128 GB of RAM** on the node.
+- The preprocessed **12SE1 bundle**: the folder with `grid.npz`, `init_state.npz` and `hourly/`.
+- The **EPA CMAQ v6.0 12SE1 reference output**: the folder with `CCTM_ACONC_*.nc`, `CCTM_DRYDEP_*.nc`, `CCTM_WETDEP1_*.nc` and the ELMO files.
+
+## Quick start
+
+```bash
+git clone https://github.com/fnrliu/cmaq-jax.git
+cd cmaq-jax
+cp runs/h200/paths.env.example runs/h200/paths.env
+nano runs/h200/paths.env                 # set BUNDLE_DIR, REF_DIR, OUT_ROOT
+
+bash runs/h200/setup.sh                  # on a GPU node: installs, checks GPU and inputs
+```
+
+Then submit **step 0 first** (the smoke test, roughly 15–30 minutes). Use whichever scheduler your cluster has:
+
+```bash
+sbatch runs/h200/submit_slurm.sh 0       # Slurm
+qsub -v STEPS="0" runs/h200/submit_pbs.sh    # PBS / Torque
+```
+
+If step 0 finishes cleanly, submit the rest:
+
+```bash
+sbatch runs/h200/submit_slurm.sh         # Slurm: steps 0-5 (step 0 is skipped, already done)
+qsub runs/h200/submit_pbs.sh             # PBS
+```
+
+When it finishes, send back the results tarball:
+
+```bash
+bash runs/h200/collect.sh                # -> $OUT_ROOT/cmaq_jax_h200_results_<date>.tar.gz
+```
+
+Before the first submission, open `submit_slurm.sh` or `submit_pbs.sh` and fill in your partition/queue and account lines (marked `CHANGE_ME`). Submit from the repository root.
+
+## The steps
+
+| Step | What it runs | What it shows |
+| :--- | :--- | :--- |
+| **0** | Quick pytest. Then a 2-h forward that saves checkpoints, and a 2-h adjoint that reuses them | The install and GPU work. Checkpoint reuse works on a large GPU (it ran out of memory on a 24 GB L4) |
+| **1** | 48-h forward with CMAQ's **EBI** chemistry solver, then evaluation against the EPA reference | **Main parity result**: cmaq-jax vs CMAQ v6.0 with the same solver |
+| **2** | The same 48-h forward with **ROS3**, the solver used for all sensitivities. Evaluation vs EPA and vs step 1 | How much the solver choice matters. Also writes the hour-15/16 restarts used by steps 4 and 5 |
+| **3** | 23-h adjoint: Atlanta afternoon surface O3, emission footprints for 10 species | First-order sensitivity maps |
+| **4** | 8-h Hessian-vector product along domain-wide NOx, then a brute-force NOx/ISOP forward sweep | Second-order sensitivities, checked against real perturbed runs |
+| **5** | 8-h DDM and HDDM along the same NOx direction, cross-checked against step 4. Then a 2-h finite-difference and Taylor check | Independent AD paths agree |
+| 6 (optional) | Step 2 again with a 4× larger ROS3 step budget (`ros3_max_steps: 512`), compared with step 2 | Results don't depend on the ROS3 budget |
+
+Steps 4, 5 and 6 need step 2 to have finished. Step 6 isn't part of the default run; ask for it with `run_all.sh 6`.
+
+We haven't measured run times on an H200 yet. Each hour of model time prints a line like `[Hour 0012] wall= 95.31s | ...` in the logs, so the step 0 log gives a first estimate. Expect the forward runs (steps 1, 2) to take a few hours each, and the adjoint and HVP (steps 3, 4) to take several times a forward run of the same length.
+
+## If something stops
+
+- **Job hit its time limit, or the node crashed:** submit the same command again. Finished parts are skipped (markers in `$OUT_ROOT/.done/`), and the adjoint/HVP runs continue from their on-disk checkpoints.
+- **A step failed:** the job stops and prints the last 25 lines of that step's log. All logs are in `$OUT_ROOT/logs/`. Please send the log, or just run `collect.sh` and send the tarball.
+- **"ROS3 exhausted max_steps … aborting"** in steps 3–5: this is a deliberate stop that prevents a wasted reverse sweep. Report it; don't rerun.
+- **Out of GPU memory:** report it with the log. If the GPU is shared with other jobs, set `max_vram_gb:` under `guardrails:` in the YAML, or ask Jiachen.
+- **To redo one part:** delete its marker, e.g. `rm $OUT_ROOT/.done/02_ros3_forward`, and resubmit that step.
+
+## Using more than one GPU (optional)
+
+Everything is planned for one GPU. If you have spare GPUs, you can run independent steps at the same time as separate jobs, all with the same `paths.env`:
+
+- Steps 1, 2 and 3 are independent of each other.
+- Once step 2 has finished, steps 4 and 5 can run in parallel.
+
+For example, `sbatch runs/h200/submit_slurm.sh 1`, `… 2` and `… 3` together, then `… 4` and `… 5` after step 2. Don't submit the same step twice at once.
+
+## What is in this folder
+
+| File | Purpose |
+| :--- | :--- |
+| `paths.env.example` | Copy to `paths.env` and set your paths (the only file you edit) |
+| `setup.sh` | Creates the Python environment, checks the GPU, the bundle and the reference files |
+| `run_all.sh` | Runs the steps in order with logging and restart markers |
+| `submit_slurm.sh`, `submit_pbs.sh` | Batch wrappers around `run_all.sh` |
+| `collect.sh` | Packs summaries, evaluation tables and plots, sensitivity arrays and logs (no hourly fields or checkpoints) |
+| `configs/*.yaml` | One config per run. `run_all.sh` fills in your paths and checks every key before anything starts |
+| `tools/` | Config rendering and the small cross-check and comparison scripts |
+
+Each run directory also gets `resolved_config.json` and `run_summary.json`. These record the git commit, the GPU, the chunk sizes picked, solver diagnostics and peak memory, so the results can be reproduced.

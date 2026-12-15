@@ -1,0 +1,16 @@
+# Step 5c: AD self-consistency and finite-difference/Taylor checks, 2 hours from the ROS3 hour-16 restart.
+shared:
+  bundle_dir: ${BUNDLE_DIR}
+  cache_dir: ${CACHE_DIR}
+verify:
+  output_dir: ${OUT_ROOT}/05c_verify_ad_2h
+  resume_from: ${OUT_ROOT}/02_ros3_forward_48h/restart_hour_0016.npz
+  start_hour: 16
+  hours: 2
+  sfc_hono: true
+  isorropia_reverse_bugfix: false
+  objective: o3_pm25
+  ctrl_species: ["NO", "NO2", "SO2", "NH3"]
+  fd_eps: 1.0e-4
+  skip_second_order: false
+  taylor_deltas: [-0.2, -0.5]

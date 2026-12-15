@@ -1,0 +1,20 @@
+# Step 0a: 2-hour forward (fp64, ROS3) that saves forward checkpoints for step 0b.
+# aqchem_smooth_ph is forced on so the checkpoints match what an adjoint expects.
+shared:
+  bundle_dir: ${BUNDLE_DIR}
+  cache_dir: ${CACHE_DIR}
+run:
+  output_dir: ${OUT_ROOT}/00a_smoke_forward
+  mode: forward
+  precision: fp64
+  start_hour: 0
+  hours: 2
+  save_forward_checkpoints: ${OUT_ROOT}/00a_smoke_forward_ckpt
+  physics:
+    sfc_hono: true
+    aqchem_smooth_ph: true
+    isorropia_reverse_bugfix: false
+  advanced:
+    chem_solver: ros3
+  guardrails:
+    fail_on_ros3_unfinished: true

@@ -30,3 +30,6 @@ dist/
 # OS / editors
 .DS_Store
 .ipynb_checkpoints/
+
+# Collaborator run package: local paths file
+runs/h200/paths.env
