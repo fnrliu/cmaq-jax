@@ -1279,6 +1279,13 @@ def calc_hetchem_rates(
         active_so2,
     )
 
+    # Matches CMAQ v6.0 aero6/AEROSOL_CHEMISTRY.F (CASE IA_SO2N ... IA_HMSL1): the pseudo-first-order
+    # uptake K1 is divided by the non-limiting reactant (SO2 or the oxidant, chosen by J_SO2 < J_OX) to
+    # form the bimolecular KHETERO used by the mechanism, and TMI uses K1 / Fe / Mn. CMAQ's only guard
+    # is conc > 0, so very large rate constants at tiny concentrations are inherited by design (the
+    # product k*[X] stays finite but the reaction is stiff). The `> SMALL` (1e-30) guard here is slightly
+    # stricter than CMAQ; solver floors keep concentrations >= ~1e-30 in practice. The SO2/oxidant-limited
+    # switch is a discontinuity, so derivatives jump at the crossover.
     def _so2_pair_rate(ox_key: str, ox_conc: jax.Array) -> jax.Array:
         rxn_time = 4.0 / (cbar_map[ox_key] * so2_gammas[ox_key])
         cond = (gas.so2 > SMALL) & (ox_conc > SMALL) & alw_rh_ok
