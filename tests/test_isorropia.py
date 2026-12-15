@@ -1703,7 +1703,11 @@ def test_cmaq_iso_compat_first_and_second_order_ad() -> None:
 
 
 def test_cmaq_iso_compat_volinorg_and_aero_3d_wiring() -> None:
-    """Verify ``cmaq_iso_compat`` flows cleanly through ``volinorg_step`` and ``aero_3d_step``."""
+    """Verify ``isorropia_compat`` flows cleanly through ``volinorg_step`` and ``aero_3d_step``.
+
+    ``isorropia_compat=False`` turns off both CMAQ behaviours (CALCM8 and the reverse-mode
+    activity bug); ``True`` is the CMAQ v6.0 default (both on).
+    """
     from cmaq_jax.aero import aero_3d_step, build_aero_mech_map
     from cmaq_jax.aero_data import AeroState
     from cmaq_jax.box import CB6r5Model
@@ -1755,23 +1759,23 @@ def test_cmaq_iso_compat_volinorg_and_aero_3d_wiring() -> None:
 
     c_def, nr_def, a_def = aero_3d_step(
         amap, jnp.asarray(conc), jnp.asarray(nr_conc), aero0, temp, pres, h2o, 300.0,
-        volinorg_n_substeps=4, cmaq_iso_compat=False,
+        volinorg_n_substeps=4, isorropia_compat=False,
     )
     c_m8, nr_m8, a_m8 = aero_3d_step(
         amap, jnp.asarray(conc), jnp.asarray(nr_conc), aero0, temp, pres, h2o, 300.0,
-        volinorg_n_substeps=4, cmaq_iso_compat=True,
+        volinorg_n_substeps=4, isorropia_compat=True,
     )
     assert np.all(np.isfinite(np.asarray(a_m8.mass)))
     i_no3 = atab.species_index["ANO3"]
     i_cl = atab.species_index["ACL"]
-    # Marine M8 cell 0: cmaq_iso_compat=True yields higher fine NO3 and lower fine Cl
+    # Marine M8 cell 0: isorropia_compat=True yields higher fine NO3 and lower fine Cl
     assert float(a_m8.mass[0, 0, 0, i_no3, 1]) > float(a_def.mass[0, 0, 0, i_no3, 1]) * 1.2
     assert float(a_m8.mass[0, 0, 0, i_cl, 1]) < float(a_def.mass[0, 0, 0, i_cl, 1]) * 0.6
     # Continental O7 cell 1: identical
     np.testing.assert_allclose(
         np.asarray(a_m8.mass[0, 0, 1]), np.asarray(a_def.mass[0, 0, 1]), rtol=1e-12, atol=1e-15
     )
-    # Coarse sea-salt cell 2: cmaq_iso_compat=True suppresses coarse HCl/HNO3 vapor pressure (CALCACT1),
+    # Coarse sea-salt cell 2: isorropia_compat=True suppresses coarse HCl/HNO3 vapor pressure (CALCACT1),
     # retaining more coarse ACL/ANO3 and leaving lower gas HCL than exact CALCACT4.
     i_hcl_gas = mech.species.index("HCL")
     assert float(a_m8.mass[0, 0, 2, i_cl, 2]) > float(a_def.mass[0, 0, 2, i_cl, 2])
