@@ -45,6 +45,7 @@ run:
     cld_chunk_y: auto
     checkpoint_chunks: auto
     checkpoint_operators: auto
+    chem_solver: ros3                # ros3 (default, required for sensitivities) | ebi (forward-only)
     rtol: 1.0e-3
     atol: 1.0e-7
     ros3_max_steps: 128
