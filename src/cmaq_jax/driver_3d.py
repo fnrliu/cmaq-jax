@@ -1795,6 +1795,28 @@ def chem_3d_step(
     return out_flat.reshape((nz, ny, nx, n_spc))
 
 
+class TransportDensityBounds(NamedTuple):
+    """Start- and end-of-sync-step air density fields for CMAQ ``COUPLE``/``ZADV``/``DECOUPLE`` timing.
+
+    CMAQ v6.0 (``couplewrf.F``, ``zadvppmwrf.F``, ``sciproc.F``) couples gases with start-of-step
+    ``DENSA_J`` and aerosols with start-of-step ``JACOBM``, uses start-of-step ``DENSA_J`` as the
+    ``ZADV`` reference (``RHOJM1``), decouples gases by the advected ``RHOJ``, and decouples aerosols
+    by end-of-step ``JACOBM``. MCIP writes ``DENSA_J = DENS * JACOBM`` (``ctmproc.f90``), so
+    ``JACOBM = DENSA_J / DENS`` is recovered from the bundle's ``rhoj`` and ``airdens``.
+
+    Attributes:
+        rhoj_start: Start-of-step ``DENSA_J``, shape ``(nz, ny, nx)`` ``[kg m^-2]``.
+        airdens_start: Start-of-step ``DENS``, shape ``(nz, ny, nx)`` ``[kg m^-3]``.
+        rhoj_end: End-of-step meteorological ``DENSA_J``, shape ``(nz, ny, nx)`` ``[kg m^-2]``.
+        airdens_end: End-of-step ``DENS``, shape ``(nz, ny, nx)`` ``[kg m^-3]``.
+    """
+
+    rhoj_start: jax.Array
+    airdens_start: jax.Array
+    rhoj_end: jax.Array
+    airdens_end: jax.Array
+
+
 def _transport_forward_block(
     conc: jax.Array,
     nr_conc: jax.Array | None,
@@ -1820,21 +1842,38 @@ def _transport_forward_block(
     zadv_max_vel_iter: int,
     zadv_max_cfl_iter: int,
     zadv_zero_top_flux: bool,
+    density_bounds: TransportDensityBounds | None = None,
 ) -> tuple[jax.Array, jax.Array | None, AeroState | None, jax.Array, jax.Array]:
-    """Run ``COUPLE -> HADV -> ZADV -> HDIFF -> DECOUPLE`` on packed gas/NR/aerosol fields."""
+    """Run ``COUPLE -> HADV -> ZADV -> HDIFF -> DECOUPLE`` on packed gas/NR/aerosol fields.
+
+    ``rhoj0``/``rho`` are the sync-step (mid-step) met values used for the lateral boundary
+    coupling, as in CMAQ ``rdbcon.F``. With ``density_bounds``, the interior ``COUPLE`` and the
+    ``ZADV`` reference density use start-of-step ``DENSA_J`` (aerosols ``JACOBM``), and aerosols
+    are decoupled by end-of-step ``JACOBM`` (see :class:`TransportDensityBounds`). Without it,
+    ``rhoj0``/``rho`` are used throughout.
+    """
     has_nr = nr_conc is not None
     has_aero = aero is not None
     n_spc = conc.shape[-1]
     n_nr = nr_conc.shape[-1] if has_nr else 0
     n_aerospc = aero.mass.shape[3] if has_aero else 0
 
-    c_packed = pack_transport_state(conc, nr_conc, aero, rho)
+    if density_bounds is not None:
+        rhoj_cpl = jnp.asarray(density_bounds.rhoj_start, dtype=rhoj0.dtype)
+        rho_cpl = (
+            jnp.asarray(density_bounds.airdens_start, dtype=rho.dtype) if rho is not None else None
+        )
+    else:
+        rhoj_cpl, rho_cpl = rhoj0, rho
+
+    # COUPLE: gases/NR q = DENSA_J * C; aerosols q = (DENSA_J / DENS) * A = JACOBM * A
+    c_packed = pack_transport_state(conc, nr_conc, aero, rho_cpl)
     bcon_packed = _pack_bcon(met, conc, nr_conc, aero, rhoj0, rho)
 
-    q0 = rhoj0[..., None] * c_packed
+    q0 = rhoj_cpl[..., None] * c_packed
     q1, rhoj1, xy1 = hadv_coupled_step(
         q0,
-        rhoj0,
+        rhoj_cpl,
         u_arr,
         v_arr,
         grid.dx1,
@@ -1848,7 +1887,7 @@ def _transport_forward_block(
     q2, rhoj_end, _ = zadv_coupled_step(
         q1,
         rhoj1,
-        rhoj0,
+        rhoj_cpl,
         dt_arr,
         x3face=grid.x3face,
         epsf=zadv_epsf,
@@ -1869,10 +1908,20 @@ def _transport_forward_block(
         max_substeps=hdiff_max_substeps,
         n_substeps=hdiff_n_substeps,
     )
+    # DECOUPLE: gases/NR by the advected RHOJ; aerosols by end-of-step JACOBM when bounds are given.
     c_end = q3 / rhoj_end[..., None]
+    rho_unpack = rho
+    if density_bounds is not None and rho is not None:
+        # unpack multiplies aerosols by rho_unpack: (q / rhoj_adv) * rhoj_adv * DENS_end / DENSA_J_end
+        # = q / JACOBM_end.
+        rho_unpack = (
+            rhoj_end
+            * jnp.asarray(density_bounds.airdens_end, dtype=rhoj_end.dtype)
+            / jnp.asarray(density_bounds.rhoj_end, dtype=rhoj_end.dtype)
+        )
     conc_out, nr_out, aero_out = unpack_transport_state(
         c_end,
-        rho,
+        rho_unpack,
         n_spc=n_spc,
         n_nr=n_nr,
         n_aerospc=n_aerospc,
@@ -2564,6 +2613,7 @@ def step_3d(
     precision: PrecisionMode = "fp64",
     return_ros3_diagnostics: bool = False,
     track_ros3_clamped_mass: bool | None = None,
+    transport_density_bounds: TransportDensityBounds | None = None,
 ) -> State3D | tuple[State3D, ROS3StepDiagnostics]:
     """Advance the 3D CMAQ model (gas-only or coupled gas + aerosol) by one sync step `dt_sec`.
 
@@ -2632,6 +2682,10 @@ def step_3d(
         aero_coag_moments: Number of coagulating moments (`2` or `3`).
         aero_do_modemerge: Enable Aitken-to-Accumulation mode merging (`True`).
         aero_minchk: Enforce CMAQ minimum concentration floors in `KHETERO`/`AERO`.
+        transport_density_bounds: Optional start/end-of-step `DENSA_J`/`DENS`
+            (:class:`TransportDensityBounds`) for CMAQ `COUPLE`/`ZADV`/aerosol `DECOUPLE`
+            timing in `splitting="sequential"`; `run_3d_hour` supplies it. `None` uses
+            `met.rhoj`/`DENS` throughout (ignored for `"strang"`).
 
     Returns:
         Updated `State3D` with updated `conc`, `ddep`, `xy_first`, and (when present)
@@ -2755,10 +2809,12 @@ def step_3d(
             sfc_hono_purb=grid.purb,
         )
 
-    def _run_trans_fwd(c_in, nr_in, a_in, xy_in, rj_in, r_in, u_in, v_in, k11_in, k22_in, dtc_in, m_in, g_in, dt_in):
+    def _run_trans_fwd(
+        c_in, nr_in, a_in, xy_in, rj_in, r_in, u_in, v_in, k11_in, k22_in, dtc_in, m_in, g_in, dt_in, db_in=None
+    ):
         return _transport_forward_block(
             c_in, nr_in, a_in, xy_in, rj_in, r_in, u_in, v_in, k11_in, k22_in, dtc_in,
-            m_in, g_in, dt_in, **trans_kwargs,
+            m_in, g_in, dt_in, density_bounds=db_in, **trans_kwargs,
         )
 
     def _run_trans_mir(c_in, nr_in, a_in, xy_in, rj_in, r_in, u_in, v_in, k11_in, k22_in, dtc_in, m_in, g_in, dt_in):
@@ -2882,6 +2938,7 @@ def step_3d(
         met,
         grid,
         dt_arr,
+        transport_density_bounds,
     )
     (
         conc_fin,
@@ -3605,6 +3662,7 @@ def run_3d_hour(
     precision: PrecisionMode = "fp64",
     return_ros3_diagnostics: bool = False,
     track_ros3_clamped_mass: bool | None = None,
+    cmaq_transport_density_timing: bool = True,
 ) -> HourlyStepOutput:
     """Stream one hour (`n_steps` sync steps of `dt_sec`) without stacking history in VRAM.
 
@@ -3625,6 +3683,12 @@ def run_3d_hour(
         met_end: Optional end-of-hour `Met3D`. When provided, continuous fields
             are linearly interpolated across the `n_steps` sub-steps of the hour.
         n_steps: Static number of sync steps per hour (default `12` for `300 s`).
+        cmaq_transport_density_timing: If `True` (default) and `met_end` is given with
+            `splitting="sequential"`, pass start- and end-of-step `DENSA_J`/`DENS` (linear in
+            time between `met_start` and `met_end`) to `step_3d`, so `COUPLE`/`ZADV` use
+            start-of-step density and aerosols are decoupled by end-of-step `JACOBM`, as in
+            CMAQ v6.0 (see :class:`TransportDensityBounds`). `False` uses the sync-step met
+            density throughout.
         dt_sec: Synchronization time step per sub-step, shape `()` `[s]` (default `300.0`).
         interp_midpoint: If `True` (default), evaluate linear `met_start -> met_end`
             interpolation at step midpoints `(k + 0.5) / n_steps`; if `False`,
@@ -3771,6 +3835,28 @@ def run_3d_hour(
 
     offset = 0.5 if interp_midpoint else 0.0
     weights = (jnp.arange(n_steps_int, dtype=jnp.float64) + offset) / float(n_steps_int)
+    # Sync-step boundaries k/N and (k+1)/N for CMAQ COUPLE / ZADV / DECOUPLE density timing
+    w_start = jnp.arange(n_steps_int, dtype=jnp.float64) / float(n_steps_int)
+    w_end = (jnp.arange(n_steps_int, dtype=jnp.float64) + 1.0) / float(n_steps_int)
+    use_density_bounds = bool(
+        cmaq_transport_density_timing and met_end is not None and splitting == "sequential"
+    )
+    if use_density_bounds:
+        assert met_end is not None
+        rhoj_a = jnp.asarray(met_start.rhoj, dtype=jnp.float64)
+        rhoj_b = jnp.asarray(met_end.rhoj, dtype=jnp.float64)
+        dens_a = _get_airdens_3d(met_start, dtype=jnp.float64)
+        dens_b = _get_airdens_3d(met_end, dtype=jnp.float64)
+
+    def _density_bounds_at(ws: jax.Array, we: jax.Array) -> TransportDensityBounds | None:
+        if not use_density_bounds:
+            return None
+        return TransportDensityBounds(
+            rhoj_start=(1.0 - ws) * rhoj_a + ws * rhoj_b,
+            airdens_start=(1.0 - ws) * dens_a + ws * dens_b,
+            rhoj_end=(1.0 - we) * rhoj_a + we * rhoj_b,
+            airdens_end=(1.0 - we) * dens_a + we * dens_b,
+        )
 
     conc_sum0 = jnp.zeros_like(state_init.conc)
     nr_sum0 = jnp.zeros_like(state_init.nr_conc) if state_init.nr_conc is not None else None
@@ -3782,9 +3868,11 @@ def run_3d_hour(
     ros3_diag0 = _zero_ros3_step_diagnostics(ktab.n_species) if return_ros3_diagnostics else None
 
     @jax.checkpoint
-    def _scan_step(carry, w_k):
+    def _scan_step(carry, w_in):
+        w_k, ws_k, we_k = w_in
         st_cur, c_sum, nr_sum, a_sum, r_diag = carry
         met_k = _interp_met_3d(met_start, met_end, w_k)
+        db_k = _density_bounds_at(ws_k, we_k)
         if return_ros3_diagnostics:
             st_next, step_diag = step_3d(
                 rtab,
@@ -3793,6 +3881,7 @@ def run_3d_hour(
                 met_k,
                 grid,
                 dt_sec,
+                transport_density_bounds=db_k,
                 **step_kwargs,
             )
             assert r_diag is not None
@@ -3805,6 +3894,7 @@ def run_3d_hour(
                 met_k,
                 grid,
                 dt_sec,
+                transport_density_bounds=db_k,
                 **step_kwargs,
             )
             r_diag_n = None
@@ -3820,7 +3910,7 @@ def run_3d_hour(
     (state_end, conc_sum, nr_sum, aero_sum, ros3_diag_end), _ = jax.lax.scan(
         _scan_step,
         (state_init, conc_sum0, nr_sum0, aero_sum0, ros3_diag0),
-        weights,
+        (weights, w_start, w_end),
     )
 
     # Trapezoidal hourly average over the N sync steps, as in CMAQ v6.0 driver.F

@@ -1009,3 +1009,101 @@ def test_run_3d_hour_aconc_uses_cmaq_trapezoidal_rule(model: CB6r5Model, aero_ma
     np.testing.assert_allclose(np.asarray(hr.nr_aconc), np.asarray(state0.nr_conc) + d_nr * half, rtol=1e-12, atol=1e-15)
     for got, a0 in zip(jax.tree_util.tree_leaves(hr.aero_aconc), jax.tree_util.tree_leaves(state0.aero)):
         np.testing.assert_allclose(np.asarray(got), np.asarray(a0) + d_aero * half, rtol=1e-12, atol=1e-12)
+
+
+def test_transport_block_cmaq_density_timing_couple_and_aerosol_decouple(model: CB6r5Model, aero_map):
+    """COUPLE uses start-of-step density and aerosols decouple by end-of-step JACOBM (CMAQ couplewrf.F).
+
+    With zero winds and zero diffusion, HADV/ZADV/HDIFF leave the coupled fields unchanged, so:
+      - gases come back unchanged (q / advected RHOJ, where the advected RHOJ is the coupling density);
+      - aerosols come back as A * JACOBM_start / JACOBM_end with JACOBM = DENSA_J / DENS;
+      - without density bounds (old behaviour) aerosols come back unchanged.
+    """
+    import cmaq_jax.driver_3d as d3
+
+    state0, met0, grid = _make_small_3d_problem(model, aero_map, nz=3, ny=3, nx=3)
+    nz, ny, nx = state0.conc.shape[:3]
+    rhoj_mid = jnp.asarray(met0.rhoj, dtype=jnp.float64)
+    rho_mid = d3._get_airdens_3d(met0, dtype=jnp.float64)
+    zeros_u = jnp.zeros((nz, ny, nx + 1), dtype=jnp.float64)
+    zeros_v = jnp.zeros((nz, ny + 1, nx), dtype=jnp.float64)
+    kw = dict(
+        hdiff_bc="zero_flux", hadv_max_substeps=4, hadv_n_substeps=1, hdiff_max_substeps=4,
+        hdiff_n_substeps=1, zadv_epsf=1.0e-3, zadv_max_vel_iter=50, zadv_max_cfl_iter=30,
+        zadv_zero_top_flux=True,
+    )
+    args = (
+        state0.conc, state0.nr_conc, state0.aero, state0.xy_first, rhoj_mid, rho_mid,
+        zeros_u, zeros_v, zeros_u, zeros_v, jnp.asarray(1.0e9), met0, grid, jnp.asarray(300.0),
+    )
+
+    f_rj_s, f_rho_s, f_rj_e, f_rho_e = 0.98, 0.99, 1.03, 1.01
+    bounds = d3.TransportDensityBounds(
+        rhoj_start=rhoj_mid * f_rj_s, airdens_start=rho_mid * f_rho_s,
+        rhoj_end=rhoj_mid * f_rj_e, airdens_end=rho_mid * f_rho_e,
+    )
+    conc_b, nr_b, aero_b, rhoj_out_b, _ = d3._transport_forward_block(*args, density_bounds=bounds, **kw)
+    conc_0, nr_0, aero_0, _, _ = d3._transport_forward_block(*args, **kw)
+
+    # Advected RHOJ starts from the start-of-step coupling density (CGRID(RHOJ_LOC) = RHOJ in COUPLE)
+    np.testing.assert_allclose(np.asarray(rhoj_out_b), np.asarray(rhoj_mid * f_rj_s), rtol=1e-12)
+    # Gases / NR: unchanged with or without bounds
+    np.testing.assert_allclose(np.asarray(conc_b), np.asarray(state0.conc), rtol=1e-12, atol=1e-20)
+    np.testing.assert_allclose(np.asarray(nr_b), np.asarray(state0.nr_conc), rtol=1e-12, atol=1e-20)
+    # Aerosols: A * JACOBM_start / JACOBM_end with bounds; unchanged without
+    j_ratio = (f_rj_s / f_rho_s) / (f_rj_e / f_rho_e)
+    for got_b, got_0, a0 in zip(
+        jax.tree_util.tree_leaves(aero_b), jax.tree_util.tree_leaves(aero_0), jax.tree_util.tree_leaves(state0.aero)
+    ):
+        np.testing.assert_allclose(np.asarray(got_b), np.asarray(a0) * j_ratio, rtol=1e-11, atol=1e-30)
+        np.testing.assert_allclose(np.asarray(got_0), np.asarray(a0), rtol=1e-11, atol=1e-30)
+
+
+def test_run_3d_hour_passes_start_and_end_of_step_density_bounds(model: CB6r5Model, aero_map, monkeypatch):
+    """`run_3d_hour` passes DENSA_J/DENS interpolated at k/N and (k+1)/N to each sync step."""
+    import cmaq_jax.driver_3d as d3
+
+    state0, met0, grid = _make_small_3d_problem(model, aero_map, nz=2, ny=2, nx=2)
+    met1 = dataclasses.replace(met0, rhoj=met0.rhoj * 1.2, temp=met0.temp + 4.0)
+    dens0 = np.asarray(d3._get_airdens_3d(met0))
+    dens1 = np.asarray(d3._get_airdens_3d(met1))
+    seen = []
+
+    def _stub_step(rtab, ktab, st, met, grd, dt, transport_density_bounds=None, **kwargs):
+        seen.append(transport_density_bounds)
+        return st
+
+    monkeypatch.setattr(d3, "step_3d", _stub_step)
+    n_steps = 4
+    common = dict(n_steps=n_steps, dt_sec=300.0, sparse_pattern=model.sparse_lu, aero_map=aero_map, enable_aero=True)
+    d3.run_3d_hour(model.rtab, model.ktab, state0, met0, grid, met_end=met1, **common)
+    # Inside lax.scan the stub is traced once, so check the traced bounds by recomputing with a
+    # jitted probe of the same interpolation instead of relying on Python-side values.
+    assert len(seen) >= 1 and all(b is not None for b in seen)
+
+    probe = []
+
+    def _probe_step(rtab, ktab, st, met, grd, dt, transport_density_bounds=None, **kwargs):
+        b = transport_density_bounds
+        jax.debug.callback(lambda *xs: probe.append([np.asarray(x) for x in xs]),
+                           b.rhoj_start, b.airdens_start, b.rhoj_end, b.airdens_end)
+        return st
+
+    monkeypatch.setattr(d3, "step_3d", _probe_step)
+    d3.run_3d_hour(model.rtab, model.ktab, state0, met0, grid, met_end=met1, **common)
+    assert len(probe) == n_steps
+    rj0, rj1 = np.asarray(met0.rhoj), np.asarray(met1.rhoj)
+    for k, (rj_s, rho_s, rj_e, rho_e) in enumerate(probe):
+        ws, we = k / n_steps, (k + 1) / n_steps
+        np.testing.assert_allclose(rj_s, (1 - ws) * rj0 + ws * rj1, rtol=1e-12)
+        np.testing.assert_allclose(rho_s, (1 - ws) * dens0 + ws * dens1, rtol=1e-12)
+        np.testing.assert_allclose(rj_e, (1 - we) * rj0 + we * rj1, rtol=1e-12)
+        np.testing.assert_allclose(rho_e, (1 - we) * dens0 + we * dens1, rtol=1e-12)
+
+    # No end-of-hour met, or the option turned off -> no bounds (previous behaviour)
+    seen.clear()
+    monkeypatch.setattr(d3, "step_3d", _stub_step)
+    d3.run_3d_hour(model.rtab, model.ktab, state0, met0, grid, met_end=None, **common)
+    d3.run_3d_hour(model.rtab, model.ktab, state0, met0, grid, met_end=met1,
+                   cmaq_transport_density_timing=False, **common)
+    assert seen and all(b is None for b in seen)
