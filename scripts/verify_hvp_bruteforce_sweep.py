@@ -7,7 +7,7 @@ the compiled hourly kernel across all scenarios) across a sequence of domain-wid
 Designed to match the exact physics, solver, precision, and Atlanta 5x5 O3
 objective of the matched 8-hour HVP run (``configs/12se1_atlanta_o3_hvp.yaml``:
 ``start_hour=15``, ``hours=8``, ``resume_from=restart_hour_0015.npz``, ``fp64``,
-``aqchem_smooth_ph=True``, ``cmaq_iso_compat=True``, ``enable_sfc_hono=True``)
+``aqchem_smooth_ph=True``, ``enable_sfc_hono=True``)
 and run comfortably on a single NVIDIA L4 (24 GB) or H100.
 
 Usage (L4 / H100):
@@ -53,6 +53,7 @@ from cmaq_jax.driver_3d import (
     run_3d_hour,
 )
 from cmaq_jax.io_cmaq import HourlyBundleLoader, load_bundle_mech_name, load_init_state_bundle
+from cmaq_jax.isorropia import isorropia_compat_from_config
 from cmaq_jax.mechanisms import DEFAULT_MECHANISM, get_mechanism_spec, normalize_mechanism_name
 from cmaq_jax.phot_data import load_csqy_data, load_optics_data
 from cmaq_jax.solvers.ros3 import ROS3Config
@@ -130,10 +131,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Use smooth AQCHEM pH solver (default: True, matching HVP mode).",
     )
     p.add_argument(
-        "--cmaq-iso-compat",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Enable CMAQ v6.0 ISORROPIA II compatibility mode (default: True).",
+        "--isorropia-reverse-bugfix",
+        action="store_true",
+        help=(
+            "Fix CMAQ v6.0's ISORROPIA reverse-mode bug for coarse particles (ISRP4R sulfate-poor branches never "
+            "set W, so activity coefficients fall back to CALCACT1 with GAMA=0.1). Default False reproduces "
+            "CMAQ v6.0 exactly. CALCM8 sequential sodium allocation is always used, as in CMAQ and GEOS-Chem."
+        ),
     )
     _ros3_def = ROS3Config()
     p.add_argument("--rtol", type=float, default=_ros3_def.rtol, help="ROS3 relative tolerance.")
@@ -352,7 +356,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             enable_aero=aero_enabled,
             aero_chunk_z=aero_chunk,
             aero_checkpoint_chunks=False,
-            cmaq_iso_compat=args.cmaq_iso_compat,
+            isorropia_compat=isorropia_compat_from_config(isorropia_reverse_bugfix=args.isorropia_reverse_bugfix),
             enable_grav_setl=grav_setl_enabled,
             enable_pvo3=pvo3_enabled,
             enable_sfc_hono=sfc_hono_enabled,
@@ -470,7 +474,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
                 "objective_hours": args.objective_hours,
                 "receptor": receptor_meta,
                 "aqchem_smooth_ph": bool(args.aqchem_smooth_ph),
-                "cmaq_iso_compat": bool(args.cmaq_iso_compat),
+                "isorropia_reverse_bugfix": bool(args.isorropia_reverse_bugfix),
                 "enable_sfc_hono": bool(sfc_hono_enabled),
             },
             "hvp_ref": hvp_ref,

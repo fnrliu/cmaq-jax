@@ -639,7 +639,7 @@ def aero_step(
         MW_HNO3_DEFAULT,
         MW_HCL_DEFAULT,
     ),
-    cmaq_iso_compat: bool | IsorropiaCompat = True,
+    isorropia_compat: IsorropiaCompat | bool = IsorropiaCompat(),
     volinorg_stop_grad_coarse_rev: bool = False,
 ) -> AeroStepResult:
     """Advance full CMAQ v6.0 ``AEROPROC`` over a single cell or arbitrary batch ``(*batch,)``.
@@ -681,7 +681,7 @@ def aero_step(
         minchk: Enforce CMAQ ``CONMIN`` / ``aeromode_minNum`` floors (default ``True``;
             set ``False`` for raw machine-precision elemental mass-balance verification).
         gas_mw: Molecular weights ``(SULF, NH3, HNO3, HCl)`` ``[g mol^-1]``.
-        cmaq_iso_compat: Enable CMAQ v6.0 ISORROPIA II compatibility mode (default ``True``).
+        isorropia_compat: ISORROPIA II switches (:class:`IsorropiaCompat`); default reproduces CMAQ v6.0.
         volinorg_stop_grad_coarse_rev: If ``True``, stop gradients through both
             ``iso_rev.h_plus`` and ``iso_rev.gas`` in ``VOLINORG`` coarse-mode
             dynamic sub-stepping (bit-for-bit identical forward output;
@@ -729,7 +729,7 @@ def aero_step(
         n_substeps=volinorg_n_substeps,
         minchk=minchk,
         gas_mw=gas_mw,
-        cmaq_iso_compat=cmaq_iso_compat,
+        isorropia_compat=isorropia_compat,
         stop_grad_coarse_rev=volinorg_stop_grad_coarse_rev,
     )
 
@@ -1036,7 +1036,7 @@ def aero_3d_step(
     coag_moments: int = 2,
     do_modemerge: bool = True,
     minchk: bool = True,
-    cmaq_iso_compat: bool | IsorropiaCompat = True,
+    isorropia_compat: IsorropiaCompat | bool = IsorropiaCompat(),
     volinorg_stop_grad_coarse_rev: bool = False,
 ) -> tuple[jax.Array, jax.Array | None, AeroState]:
     """Advance full 3D CMAQ v6.0 ``AERO_DRIVER`` over a ``(nz, ny, nx)`` domain.
@@ -1082,7 +1082,7 @@ def aero_3d_step(
         coag_moments: Number of coagulating moments (``2`` or ``3``).
         do_modemerge: Enable Aitken-to-Accumulation mode merging (default ``True``).
         minchk: Enforce CMAQ minimum concentration floors (default ``True``).
-        cmaq_iso_compat: Enable CMAQ v6.0 ISORROPIA II compatibility mode (default ``True``).
+        isorropia_compat: ISORROPIA II switches (:class:`IsorropiaCompat`); default reproduces CMAQ v6.0.
         volinorg_stop_grad_coarse_rev: If ``True``, stop gradients through both
             ``iso_rev.h_plus`` and ``iso_rev.gas`` in ``VOLINORG`` coarse-mode
             dynamic sub-stepping (bit-for-bit identical forward output;
@@ -1208,7 +1208,7 @@ def aero_3d_step(
             do_modemerge=do_modemerge,
             minchk=minchk,
             gas_mw=aero_map.gas_mw,
-            cmaq_iso_compat=cmaq_iso_compat,
+            isorropia_compat=isorropia_compat,
             volinorg_stop_grad_coarse_rev=volinorg_stop_grad_coarse_rev,
         )
 

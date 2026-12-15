@@ -59,7 +59,7 @@ def test_bundled_parity_yaml_valid_for_all_four_scripts():
     assert run_args.mode == "forward"
     assert run_args.hours == 48
     assert run_args.enable_sfc_hono is True
-    assert run_args.cmaq_iso_compat is True
+    assert run_args.isorropia_reverse_bugfix is False
     assert run_args.chem_chunk_size == "auto"
     assert run_args.aero_chunk_z == "auto"
     assert run_args.checkpoint_chunks == "auto"
@@ -84,7 +84,7 @@ def test_bundled_parity_yaml_valid_for_all_four_scripts():
     assert ver_args.ctrl_species == "NO,NO2,SO2,NH3"
     assert ver_args.taylor_deltas == "-0.2,-0.5"
     assert ver_args.enable_sfc_hono is True
-    assert ver_args.cmaq_iso_compat is True
+    assert ver_args.isorropia_reverse_bugfix is False
 
 
 def test_bundled_atlanta_adjoint_yaml():
@@ -101,7 +101,7 @@ def test_bundled_atlanta_adjoint_yaml():
     assert args.start_hour == 0
     assert args.hours == 23
     assert args.enable_sfc_hono is True
-    assert args.cmaq_iso_compat is True
+    assert args.isorropia_reverse_bugfix is False
     assert args.objective == "o3"
     assert args.receptor_y == 39
     assert args.receptor_x == 30
@@ -127,7 +127,7 @@ def test_bundled_atlanta_hvp_yaml():
     assert args.hours == 8
     assert args.resume_from == Path("./outputs/fwd_spinup_15h/restart_hour_0015.npz")
     assert args.enable_sfc_hono is True
-    assert args.cmaq_iso_compat is True
+    assert args.isorropia_reverse_bugfix is False
     assert args.objective == "o3"
     assert args.objective_hours == "15:23"
     assert args.spatial_controls is True
@@ -144,7 +144,7 @@ def test_json_config_cli_override_precedence_and_resolved_save(tmp_path: Path):
                 "output_dir": str(tmp_path / "out_cfg"),
                 "mode": "forward",
                 "hours": 24,
-                "physics": {"cmaq_iso_compat": True},
+                "physics": {"isorropia_reverse_bugfix": False},
                 "sensitivity": {"ctrl_species": ["NO", "ISOP"]},
             }
         ),
@@ -161,7 +161,7 @@ def test_json_config_cli_override_precedence_and_resolved_save(tmp_path: Path):
             "adjoint",
             "--hours",
             "3",
-            "--no-cmaq-iso-compat",
+            "--isorropia-reverse-bugfix",
             "--output-dir",
             str(out_override),
         ],
@@ -171,7 +171,7 @@ def test_json_config_cli_override_precedence_and_resolved_save(tmp_path: Path):
     assert args.mode == "adjoint"
     assert args.hours == 3
     assert args.output_dir == out_override
-    assert args.cmaq_iso_compat is False
+    assert args.isorropia_reverse_bugfix is True
     assert args.ctrl_species == "NO,ISOP"
 
     resolved_path = save_resolved_config(out_override, section="run", args=args)
@@ -180,7 +180,7 @@ def test_json_config_cli_override_precedence_and_resolved_save(tmp_path: Path):
     assert saved["config_file"] == str(cfg_json)
     assert saved["options"]["mode"] == "adjoint"
     assert saved["options"]["hours"] == 3
-    assert saved["options"]["cmaq_iso_compat"] is False
+    assert saved["options"]["isorropia_reverse_bugfix"] is True
 
 
 def test_config_validation_rejects_unknown_keys_bad_types_and_missing_required(tmp_path: Path):
@@ -197,7 +197,7 @@ def test_config_validation_rejects_unknown_keys_bad_types_and_missing_required(t
         )
 
     bad_bool_cfg = tmp_path / "bad_bool.json"
-    bad_bool_cfg.write_text(json.dumps({"cmaq_iso_compat": "yes"}))
+    bad_bool_cfg.write_text(json.dumps({"isorropia_reverse_bugfix": "yes"}))
     with pytest.raises(ValueError, match="expects a boolean"):
         parse_args_with_config(
             run_mod.build_arg_parser(),
@@ -260,7 +260,7 @@ def test_standalone_preprocess_and_run_yamls_and_yaml_only_cli(tmp_path: Path):
     assert run_args.mode == "forward"
     assert run_args.start_hour is None
     assert run_args.hours == 48
-    assert run_args.cmaq_iso_compat is True
+    assert run_args.isorropia_reverse_bugfix is False
 
     # Passing per-option CLI flags is rejected
     with pytest.raises(SystemExit):
@@ -290,7 +290,7 @@ def test_yaml_preserves_unquoted_chemical_species_no(tmp_path: Path):
         "  bundle_dir: ./b\n"
         "  output_dir: ./o\n"
         "  ctrl_species: [NO, NO2, SO2, NH3]\n"
-        "  cmaq_iso_compat: true\n"
+        "  isorropia_reverse_bugfix: false\n"
     )
     args = parse_args_with_config(
         run_mod.build_arg_parser(),
@@ -299,7 +299,7 @@ def test_yaml_preserves_unquoted_chemical_species_no(tmp_path: Path):
         required_fields=("bundle_dir", "output_dir"),
     )
     assert args.ctrl_species == "NO,NO2,SO2,NH3"
-    assert args.cmaq_iso_compat is True
+    assert args.isorropia_reverse_bugfix is False
 
 
 def test_positive_boolean_aliases_and_conflict_rejection(tmp_path: Path):
@@ -516,7 +516,7 @@ def test_strict_yaml12_booleans_reject_cmaq_and_yaml11_variants(tmp_path: Path):
         "  aero: True\n"
         "  cldproc: FALSE\n"
         "  sfc_hono: TRUE\n"
-        "  cmaq_iso_compat: False\n"
+        "  isorropia_reverse_bugfix: True\n"
         "advanced:\n"
         "  checkpoint_chunks: true\n"
         "  checkpoint_operators: auto\n"
@@ -527,7 +527,7 @@ def test_strict_yaml12_booleans_reject_cmaq_and_yaml11_variants(tmp_path: Path):
     assert ra.disable_aero is False
     assert ra.disable_cldproc is True
     assert ra.enable_sfc_hono is True
-    assert ra.cmaq_iso_compat is False
+    assert ra.isorropia_reverse_bugfix is True
     assert ra.checkpoint_chunks is True
     assert ra.checkpoint_operators == "auto"
 
@@ -536,7 +536,7 @@ def test_strict_yaml12_booleans_reject_cmaq_and_yaml11_variants(tmp_path: Path):
     for raw_val in bad_variants:
         # 1) Direct boolean flag
         p_direct = tmp_path / "bad_direct.yaml"
-        p_direct.write_text(f"bundle_dir: ./b\noutput_dir: ./o\ncmaq_iso_compat: {raw_val}\n")
+        p_direct.write_text(f"bundle_dir: ./b\noutput_dir: ./o\nisorropia_reverse_bugfix: {raw_val}\n")
         with pytest.raises(ValueError, match="expects a boolean"):
             parse_yaml_only_config(run_mod.build_arg_parser(), [str(p_direct)], section="run")
 
@@ -563,7 +563,7 @@ def test_blank_and_null_config_values_fail_clearly_on_non_nullable_keys(tmp_path
         "hours:",
         "hours: null",
         "mode:",
-        "cmaq_iso_compat:",
+        "isorropia_reverse_bugfix:",
         "aero:",
         "sfc_hono:",
         "chem_chunk_size:",
@@ -625,3 +625,16 @@ def test_blank_and_null_config_values_fail_clearly_on_non_nullable_keys(tmp_path
         pre_mod.build_arg_parser(), [str(cracmm_cfg)], section="preprocess", required_fields=("output_dir",)
     )
     assert ca.mech == "cracmm3"
+
+
+def test_removed_cmaq_iso_compat_key_gives_clear_message(tmp_path: Path):
+    """`cmaq_iso_compat` was removed; old configs fail with an explanation, not just "unknown key"."""
+    run_mod = _load_script_module("scripts/run_12se1_gpu.py", "_test_run_removed_iso_key")
+    cfg = tmp_path / "old.yaml"
+    cfg.write_text("bundle_dir: ./b\noutput_dir: ./o\nphysics:\n  cmaq_iso_compat: true\n")
+    with pytest.raises(ValueError, match="cmaq_iso_compat` was removed.*isorropia_reverse_bugfix"):
+        parse_yaml_only_config(run_mod.build_arg_parser(), [str(cfg)], section="run")
+    ok = tmp_path / "new.yaml"
+    ok.write_text("bundle_dir: ./b\noutput_dir: ./o\nphysics:\n  isorropia_reverse_bugfix: true\n")
+    args = parse_yaml_only_config(run_mod.build_arg_parser(), [str(ok)], section="run")
+    assert args.isorropia_reverse_bugfix is True

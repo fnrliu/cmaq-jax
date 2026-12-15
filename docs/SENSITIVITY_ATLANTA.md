@@ -8,7 +8,7 @@ This document presents end-to-end 3D receptor sensitivity results for **CMAQ-JAX
 
 A single reverse-mode adjoint pass computes the exact gradient of Atlanta afternoon surface `O3` (`5 × 5` receptor box centered at `(iy=39, ix=30)`, ~`60 × 60 km`, averaged over `15:00–23:00 UTC` / `11:00–19:00 EDT`) with respect to **every grid cell, hour, and emission species** (`23 × 80 × 100 × 10 = 1,840,000` emission controls simultaneously).
 
-- **Configuration:** [`configs/12se1_atlanta_o3_adjoint.yaml`](../configs/12se1_atlanta_o3_adjoint.yaml) (`start_hour: 0`, `hours: 23`, `objective_hours: "15:23"`, `precision: fp64`, `isorropia_calcm8: cmaq`, `isorropia_reverse_activity: cmaq`, `sfc_hono: true`; `aqchem_smooth_ph` and `volinorg_stop_grad_coarse_rev` are left at `auto`, which resolves to `true` in adjoint mode)
+- **Configuration:** [`configs/12se1_atlanta_o3_adjoint.yaml`](../configs/12se1_atlanta_o3_adjoint.yaml) (`start_hour: 0`, `hours: 23`, `objective_hours: "15:23"`, `precision: fp64`, CMAQ v6.0 ISORROPIA (`isorropia_reverse_bugfix: false`), `sfc_hono: true`; `aqchem_smooth_ph` and `volinorg_stop_grad_coarse_rev` are left at `auto`, which resolves to `true` in adjoint mode)
 - **Initial State:** Integrated continuously from the hour-0 benchmark initial condition (`start_hour=0`) so the afternoon chemical state is physically matched to the 48-hour forward trajectory.
 - **Hardware & Cost (NVIDIA H100 NVL, pure `fp64`):** `125.0 min` total (`7500.8 s`: `14.8 min` forward + `110.2 min` reverse across 23 hours), `57.55 GB` peak VRAM.
 - **Receptor Objective:** `45.44 ppbV` mean afternoon surface `O3`.
@@ -48,7 +48,7 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py \
 
 ## 2. Matched Afternoon 2nd-Order HVP (`H · v_NOx`) & Nonlinear Sweep Workflow
 
-When running a shorter afternoon sensitivity window (`start_hour: 15`, `hours: 8`), always initialize from a **matched `float64` forward restart checkpoint** (`restart_hour_0015.npz`) produced with identical physics (`isorropia_calcm8: cmaq`, `isorropia_reverse_activity: cmaq`, `sfc_hono: true`) rather than pairing hour-0 initial concentrations with hour-15 meteorology.
+When running a shorter afternoon sensitivity window (`start_hour: 15`, `hours: 8`), always initialize from a **matched `float64` forward restart checkpoint** (`restart_hour_0015.npz`) produced with identical physics (CMAQ v6.0 ISORROPIA (`isorropia_reverse_bugfix: false`), `sfc_hono: true`) rather than pairing hour-0 initial concentrations with hour-15 meteorology.
 
 CMAQ-JAX provides:
 - **Config:** [`configs/12se1_atlanta_o3_hvp.yaml`](../configs/12se1_atlanta_o3_hvp.yaml) (`mode: hvp`, `precision: fp64`, `start_hour: 15`, `hours: 8`, `resume_from: ./outputs/fwd_spinup_15h/restart_hour_0015.npz`, `sfc_hono: true`, `tangent_weights: "NO:1.0,NO2:1.0"`).
@@ -80,8 +80,6 @@ verify:
   start_hour: 15
   hours: 2
   resume_from: ./outputs/fwd_spinup_15h/restart_hour_0015.npz
-  isorropia_calcm8: cmaq
-  isorropia_reverse_activity: cmaq
   sfc_hono: true
   receptor_y: 26
   receptor_x: 45

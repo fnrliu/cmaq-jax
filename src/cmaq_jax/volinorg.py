@@ -1493,7 +1493,7 @@ def _volinorg_fine_post_single(
         "n_substeps",
         "minchk",
         "gas_mw",
-        "cmaq_iso_compat",
+        "isorropia_compat",
         "stop_grad_coarse_rev",
     ),
 )
@@ -1511,7 +1511,7 @@ def _volinorg_single(
     n_substeps: int,
     minchk: bool,
     gas_mw: tuple[float, float, float, float],
-    cmaq_iso_compat: bool | IsorropiaCompat = True,
+    isorropia_compat: IsorropiaCompat | bool = IsorropiaCompat(),
     stop_grad_coarse_rev: bool = False,
 ) -> VolInorgResult:
     """Single-cell CMAQ v6.0 Hybrid ``VOLINORG`` step (float64, branchless)."""
@@ -1536,7 +1536,7 @@ def _volinorg_single(
             rhi_safe,
             t_safe,
             include_undissociated_aq=False,
-            cmaq_iso_compat=as_isorropia_compat(cmaq_iso_compat).reverse_activity,
+            cmaq_iso_compat=as_isorropia_compat(isorropia_compat).reverse_activity,
             x_hint=None if x_hint is None else jax.lax.stop_gradient(x_hint),
         )
         carry_next = _volinorg_coarse_post_single(
@@ -1569,7 +1569,7 @@ def _volinorg_single(
             carry_fin, _ = jax.lax.fori_loop(1, n_substeps, _coarse_warm_body, (carry_1, x_rev_0))
     wi_fine, rhi, t_safe = _volinorg_fine_prep_single(table, carry_fin, ctx, gas_mw=gas_mw)
     iso_fwd = isorropia_forward(
-        wi_fine, rhi, t_safe, cmaq_iso_compat=as_isorropia_compat(cmaq_iso_compat).calcm8
+        wi_fine, rhi, t_safe, cmaq_iso_compat=as_isorropia_compat(isorropia_compat).calcm8
     )
     return _volinorg_fine_post_single(
         table,
@@ -1605,7 +1605,7 @@ def volinorg_step(
         MW_HNO3_DEFAULT,
         MW_HCL_DEFAULT,
     ),
-    cmaq_iso_compat: bool | IsorropiaCompat = True,
+    isorropia_compat: IsorropiaCompat | bool = IsorropiaCompat(),
     stop_grad_coarse_rev: bool = False,
 ) -> VolInorgResult:
     """Advance inorganic gas-aerosol mass transfer (CMAQ v6.0 Hybrid ``VOLINORG``).
@@ -1637,9 +1637,7 @@ def volinorg_step(
         minchk: If ``True`` (CMAQ default), enforce ``CONMIN = 1e-23`` floors
             matching ``EXTRACT_AERO`` / ``UPDATE_AERO``.
         gas_mw: Gas molecular weights ``(SULF, NH3, HNO3, HCl)`` ``[g mol^-1]``.
-        cmaq_iso_compat: Enable CMAQ v6.0 ISORROPIA II compatibility mode (default
-            ``True``: matches EPA CMAQ v6.0 forward M8 clamp and reverse sulfate-poor
-            ``CALCACT1`` activity coefficients).
+        isorropia_compat: ISORROPIA II switches (:class:`IsorropiaCompat`); default reproduces CMAQ v6.0.
         stop_grad_coarse_rev: If ``True``, apply ``jax.lax.stop_gradient`` to both
             ``iso_rev.h_plus`` and ``iso_rev.gas`` inside coarse-mode dynamic
             sub-stepping. Leaves forward values bit-for-bit identical while
@@ -1698,7 +1696,7 @@ def volinorg_step(
         n_substeps=int(n_substeps),
         minchk=bool(minchk),
         gas_mw=gas_mw,
-        cmaq_iso_compat=as_isorropia_compat(cmaq_iso_compat),
+        isorropia_compat=as_isorropia_compat(isorropia_compat),
         stop_grad_coarse_rev=bool(stop_grad_coarse_rev),
     )
 
@@ -1755,7 +1753,7 @@ def volinorg_step(
         n_substeps=int(n_substeps),
         minchk=bool(minchk),
         gas_mw=gas_mw,
-        cmaq_iso_compat=as_isorropia_compat(cmaq_iso_compat),
+        isorropia_compat=as_isorropia_compat(isorropia_compat),
         stop_grad_coarse_rev=bool(stop_grad_coarse_rev),
     )
     return jax.tree_util.tree_map(
@@ -1770,7 +1768,7 @@ def volinorg_step(
         "n_substeps",
         "minchk",
         "gas_mw",
-        "cmaq_iso_compat",
+        "isorropia_compat",
         "stop_grad_coarse_rev",
     ),
 )
@@ -1788,7 +1786,7 @@ def _volinorg_batch(
     n_substeps: int,
     minchk: bool,
     gas_mw: tuple[float, float, float, float],
-    cmaq_iso_compat: bool | IsorropiaCompat = True,
+    isorropia_compat: IsorropiaCompat | bool = IsorropiaCompat(),
     stop_grad_coarse_rev: bool = False,
 ) -> VolInorgResult:
     """JIT-compiled flat-batched ``VOLINORG`` with hoisted batched ISORROPIA II.
@@ -1854,7 +1852,7 @@ def _volinorg_batch(
             rhi_safe_b,
             t_safe_b,
             include_undissociated_aq=False,
-            cmaq_iso_compat=as_isorropia_compat(cmaq_iso_compat).reverse_activity,
+            cmaq_iso_compat=as_isorropia_compat(isorropia_compat).reverse_activity,
             x_hint=None if x_hint_b is None else jax.lax.stop_gradient(x_hint_b),
         )
         carry_next_b = jax.vmap(coarse_post_fn)(
@@ -1894,7 +1892,7 @@ def _volinorg_batch(
 
     # Hoisted batched Forward ISORROPIA II (dispatches to _packed_rescue_batch)
     iso_fwd_b = isorropia_forward(
-        wi_fine_b, rhi_b, t_safe_b, cmaq_iso_compat=as_isorropia_compat(cmaq_iso_compat).calcm8
+        wi_fine_b, rhi_b, t_safe_b, cmaq_iso_compat=as_isorropia_compat(isorropia_compat).calcm8
     )
 
     fine_post_fn = partial(_volinorg_fine_post_single, table, minchk=minchk, gas_mw=gas_mw)
@@ -1922,7 +1920,7 @@ def volinorg_3d_step(
         MW_HNO3_DEFAULT,
         MW_HCL_DEFAULT,
     ),
-    cmaq_iso_compat: bool | IsorropiaCompat = True,
+    isorropia_compat: IsorropiaCompat | bool = IsorropiaCompat(),
     stop_grad_coarse_rev: bool = False,
 ) -> VolInorgResult:
     """JIT-compiled 3D ``(nz, ny, nx)`` ``VOLINORG`` inorganic mass-transfer step.
@@ -1950,7 +1948,7 @@ def volinorg_3d_step(
             ``dt_substep_max`` before JIT dispatch.
         minchk: Enforce CMAQ ``CONMIN`` floors.
         gas_mw: Gas molecular weights ``(SULF, NH3, HNO3, HCl)`` ``[g mol^-1]``.
-        cmaq_iso_compat: Enable CMAQ v6.0 ISORROPIA II compatibility mode (default ``True``).
+        isorropia_compat: ISORROPIA II switches (:class:`IsorropiaCompat`); default reproduces CMAQ v6.0.
         stop_grad_coarse_rev: If ``True``, stop gradients through both
             ``iso_rev.h_plus`` and ``iso_rev.gas`` in coarse-mode dynamic
             sub-stepping (bit-for-bit identical forward output; unconditionally
@@ -1972,6 +1970,6 @@ def volinorg_3d_step(
         n_substeps=n_substeps,
         minchk=minchk,
         gas_mw=gas_mw,
-        cmaq_iso_compat=cmaq_iso_compat,
+        isorropia_compat=isorropia_compat,
         stop_grad_coarse_rev=stop_grad_coarse_rev,
     )

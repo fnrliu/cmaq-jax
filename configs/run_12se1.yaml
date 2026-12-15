@@ -43,8 +43,7 @@ physics:
   online_aero_depv: true           # Online STAGE Emerson (2020) aerosol Vd
   abflux: true                     # CTM_ABFLUX=Y (if present in bundle)
   sfc_hono: true                   # CTM_SFC_HONO=Y (coupled surface 2 NO2 -> HONO + HNO3)
-  isorropia_calcm8: cmaq            # ISORROPIA II sequential Na allocation in CALCM8, as in CMAQ v6.0 (exact = simultaneous)
-  isorropia_reverse_activity: cmaq  # CMAQ v6.0 coarse-mode reverse activity, incl. its ISRP4R bug (corrected = CALCACT4)
+  isorropia_reverse_bugfix: false   # true = fix CMAQ v6.0's coarse-mode ISORROPIA reverse bug; false reproduces CMAQ
 
 # -----------------------------------------------------------------------------
 # Advanced — Solver Budgets & Hardware Chunking (auto-detected by default)

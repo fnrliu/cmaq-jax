@@ -10,7 +10,7 @@ This document records the end-to-end 3D parity and GPU performance results of **
 
 - **Domain:** EPA `12SE1` Southeast US (`nz=35, ny=80, nx=100` = `280,000` grid cells, `12 km` horizontal resolution)
 - **Period:** `2022-07-01 00:00 UTC` – `2022-07-03 00:00 UTC` (`48 hours`, fixed `300 s` sync step = `576` steps)
-- **Active Physics:** Full `sciproc.F` stack — `VDIFF`/`ACM2` (including `CTM_SFC_HONO=Y` coupled surface heterogeneous `2 NO2 -> HONO + HNO3`), `STAGE` dry deposition + online Emerson (2020) aerosol `Vd` + `ABFLUX` EPIC `NH3` bidirectional exchange, `GRAV_SETL`, `HADV` (PPM), `ZADV`, `HDIFF`, `BEIS4`/`HRNO`, `PT3D`, `SSEMIS`, `LTNG`, `WBDUST`, `PVO3`, inline `PHOT` + `PHOT_CLD` (`QR`/`QS`/`QG` + `USE_ACM_CLOUD`), `ACM_AE7` `CLDPROC` (`RESCLD` + `CONVCLD_ACM` + `AQCHEM`), `CB6r5` `ROS3`, `AERO7` + `ISORROPIA II` (CMAQ-compatible marine `CALCM8`; now `isorropia_calcm8: cmaq`), and `AELMO`.
+- **Active Physics:** Full `sciproc.F` stack — `VDIFF`/`ACM2` (including `CTM_SFC_HONO=Y` coupled surface heterogeneous `2 NO2 -> HONO + HNO3`), `STAGE` dry deposition + online Emerson (2020) aerosol `Vd` + `ABFLUX` EPIC `NH3` bidirectional exchange, `GRAV_SETL`, `HADV` (PPM), `ZADV`, `HDIFF`, `BEIS4`/`HRNO`, `PT3D`, `SSEMIS`, `LTNG`, `WBDUST`, `PVO3`, inline `PHOT` + `PHOT_CLD` (`QR`/`QS`/`QG` + `USE_ACM_CLOUD`), `ACM_AE7` `CLDPROC` (`RESCLD` + `CONVCLD_ACM` + `AQCHEM`), `CB6r5` `ROS3`, `AERO7` + `ISORROPIA II` (CMAQ-compatible marine `CALCM8`; now always on), and `AELMO`.
 - **Numerical Stability:** `0` non-finite (`NaN`/`Inf`) values across all 48 hours and all 3D fields.
 
 | Hardware & Configuration | Precision | Mean Warm Time / Model-Hr | 48h Total Wall Time | Peak VRAM | Max Diff vs. Pure `fp64` (Hourly Surface Domain Mean, 48h) | Run Summary Artifact |
@@ -24,7 +24,7 @@ This document records the end-to-end 3D parity and GPU performance results of **
   - Pure `fp64` 48h parity: [`docs/results/eval_summary.json`](results/eval_summary.json)
   - Mixed-precision (`precision: mixed`) 48h parity: [`docs/results/eval_summary_mixed.json`](results/eval_summary_mixed.json)
 
-> **Provenance note:** these archived results were produced before run provenance (`git_sha`, `git_dirty`, `rtol`, `atol`, `ros3_max_steps`) was recorded in `run_summary.json`, and before the ISORROPIA switches were split into `isorropia_calcm8` and `isorropia_reverse_activity` (they correspond to `isorropia_calcm8: cmaq` with `isorropia_reverse_activity: corrected`). They will be regenerated from a tagged release.
+> **Provenance note:** these archived results were produced before run provenance (`git_sha`, `git_dirty`, `rtol`, `atol`, `ros3_max_steps`) was recorded in `run_summary.json`, and with the coarse-mode ISORROPIA reverse bug fixed (`isorropia_reverse_bugfix: true`), while the current default reproduces CMAQ v6.0 (`false`). They will be regenerated from a tagged release.
 
 ![H100 NVL 48-Hour Throughput and Precision Parity](results/h100nvl_48h_benchmark.png)
 

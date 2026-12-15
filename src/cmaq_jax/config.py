@@ -99,6 +99,22 @@ def parse_bool_or_auto(val: Any) -> bool | str:
     )
 
 
+# Keys removed from the config schema, with what to do instead (reported instead of "unknown key").
+_REMOVED_KEYS: dict[str, str] = {
+    "cmaq_iso_compat": (
+        "`cmaq_iso_compat` was removed. ISORROPIA II's CALCM8 sequential sodium allocation is now always "
+        "used (as in CMAQ v6.0 and GEOS-Chem). To fix CMAQ v6.0's reverse-mode (coarse) ISORROPIA bug, set "
+        "`isorropia_reverse_bugfix: true`; the default (false) reproduces CMAQ v6.0. Delete the "
+        "`cmaq_iso_compat` line."
+    ),
+}
+
+
+def _removed_key_message(keys: Sequence[str]) -> str:
+    msgs = [_REMOVED_KEYS[k] for k in keys if k in _REMOVED_KEYS]
+    return (" " + " ".join(msgs)) if msgs else ""
+
+
 def _resolve_section_aliases(
     raw_flat: Mapping[str, Any],
     *,
@@ -400,7 +416,7 @@ def parse_args_with_config(
         if unknown_keys:
             raise ValueError(
                 f"Unknown config key(s) in {known.config} (section={section!r}): "
-                f"{unknown_keys}. Run with `--help` to see supported options."
+                f"{unknown_keys}.{_removed_key_message(unknown_keys)} Run with `--help` to see supported options."
             )
         for k, v in sec_raw.items():
             coerced_defaults[k] = _coerce_value_for_action(k, v, actions_by_dest[k])
@@ -494,7 +510,7 @@ def load_config_namespace(
         valid_sample = ", ".join(sorted(actions_by_dest.keys()))
         raise ValueError(
             f"Unknown config key(s) in {cfg_path} (section={section!r}): "
-            f"{unknown_keys}. Valid keys: {valid_sample}"
+            f"{unknown_keys}.{_removed_key_message(unknown_keys)} Valid keys: {valid_sample}"
         )
     for k, v in sec_raw.items():
         values[k] = _coerce_value_for_action(k, v, actions_by_dest[k])
