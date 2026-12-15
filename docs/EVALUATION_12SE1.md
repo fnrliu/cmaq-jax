@@ -10,7 +10,7 @@ This document records the end-to-end 3D parity and GPU performance results of **
 
 - **Domain:** EPA `12SE1` Southeast US (`nz=35, ny=80, nx=100` = `280,000` grid cells, `12 km` horizontal resolution)
 - **Period:** `2022-07-01 00:00 UTC` – `2022-07-03 00:00 UTC` (`48 hours`, fixed `300 s` sync step = `576` steps)
-- **Active Physics:** Full `sciproc.F` stack — `VDIFF`/`ACM2` (including `CTM_SFC_HONO=Y` coupled surface heterogeneous `2 NO2 -> HONO + HNO3`), `STAGE` dry deposition + online Emerson (2020) aerosol `Vd` + `ABFLUX` EPIC `NH3` bidirectional exchange, `GRAV_SETL`, `HADV` (PPM), `ZADV`, `HDIFF`, `BEIS4`/`HRNO`, `PT3D`, `SSEMIS`, `LTNG`, `WBDUST`, `PVO3`, inline `PHOT` + `PHOT_CLD` (`QR`/`QS`/`QG` + `USE_ACM_CLOUD`), `ACM_AE7` `CLDPROC` (`RESCLD` + `CONVCLD_ACM` + `AQCHEM`), `CB6r5` `ROS3`, `AERO7` + `ISORROPIA II` (`--cmaq-m8-compat`), and `AELMO`.
+- **Active Physics:** Full `sciproc.F` stack — `VDIFF`/`ACM2` (including `CTM_SFC_HONO=Y` coupled surface heterogeneous `2 NO2 -> HONO + HNO3`), `STAGE` dry deposition + online Emerson (2020) aerosol `Vd` + `ABFLUX` EPIC `NH3` bidirectional exchange, `GRAV_SETL`, `HADV` (PPM), `ZADV`, `HDIFF`, `BEIS4`/`HRNO`, `PT3D`, `SSEMIS`, `LTNG`, `WBDUST`, `PVO3`, inline `PHOT` + `PHOT_CLD` (`QR`/`QS`/`QG` + `USE_ACM_CLOUD`), `ACM_AE7` `CLDPROC` (`RESCLD` + `CONVCLD_ACM` + `AQCHEM`), `CB6r5` `ROS3`, `AERO7` + `ISORROPIA II` (CMAQ-compatible marine `CALCM8`; now part of `cmaq_iso_compat: true`), and `AELMO`.
 - **Numerical Stability:** `0` non-finite (`NaN`/`Inf`) values across all 48 hours and all 3D fields.
 
 | Hardware & Configuration | Precision | Mean Warm Time / Model-Hr | 48h Total Wall Time | Peak VRAM | Max Diff vs. Pure `fp64` (Hourly Surface Domain Mean, 48h) | Run Summary Artifact |
@@ -22,7 +22,9 @@ This document records the end-to-end 3D parity and GPU performance results of **
 
 - **Machine-Readable Parity Artifacts:**
   - Pure `fp64` 48h parity: [`docs/results/eval_summary.json`](results/eval_summary.json)
-  - Mixed-precision (`--precision mixed`) 48h parity: [`docs/results/eval_summary_mixed.json`](results/eval_summary_mixed.json)
+  - Mixed-precision (`precision: mixed`) 48h parity: [`docs/results/eval_summary_mixed.json`](results/eval_summary_mixed.json)
+
+> **Provenance note:** these archived results were produced before run provenance (`git_sha`, `git_dirty`, `rtol`, `atol`, `ros3_max_steps`) was recorded in `run_summary.json`, and before `cmaq_m8_compat` was merged into `cmaq_iso_compat`. They will be regenerated from a tagged release.
 
 ![H100 NVL 48-Hour Throughput and Precision Parity](results/h100nvl_48h_benchmark.png)
 
@@ -62,7 +64,7 @@ This document records the end-to-end 3D parity and GPU performance results of **
 | | `CO_3d` | — | — | +0.04% | 0.32% | 0.9995 |
 | | `NO2_3d` | — | — | -0.28% | 6.61% | 0.9761 |
 
-*(\*Dry-deposition note: The Dry Deposition rows above come verbatim from [`docs/results/eval_summary_mixed.json`](results/eval_summary_mixed.json), which was evaluated with `--bundle-dir` using exact hourly surface `airdens[0]` for the `[ppmV·m] → [kg/ha]` gas drydep conversion. The committed [`docs/results/eval_summary.json`](results/eval_summary.json) (`fp64`) was exported without `--bundle-dir`, triggering `evaluate_12se1.py`'s constant `rho1 = 1.18 kg/m³` fallback (~5.6% higher than July SE US surface air density, shifting `fp64` gas drydep NMBs to `O3 +6.87%`, `NO2 +2.26%`, `H2O2 +5.78%`, `NH3 +10.26%`, `NH3_Emis +4.74%`; aerosol drydep `ASO4J` does not use `rho1` and is `-0.66%` in `fp64`). `evaluate_12se1.py` now records `drydep_rho1_source` explicitly in every `eval_summary.json`. All other sections—Surface Gas, ELMO, Wet Deposition, and Aloft 3D—come verbatim from `fp64` `eval_summary.json`, and `--precision mixed` matches closely: `O3` `NMB=+1.52%`, `R²=0.9969`; `NO2` `NMB=-1.75%`, `R²=0.9980`; `PM25_TOT` `NMB=+0.90%`, `R²=0.9913`.)*
+*(\*Dry-deposition note: The Dry Deposition rows above come verbatim from [`docs/results/eval_summary_mixed.json`](results/eval_summary_mixed.json), which was evaluated with `bundle_dir` set, using exact hourly surface `airdens[0]` for the `[ppmV·m] → [kg/ha]` gas drydep conversion. The committed [`docs/results/eval_summary.json`](results/eval_summary.json) (`fp64`) was evaluated without `bundle_dir`, triggering `evaluate_12se1.py`'s constant `rho1 = 1.18 kg/m³` fallback (~5.6% higher than July SE US surface air density, shifting `fp64` gas drydep NMBs to `O3 +6.87%`, `NO2 +2.26%`, `H2O2 +5.78%`, `NH3 +10.26%`, `NH3_Emis +4.74%`; aerosol drydep `ASO4J` does not use `rho1` and is `-0.66%` in `fp64`). `evaluate_12se1.py` now records `drydep_rho1_source` explicitly in every `eval_summary.json`. All other sections—Surface Gas, ELMO, Wet Deposition, and Aloft 3D—come verbatim from `fp64` `eval_summary.json`, and `precision: mixed` matches closely: `O3` `NMB=+1.52%`, `R²=0.9969`; `NO2` `NMB=-1.75%`, `R²=0.9980`; `PM25_TOT` `NMB=+0.90%`, `R²=0.9913`.)*
 
 ---
 
@@ -99,7 +101,7 @@ Download the official 2-day `12SE1` benchmark input and reference output dataset
 # 1. Preprocess raw EPA 12SE1 NetCDF inputs (CPU)
 python scripts/preprocess_12se1.py --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 
-# 2. Run 48-hour forward simulation (NVIDIA GPU; add --precision mixed on 24 GB GPUs)
+# 2. Run 48-hour forward simulation (NVIDIA GPU; set run.precision: mixed on 24 GB GPUs)
 XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py \
   --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 
@@ -107,11 +109,10 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py \
 python scripts/evaluate_12se1.py --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 
 # 4. Run 1st/2nd-order AD self-consistency (DDM/Adjoint/HDDM/HVP vs. FD + Taylor checks) (GPU)
-#    Defaults to production --volinorg-stop-grad-coarse-rev auto (True); add
-#    --compare-coarse-rev-stop-grad to audit True vs. False vs. FD side by side.
+#    Uses the production default volinorg_stop_grad_coarse_rev: auto (True). To audit
+#    True vs. False vs. FD side by side, set verify.compare_coarse_rev_stop_grad: true.
 XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/verify_12se1_sensitivities.py \
-  --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml \
-  --compare-coarse-rev-stop-grad
+  --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 ```
 
 For end-to-end 3D sensitivity demonstrations (23-hour Atlanta surface `O3` spatial adjoint footprints and matched 2nd-order HVP workflows), see **[docs/SENSITIVITY_ATLANTA.md](SENSITIVITY_ATLANTA.md)**.

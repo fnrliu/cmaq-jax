@@ -109,6 +109,14 @@ run:
     hdiff_max_substeps: 32
     grav_setl_max_substeps: 11
 
+  # Guardrails & diagnostics
+  guardrails:
+    fail_on_ros3_unfinished: false      # true = abort if any cell exhausts ros3_max_steps (always reported in run_summary.json)
+    track_ros3_clamped_mass: auto       # auto = on for forward/ddm/hddm, off for adjoint/hvp (saves checkpoint memory)
+    vram_headroom_gb: 0.0               # Extra memory [GiB] reserved before auto-chunking
+    max_vram_gb: null                   # Cap assumed GPU memory on shared GPUs (null = detected)
+    profile_dir: null                   # Directory for a jax.profiler trace of the first warm hour
+
 # -----------------------------------------------------------------------------
 # Stage 3: Evaluation Against Official EPA CMAQ v6.0 NetCDF Reference (CPU)
 # -----------------------------------------------------------------------------
@@ -117,6 +125,9 @@ evaluate:
   ref_dir: ./data/12se1_ref_output/CMAQv6.0_2022_12SE1_Benchmark_2day/output_CCTM_v6_gcc_Bench_2022_12SE1_cb6r5_ae7_aq
   output_dir: ./outputs/eval_48h
   plots: true
+  allow_constant_rho1: false         # false = require bundle_dir (from shared:) for gas DRYDEP air density
+  ref_solver: null                   # Gas solver of the reference CMAQ build (e.g. ebi), recorded in eval_summary.json
+  ref_sync_step: null                # Sync-step setting of the reference build (e.g. advstep), recorded in eval_summary.json
 
 # -----------------------------------------------------------------------------
 # Stage 4: 1st/2nd-Order AD Self-Consistency & Taylor Verification (GPU)

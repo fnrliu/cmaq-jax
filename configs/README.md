@@ -15,7 +15,9 @@ All workflow options for preprocessing, simulation, evaluation, and AD verificat
 
 ## Validation & Reproducibility
 
-- Nested grouping blocks (`restart:`, `physics:`, `deposition:`, `emissions:`, `solver:`, `chunking:`, `sensitivity:`) are flattened automatically, and **unknown keys fail immediately** to catch typos.
+- Nested grouping blocks (`restart:`, `physics:`, `deposition:`, `emissions:`, `sensitivity:`, `advanced:`, `guardrails:`, ...) are flattened automatically, and **unknown keys fail immediately** to catch typos. Command-line arguments other than the config path are also rejected.
+- Physics switches use positive names (`aero: true`, `cldproc: true`, `sfc_hono: true`). The older `disable_*`, `enable_*` and `no_*` spellings are still accepted but deprecated; setting both spellings of one switch is an error.
+- `run.guardrails` holds the run-safety and diagnostics keys (`fail_on_ros3_unfinished`, `track_ros3_clamped_mass`, `vram_headroom_gb`, `max_vram_gb`, `profile_dir`). The sensitivity templates set `fail_on_ros3_unfinished: true` so an adjoint/HVP run stops after the forward sweep, before the expensive reverse sweep, if any cell exhausts `ros3_max_steps`.
 - In `preprocess.restart`, `icon`, `cgrid`, `cmaq_restart_dir`, and `continue_from` are **strictly mutually exclusive**, and `new_start` consistency is enforced just like EPA CMAQ `NEW_START`. Auxiliary files (`beis_soilinp`, `media_conc`) are strictly optional and only used when specified.
 - Every stage writes `<output_dir>/resolved_config.json` recording the exact effective options used.
 
@@ -31,5 +33,7 @@ python scripts/preprocess_cmaq.py configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 python scripts/evaluate_12se1.py configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 ```
+
+`scripts/export_netcdf.py`, `scripts/view_npz.py` and `scripts/verify_hvp_bruteforce_sweep.py` are the exceptions: they take ordinary command-line flags (see [Command-Line Utilities](../docs/USER_GUIDE.md#command-line-utilities)).
 
 See [docs/USER_GUIDE.md](../docs/USER_GUIDE.md) for the complete option reference mapped to EPA CMAQ `run_cctm.csh` variables.

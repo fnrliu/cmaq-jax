@@ -56,10 +56,10 @@ Simulation & Sensitivity Outputs
 | **Meteorology (MCIP)** | `METCRO3D`, `METCRO2D`, `METDOT3D`, `GRIDCRO2D`, `LUFRAC_CRO` | Yes | Staggered winds (`UWINDC`/`VWINDC`), `DENSA_J`, `TA`, `PRES`, `QV`, `QC`/`QR`/`QS`/`QG`, PBL/surface met, land use. |
 | **Initial & Boundary** | `ICON`, `BCON`, `OCEAN` | Yes | 3D initial state, lateral perimeter `BCON`, surf/open ocean fraction. |
 | **Surface Emissions** | Gridded `EMIS` + `CMAQ_Control_DESID*.nml` | Yes | Mapped via CMAQ `DESID` rules; `NH3_FERT` auto-subtracted when `ABFLUX` is active (`CTM_BIDI_FERT_NH3=Y`). |
-| **Elevated Point / Fire** | Inline `PT3D` stack groups & hourly streams | Optional | Enabled by default (`disable_pt3d: false`); Briggs plume rise vertically distributes into 3D emissions. |
+| **Elevated Point / Fire** | Inline `PT3D` stack groups & hourly streams | Optional | Enabled by default (`pt3d: true`); Briggs plume rise vertically distributes into 3D emissions. |
 | **Biogenics (`BEIS4`)** | `BEIS_NORM_EMIS` (+ optional `BEIS_SOILINP`) | Optional | Computes BVOCs + `HRNO` soil NO. |
-| **Lightning & Dust** | `LTNG` / `LTNG_AllParms`, `pv_avg.dat` / `npv_avg.dat` | Optional | Controlled by `disable_ltng` and `enable_wbdust` / `disable_brown_veg`. |
-| **EPIC `NH3` Bidi** | `E2C_SOIL`, daily `E2C_CHEM`, `E2C_LU` | Optional | Required when `enable_abflux: true` (`depv_scheme: stage`). |
+| **Lightning & Dust** | `LTNG` / `LTNG_AllParms`, `pv_avg.dat` / `npv_avg.dat` | Optional | Controlled by `ltng`, `wbdust` and `brown_veg`. |
+| **EPIC `NH3` Bidi** | `E2C_SOIL`, daily `E2C_CHEM`, `E2C_LU` | Optional | Required when `abflux: true` (`depv_scheme: stage`). |
 | **Photolysis OMI** | `OMI_1979_to_*.dat` | Bundled / Override | Defaults to CMAQ OMI table; override via `omi`. |
 
 ### Structure of the Generated `.npz` Bundle
@@ -79,8 +79,10 @@ bundle_12se1_48h/
 
 ## 3. Stage 2 — Running Simulations (HPC GPUs, Workstation, Colab, CPU)
 
-All scripts accept `--config <file.yaml|file.json>`, with strict precedence:
-`built-in defaults < shared section < stage section < explicit CLI flags`.
+The four workflow scripts (`preprocess_cmaq.py`/`preprocess_12se1.py`, `run_12se1_gpu.py`, `evaluate_12se1.py`, `verify_12se1_sensitivities.py`) take **exactly one argument: the path to a YAML/JSON config file**, given positionally or as `--config <file>`. They have no per-option command-line flags: any other command-line argument is rejected, and so is any unknown config key. Option values resolve as
+`built-in defaults < shared: section < stage section`.
+
+Three small utilities are the exception and take ordinary command-line flags (see [Command-Line Utilities](#command-line-utilities) below).
 
 ```bash
 # 1. Preprocess raw CMAQ NetCDFs into an hourly .npz bundle (CPU)
@@ -98,12 +100,29 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/verify_12se1_sensitivities.py
   --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 ```
 
-Override any config option inline from the CLI (e.g., quick 1-hour test or switching mode):
-```bash
-XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py \
-  --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml \
-  --hours 1 --mode adjoint --output-dir ./outputs/adj_1h_test
+To change an option (for example, a quick 1-hour adjoint test), copy the config and edit its keys. Every stage records the options it actually used in `<output_dir>/resolved_config.json`.
+```yaml
+# configs/my_adj_1h_test.yaml: a copy of the benchmark config with these run: keys changed
+run:
+  output_dir: ./outputs/adj_1h_test
+  mode: adjoint
+  hours: 1
 ```
+```bash
+XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py configs/my_adj_1h_test.yaml
+```
+
+### Command-Line Utilities
+
+Three helper scripts keep ordinary command-line flags:
+
+| Script | Purpose | Example |
+| :--- | :--- | :--- |
+| `scripts/export_netcdf.py` | Converts `.npz` outputs to CF-1.8 NetCDF-4, or to I/O API `CCTM_CGRID`/`CCTM_MEDIA_CONC` files with `--cgrid`/`--media-conc`. | `python scripts/export_netcdf.py --input ./outputs/fwd_48h --output fwd_48h.nc --bundle-dir ./data/bundle_12se1_48h` |
+| `scripts/view_npz.py` | Quick inspection and plots of bundles and outputs. | `python scripts/view_npz.py ./outputs/fwd_48h --species O3 --hour 18 --out o3_h18.png` |
+| `scripts/verify_hvp_bruteforce_sweep.py` | Brute-force forward emission sweep that checks HVP curvature. | See section 2 of [SENSITIVITY_ATLANTA.md](SENSITIVITY_ATLANTA.md). |
+
+`export_netcdf.py` and `view_npz.py` only post-process existing outputs, so their flags never overlap with model options. `verify_hvp_bruteforce_sweep.py` is different: it **runs the model**, with its physics and solver settings given as flags. Keep those flags consistent by hand with the HVP config being checked (`precision`, `rtol`/`atol`/`ros3_max_steps`, `cmaq_iso_compat`, `sfc_hono`, `aqchem_smooth_ph`, receptor and objective window). Moving it to YAML is planned.
 
 ### Execution Modes (`run.mode`)
 
@@ -135,8 +154,8 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py \
 2. **Recommended HPC practices:**
    - **Split CPU and GPU jobs:** Run `preprocess_12se1.py` and `evaluate_12se1.py` on cheap CPU partitions; submit `run_12se1_gpu.py` to a single-GPU node (A100, H100, L4, or V100 with `float64` support). *(Current release targets 1 GPU per run; multi-GPU domain decomposition via `jax.sharding` is planned.)*
    - **Always set `XLA_PYTHON_CLIENT_PREALLOCATE=false`** so JAX allocates VRAM dynamically rather than grabbing 75% up front.
-   - **Point `cache_dir` (`--cache-dir`) to fast shared scratch** (e.g., `/scratch/$USER/cmaq_jax_xla_cache`) so subsequent jobs skip XLA cold compilation.
-   - **Handle cluster walltime limits cleanly** using `restart_every: 24` and resuming the next job with `--resume-from <out_dir>/restart_hour_0024.npz --start-hour 24`.
+   - **Point `cache_dir` (in `shared:` or `run:`) to fast shared scratch** (e.g., `/scratch/$USER/cmaq_jax_xla_cache`) so subsequent jobs skip XLA cold compilation.
+   - **Handle cluster walltime limits cleanly** using `restart_every: 24`. For the next job, set `run.restart.resume_from: <out_dir>` (the latest `restart_hour_*.npz` is selected and `start_hour` is inferred), or name a specific `restart_hour_0024.npz`.
 
 3. **Example Slurm GPU Job Script (`submit_cmaq_jax.slurm`):**
    ```bash
@@ -152,9 +171,8 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py \
    export XLA_PYTHON_CLIENT_PREALLOCATE=false
    source .venv/bin/activate
 
-   python scripts/run_12se1_gpu.py \
-     --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml \
-     --cache-dir /scratch/$USER/cmaq_jax_xla_cache
+   # Set cache_dir in the YAML, e.g. shared.cache_dir: /scratch/$USER/cmaq_jax_xla_cache
+   python scripts/run_12se1_gpu.py configs/12se1_cmaq_v6.0_benchmark_parity.yaml
    ```
 
 #### B. Google Colab (L4 24 GB / A100 40–80 GB)
@@ -167,16 +185,16 @@ See [`notebooks/cmaq_jax_12se1_colab.ipynb`](../notebooks/cmaq_jax_12se1_colab.i
 
 #### C. Local CPU (macOS / Linux)
 - Run the standalone pytest verification suite (`pytest tests/test_higher_order_ad.py tests/test_ros3_and_ad.py`) to verify installation and sparse-LU 1st/2nd-order AD.
-- For CPU dry-runs of small bundles, pass `--no-checkpoint-chunks --no-checkpoint-operators --chem-chunk-size 512`.
+- For CPU dry-runs of small bundles, set `checkpoint_chunks: false`, `checkpoint_operators: false` and `chem_chunk_size: 512` under `run.advanced`.
 
-### GPU Chunking & Precision Profiles (`run.chunking`, `run.precision`)
+### GPU Chunking & Precision Profiles (`run.advanced`, `run.precision`)
 
 | GPU / Device | Recommended Precision | Forward `chem_chunk_size` | Adjoint / HVP `chem_chunk_size` | `aero_chunk_z` | Notes |
 | :--- | :---: | ---: | ---: | ---: | :--- |
-| **NVIDIA H100 NVL / H100 80–94 GB** | `fp64` | `16384` | `2048`–`4096` | `35` (fwd) / `5` (adj) | `28.1 s/hr` warm `fp64` on 12SE1 (`11.3 GB` VRAM, `no_checkpoint_* : true` for fwd). |
-| **NVIDIA A100 40–80 GB** | `fp64` | `8192`–`16384` | `2048` | `5` (fwd) / `1` (adj) | Keep chunk & operator checkpointing enabled (`false`) for adjoint/HVP. |
+| **NVIDIA H100 NVL / H100 80–94 GB** | `fp64` | `16384` | `2048`–`4096` | `35` (fwd) / `5` (adj) | `28.1 s/hr` warm `fp64` on 12SE1 (`11.3 GB` VRAM; `checkpoint_chunks: false` and `checkpoint_operators: false` for fwd). |
+| **NVIDIA A100 40–80 GB** | `fp64` | `8192`–`16384` | `2048` | `5` (fwd) / `1` (adj) | Keep chunk & operator checkpointing on (`auto` or `true`) for adjoint/HVP. |
 | **NVIDIA L4 24 GB** | `mixed` (fwd) | `1024`–`2048` | `1024` | `5` (fwd) / `1` (adj) | `132.0 s/hr` warm (`8.8 GB` VRAM); max hourly surface domain-mean diff vs. `fp64` is `0.003 ppb` `O3` / `0.009 ug/m^3` `PM2.5`. |
-| **CPU (testing)** | `fp64` | `512`–`1024` | `512` | `1` | Set `no_checkpoint_chunks: true` and `no_checkpoint_operators: true`. |
+| **CPU (testing)** | `fp64` | `512`–`1024` | `512` | `1` | Set `checkpoint_chunks: false` and `checkpoint_operators: false`. |
 
 ---
 
@@ -193,14 +211,16 @@ See annotated templates in [`configs/12se1_cmaq_v6.0_benchmark_parity.yaml`](../
 | `mech` | `MECH` | `"cb6r5_ae7_aq"` | Mechanism name: `cb6r5_ae7_aq`, `cracmm2`, or `cracmm3` (auto-detected from `grid.npz` at runtime). |
 | `depv_scheme` | `M3DRY` vs `STAGE` | `"m3dry"` | Dry deposition module (`"stage"` recommended for CMAQ v6.0 parity). |
 | `online_aero_depv` | `STAGE` Emerson (2020) | `false` | Pack `StageAeroDepMet2D` so aerosol `Vd` updates online on GPU. |
-| `enable_abflux` | `CTM_ABFLUX` | `false` | Enable STAGE EPIC `NH3` bidirectional exchange (requires `stage`). |
-| `no_bidi_fert_nh3` | `CTM_BIDI_FERT_NH3=N` | `false` | When `false` (default), subtracts DESID `NH3_FERT` if `ABFLUX` is on. |
-| `disable_beis4` / `disable_soil_no` | `CTM_BIOGEMIS_BE` | `false` / `false` | Toggle inline `BEIS4` BVOCs and `HRNO` soil NO. |
-| `disable_pt3d` / `pt3d_ipvert` | `CTM_PT3DEMIS` / `IPVERT` | `false` / `0` | Toggle elevated point/fire plumes (`0`=Turner, `1`=Gillani). |
-| `disable_ssemis` / `disable_ltng` | Sea-spray / `CTM_LTNG_NO` | `false` / `false` | Toggle inline sea-spray aerosols and lightning `NO`. |
-| `enable_wbdust` / `disable_brown_veg` | `CTM_WB_DUST` / `CTM_BROWN_VEG` | `false` / `false` | Toggle windblown dust and PV/NPV brown-vegetation scaling. |
-| `enable_pvo3` | `CTM_PVO3` | `false` | Pack potential vorticity fields for upper-tropospheric `O3` scaling. |
-| `disable_cldproc` | `CTM_CLD_PROC` | `false` | Skip packing `CloudMet3D` (disables both `CLDPROC` and `PHOT_CLD`). |
+| `abflux` | `CTM_ABFLUX` | `false` | Enable STAGE EPIC `NH3` bidirectional exchange (requires `depv_scheme: stage`). |
+| `bidi_fert_nh3` | `CTM_BIDI_FERT_NH3` | `true` | When `true`, subtracts DESID `NH3_FERT` if `ABFLUX` is on. |
+| `beis4` / `soil_no` | `CTM_BIOGEMIS_BE` | `true` / `true` | Inline `BEIS4` BVOCs and `HRNO` soil NO. |
+| `pt3d` / `pt3d_ipvert` | `CTM_PT3DEMIS` / `IPVERT` | `true` / `0` | Elevated point/fire plumes (`0`=Turner, `1`=Gillani). |
+| `ssemis` / `ltng` | Sea-spray / `CTM_LTNG_NO` | `true` / `true` | Inline sea-spray aerosols and lightning `NO`. |
+| `wbdust` / `brown_veg` | `CTM_WB_DUST` / `CTM_BROWN_VEG` | `false` / `true` | Windblown dust and PV/NPV brown-vegetation scaling. |
+| `pvo3` | `CTM_PVO3` | `false` | Pack potential vorticity fields for upper-tropospheric `O3` scaling. |
+| `cldproc` | `CTM_CLD_PROC` | `true` | Pack `CloudMet3D` fields (`false` disables both `CLDPROC` and `PHOT_CLD`). |
+
+> **Key names:** physics switches use positive names (`true` = on, like CMAQ's `Y`). The older `disable_*`, `enable_*` and `no_*` spellings are still accepted so existing configs keep working, but they are deprecated. Setting both spellings of the same switch is an error.
 
 ### Execution, Physics & Sensitivity Options (`run:`)
 
@@ -209,22 +229,22 @@ See annotated templates in [`configs/12se1_cmaq_v6.0_benchmark_parity.yaml`](../
 | `mode` | Forward / `DDM3D` / Adjoint | `"forward"` | `forward`, `ddm`, `adjoint`, `hddm`, or `hvp`. |
 | `precision` | `float64` vs. `mixed` | `"fp64"` | `"fp64"` (full `float64`) or `"mixed"` (Tier-1 transport/state in `float32`; stiff physics & accumulators in `float64`). |
 | `volinorg_stop_grad_coarse_rev` | AD stability guard | `"auto"` | `"auto"` enables stop-gradient through coarse-mode reverse ISORROPIA in sensitivity modes (bit-identical forward, stable multi-hour adjoint). |
-| `start_hour`, `hours` | `STTIME`, `NSTEPS` | `0`, `48` | Starting bundle hour index and number of hours to simulate. |
+| `start_hour`, `hours` | `STTIME`, `NSTEPS` | `null`, `48` | Starting bundle hour index (`null` = `0` for a new start, or inferred from `resume_from`) and number of hours to simulate. |
 | `dt_sec`, `steps_per_hour` | Fixed sync `TSTEP` | `300.0`, `12` | Fixed synchronization step `[s]` and steps per hour. |
 | `restart_every`, `restart_hours`, `resume_from` | `CGRID` restart | `24`, `null`, `null` | Periodic checkpoint interval `[hours]`, explicit end-of-hour list (e.g. `"15,24,48"`), and `restart_hour_XXXX.npz` path for matched restarts (`start_hour > 0` warns if omitted). |
-| `disable_aero` / `disable_grav_setl` | `AERO7` / `CTM_GRAV_SETL` | `false` / `false` | Toggle modal aerosol dynamics and gravitational settling. |
-| `disable_cldproc` / `disable_pvo3` | `ACM_AE7` / `CTM_PVO3` | `false` / `false` | Override cloud processing or `PVO3` at runtime. |
-| `disable_phot_cloud_optics` / `disable_phot_acm_cloud` | `PHOT_CLD` / `USE_ACM_CLOUD` | `false` / `false` | Toggle `QR`/`QS`/`QG` cloud optics and 2-pass convective attenuation. |
-| `disable_online_aero_depv` / `disable_abflux` | `STAGE` aero `Vd` / `CTM_ABFLUX` | `false` / `false` | Disable online `STAGE` aerosol `Vd` or `NH3` bidi even if in bundle. |
-| `cmaq_m8_compat` | ISORROPIA `CALCM8` clamp | `false` | Opt-in marine `NaNO3`/`NaCl` clamping for tightest CMAQ v6.0 parity. |
-| `enable_sfc_hono` | `CTM_SFC_HONO` | `false` | Enable coupled surface heterogeneous `2 NO2 -> HONO + HNO3` reaction in `VDIFF` (`--enable-sfc-hono`). |
-| `rtol`, `atol`, `ros3_max_steps` | `ROS3` tolerances | `1e-3`, `1e-9`, `128` | Stiff gas solver tolerances (`atol=1e-7`, `max_steps=32` is ~2× faster). |
+| `aero` / `grav_setl` | `AERO7` / `CTM_GRAV_SETL` | `true` / `true` | Modal aerosol dynamics and gravitational settling. |
+| `cldproc` / `pvo3` | `ACM_AE7` / `CTM_PVO3` | `true` / `true` | Cloud processing and `PVO3` (used only when the bundle contains their inputs). |
+| `phot_cloud_optics` / `phot_acm_cloud` | `PHOT_CLD` / `USE_ACM_CLOUD` | `true` / `true` | `QR`/`QS`/`QG` cloud optics and 2-pass convective attenuation. |
+| `online_aero_depv` / `abflux` | `STAGE` aero `Vd` / `CTM_ABFLUX` | `true` / `true` | Online `STAGE` aerosol `Vd` and `NH3` bidi (used only when the bundle contains their inputs). |
+| `cmaq_iso_compat` | ISORROPIA II as built in CMAQ v6.0 | `true` | Reproduces CMAQ v6.0's ISORROPIA II: the forward marine `CALCM8` sequential `Na` allocation clamp, and reverse-mode activity coefficients as CMAQ computes them (`CALCACT1` path). `false` uses exact simultaneous equilibrium and consistent activity coefficients; differences are largest for coastal `NO3`/`Cl`/`NH4`. |
+| `sfc_hono` | `CTM_SFC_HONO` | `false` | Enable coupled surface heterogeneous `2 NO2 -> HONO + HNO3` reaction in `VDIFF`. |
+| `rtol`, `atol`, `ros3_dt_min`, `ros3_max_steps` | `ROS3` tolerances & step budget | `1e-3`, `1e-7`, `1e-15`, `128` | Stiff gas solver tolerances (`atol` in ppm, `ros3_dt_min` in minutes) and step budget per sync step. Check `ros3_unfinished_cells_total` in `run_summary.json` before lowering `ros3_max_steps`. |
 | `*_max_substeps` / `*_n_substeps` | Substep limits | `64/16/32/11` | Bounded CFL budgets (set `*_n_substeps` for fixed jump-free AD). |
 | `objective` | Sensitivity metric `J` | `"o3_pm25"` | Objective: `o3` `[ppbV]`, `pm25` `[ug m^-3]`, `o3_pm25`, `species`, `ddep`, or `wdep`. |
 | `objective_species` | Target species | `null` | Comma-separated species for `objective: species|ddep|wdep` (e.g. `"NO2"`, `"NH3"`, `"ASO4"`, `"PM25"`). |
 | `vertical_layer` / `vertical_weights` | Column / AK weights | `null` / `null` | Single layer `k` or vertical/3D averaging kernel (`.npy`/`.npz`/CSV) for satellite columns (e.g. TEMPO/TROPOMI). |
 | `ctrl_species` | `DDM` emission controls | `["NO","NO2","SO2","NH3"]` | Gas, NR, `aero_table` species (e.g. `AEC,APOC,ASO4`), or `AERO_ALL` scaled by `u` (nominal `1.0`). |
-| `aero_emis_scale_moments` | Aerosol moment scaling | `true` | Proportionally scale `aero_emis.num`/`srf` when scaling `aero_emis.mass` (`--no-aero-emis-scale-moments` disables). |
+| `aero_emis_scale_moments` | Aerosol moment scaling | `true` | Proportionally scale `aero_emis.num`/`srf` when scaling `aero_emis.mass` (set `false` to disable). |
 | `emis_layer_mode` | Surface vs. elevated | `"all"` | Which emission layers to scale: `all`, `surface` (layer 0), or `elevated` (layers `1:`). |
 | `receptor_y`, `receptor_x`, `receptor_radius` | Receptor mask | `null`, `null`, `0` | Domain mean if `null`; else `(2r+1) x (2r+1)` box centered at `(iy, ix)`. |
 | `objective_hours` | Temporal window | `null` | Half-open bundle hour window `"START:END"` (e.g., `"15:23"`). |
@@ -232,6 +252,31 @@ See annotated templates in [`configs/12se1_cmaq_v6.0_benchmark_parity.yaml`](../
 | `tangent_weights`, `tangent_hours` | DDM/HDDM/HVP tangent | `null`, `null` | Per-species `SPEC:VAL` weights (e.g. `"NO:-0.2,NO2:-0.2"`) and active hours (e.g. `"15:23"`). |
 | `tangent_mask`, `tangent_file`, `state0_tangent` | Custom tangent arrays | `null` | 2D `(ny, nx)` mask, full tangent array (`.npy`/`.npz`), and initial-state tangent `.npz`. |
 | `save_full_state0_grad` | Full 3D IC sensitivities | `false` | Save 3D `state0_grad_conc`, `state0_grad_aero_mass`, `state0_grad_nr` (and `state0_hvp_*` in HVP mode) for `export_netcdf.py`. |
+
+### Run Guardrails, Diagnostics & Checkpointing (`run:`)
+
+| CMAQ-JAX Config Key | Default | Meaning |
+| :--- | :---: | :--- |
+| `fail_on_ros3_unfinished` | `false` | Abort if any cell exhausts `ros3_max_steps`. In `adjoint`/`hvp` the check runs after the forward sweep, before the expensive reverse sweep, and checkpoints from an aborted run are marked and rejected on reuse. |
+| `track_ros3_clamped_mass` | `auto` | Record per-species mass added by the ROS3 positivity clamp. `auto` = on for `forward`/`ddm`/`hddm`, off for `adjoint`/`hvp` (saves reverse-checkpoint memory). |
+| `vram_headroom_gb` | `0.0` | Extra memory [GiB] reserved before auto-chunking. |
+| `max_vram_gb` | `null` | Cap on the GPU memory assumed by auto-chunking (useful on shared GPUs); `null` = detected. |
+| `profile_dir` | `null` | Write a `jax.profiler` trace of the first warm hour to this directory. |
+| `aqchem_smooth_ph` | `auto` | `auto` = smooth coupled cloud-pH root in sensitivity modes, exact bisection in `forward`. |
+| `checkpoint_chunks` / `checkpoint_operators` | `auto` / `auto` | Rematerialize chemistry chunks / operators to bound reverse-mode memory. |
+| `prefetch` | `true` | Load the next hourly bundle frame in the background. |
+| `save_forward_checkpoints`, `checkpoint_dir`, `reuse_forward_dir`, `reverse_checkpoint_every`, `resume` | `null`, `null`, `null`, `1`, `false` | Disk-offloaded forward checkpoints for `adjoint`/`hvp`, reuse of an earlier forward sweep, and crash-resume. |
+
+### Evaluation Options (`evaluate:`)
+
+| CMAQ-JAX Config Key | Default | Meaning |
+| :--- | :---: | :--- |
+| `jax_dir`, `ref_dir`, `output_dir` | *(required)* | CMAQ-JAX run directory, EPA CMAQ reference output directory, and evaluation output directory. |
+| `bundle_dir` | *(required unless `allow_constant_rho1: true`)* | Bundle that supplies air density for gas `DRYDEP` unit conversion (inherited from `shared:` in unified configs). |
+| `allow_constant_rho1` | `false` | Allow omitting `bundle_dir` and use a constant `1.18 kg m^-3` instead. |
+| `ref_solver`, `ref_sync_step` | `null`, `null` | Gas solver and sync-step setting of the reference CMAQ build, recorded in `eval_summary.json` (a warning is printed when unset). |
+| `dates` | `"2022-07-01,2022-07-02"` | Reference dates. |
+| `plots` | `true` | Write parity figures. |
 
 ---
 
@@ -245,7 +290,7 @@ Every stage automatically writes `<output_dir>/resolved_config.json` alongside i
 | :--- | :--- |
 | `aconc_aelmo_hour_XXXX.npz` | Hourly-averaged fields (`float32`):<br>• `gas_aconc`: `(nz, ny, nx, 155)` **`[ppmV]`** (multiply by `1000` for `ppbV`) — layer `0` is surface; names in `gas_species`<br>• `nr_aconc`: `(nz, ny, nx, 11)` **`[ppmV]`** (`NH3`, semivolatile OA vapors); names in `nr_species`<br>• `aelmo_PM25_TOT`, `aelmo_PM25_SO4`, `aelmo_PM25_NO3`, `aelmo_PM25_NH4`, `aelmo_PM25_OM`, `aelmo_PM25_EC`, `aelmo_PM25_NA`, `aelmo_PM25_CL`, `aelmo_PM25_SOIL`, `aelmo_PM10_TOT`: `(nz, ny, nx)` **`[ug m^-3]`**<br>• `ddep`: `(ny, nx, 155)` gas dry deposition `[ppmV·m]` (or `[kg ha^-1]` if `dd_conv` used); `nr_ddep`: `(ny, nx, 11)`; `aero_ddep_mass`: `(ny, nx, 56, 3)` `[ug m^-2]`<br>• `wdep`: `(ny, nx, 155)` **`[kg ha^-1]`**; `nr_wdep`: `(ny, nx, 11)` `[kg ha^-1]`; `aero_wdep_mass`: `(ny, nx, 56, 3)` `[kg ha^-1]`; `hp_wdep`: `(ny, nx)` `[mm mol L^-1]`<br>• `nh3_bidi_emis`, `nh3_bidi_emis_ag`, `nh3_bidi_emis_bio`: `(ny, nx)` bidirectional `NH3` emission components (when `ABFLUX` is active) |
 | `restart_hour_XXXX.npz` | Full `float64` instantaneous 3D prognostic `State3D` checkpoint (gas `conc`, `nr_conc`, `aero` mass/num/srf, cumulative `ddep`/`wdep`, `xy_first`, `abflux_state`) for exact bit-clean restarts or 3D `CGRID` evaluation. |
-| `run_summary.json` | Device name, grid shape, active physics flags, cold compile time, per-hour wall times, `ROS3` step-exhaustion diagnostics (`ros3_unfinished_cells_total`, `ros3_max_shortfall_s`, `ros3_max_steps_used`), and peak GPU VRAM `[GB]`. |
+| `run_summary.json` | Device name, grid shape, active physics flags, cold compile time, per-hour wall times, `ROS3` step-exhaustion diagnostics (`ros3_unfinished_cells_total`, `ros3_max_shortfall_s`, `ros3_max_steps_used`, per-species clamped mass when tracked), peak GPU VRAM `[GB]` with its measurement source (`vram_source`), and provenance (`git_sha`, `git_dirty`, `rtol`, `atol`, `ros3_dt_min`, `ros3_max_steps`). In `adjoint`/`hvp`, per-hour forward ROS3 diagnostics are also written as `fwd_ros3_diag_hXXXX.npz` next to the forward checkpoints. |
 
 ### Sensitivity Modes (`adjoint`, `ddm`, `hddm`, `hvp`)
 

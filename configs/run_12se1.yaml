@@ -67,3 +67,11 @@ advanced:
   hadv_max_substeps: 16
   hdiff_max_substeps: 32
   grav_setl_max_substeps: 11
+
+# Guardrails & diagnostics
+guardrails:
+  fail_on_ros3_unfinished: false      # true = abort if any cell exhausts ros3_max_steps (always reported in run_summary.json)
+  track_ros3_clamped_mass: auto       # auto = on for forward/ddm/hddm, off for adjoint/hvp (saves checkpoint memory)
+  vram_headroom_gb: 0.0               # Extra memory [GiB] reserved before auto-chunking
+  max_vram_gb: null                   # Cap assumed GPU memory on shared GPUs (null = detected)
+  profile_dir: null                   # Directory for a jax.profiler trace of the first warm hour

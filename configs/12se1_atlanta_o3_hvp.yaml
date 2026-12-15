@@ -56,3 +56,11 @@ run:
     rtol: 1.0e-3
     atol: 1.0e-7
     ros3_max_steps: 128
+
+  # Guardrails & diagnostics
+  guardrails:
+    fail_on_ros3_unfinished: true       # Stop after the forward sweep (before the reverse sweep) if any cell exhausts ros3_max_steps
+    track_ros3_clamped_mass: auto       # auto = on for forward/ddm/hddm, off for adjoint/hvp (saves checkpoint memory)
+    vram_headroom_gb: 0.0               # Extra memory [GiB] reserved before auto-chunking
+    max_vram_gb: null                   # Cap assumed GPU memory on shared GPUs (null = detected)
+    profile_dir: null                   # Directory for a jax.profiler trace of the first warm hour
