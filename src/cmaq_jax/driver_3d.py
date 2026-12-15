@@ -72,7 +72,7 @@ from .aero import (
 )
 from .aero_data import N_MODE, AeroState, AeroTable, load_aero_table
 from .aq_data import AqDataTable
-from .box import chem_step
+from .box import ChemSolver, chem_step
 from .cldproc import (
     MVOMA as _CLD_MVOMA,
     STDATMPA as _CLD_STDATMPA,
@@ -1593,6 +1593,101 @@ def _merge_opt_ros3_step_diagnostics(
     return _merge_ros3_step_diagnostics(acc, inc_norm)
 
 
+class EBIStepDiagnostics(NamedTuple):
+    """Aggregated per-step/per-hour diagnostics for the CMAQ v6.0 EBI solver.
+
+    Attributes:
+        total_iterations: Sum of backward-Euler iterations across all valid
+            ``(step, cell)`` evaluations (``int64``).
+        max_iterations: Maximum EBI iterations taken by any valid cell (``int32``).
+        max_nbkups: Maximum step-halving depth (``NBKUPS``) across valid cells (``int32``).
+        failed_cells: Count of valid ``(step, cell)`` evaluations where step halving
+            reached ``DTC <= DTMIN`` (``int32``).
+        extra_minutes_total: Total extra chemistry time ``[min]`` integrated beyond
+            ``dt_sec / 60`` due to CMAQ's ``hrsolver.F`` L243/L404--410 substep-restart
+            quirk, summed over valid ``(step, cell)`` evaluations (``float64``).
+        max_extra_minutes: Maximum extra chemistry time ``[min]`` in any cell (``float64``).
+        cells_with_extra_min: Count of valid ``(step, cell)`` evaluations where the
+            substep-restart quirk triggered (``extra_min > 0``) (``int32``).
+    """
+
+    total_iterations: jax.Array
+    max_iterations: jax.Array
+    max_nbkups: jax.Array
+    failed_cells: jax.Array
+    extra_minutes_total: jax.Array
+    max_extra_minutes: jax.Array
+    cells_with_extra_min: jax.Array
+
+
+def _zero_ebi_step_diagnostics() -> EBIStepDiagnostics:
+    return EBIStepDiagnostics(
+        total_iterations=jnp.asarray(0, dtype=jnp.int64),
+        max_iterations=jnp.asarray(0, dtype=jnp.int32),
+        max_nbkups=jnp.asarray(0, dtype=jnp.int32),
+        failed_cells=jnp.asarray(0, dtype=jnp.int32),
+        extra_minutes_total=jnp.asarray(0.0, dtype=jnp.float64),
+        max_extra_minutes=jnp.asarray(0.0, dtype=jnp.float64),
+        cells_with_extra_min=jnp.asarray(0, dtype=jnp.int32),
+    )
+
+
+def _merge_ebi_step_diagnostics(
+    a: EBIStepDiagnostics, b: EBIStepDiagnostics
+) -> EBIStepDiagnostics:
+    return EBIStepDiagnostics(
+        total_iterations=a.total_iterations + b.total_iterations,
+        max_iterations=jnp.maximum(a.max_iterations, b.max_iterations),
+        max_nbkups=jnp.maximum(a.max_nbkups, b.max_nbkups),
+        failed_cells=a.failed_cells + b.failed_cells,
+        extra_minutes_total=a.extra_minutes_total + b.extra_minutes_total,
+        max_extra_minutes=jnp.maximum(a.max_extra_minutes, b.max_extra_minutes),
+        cells_with_extra_min=a.cells_with_extra_min + b.cells_with_extra_min,
+    )
+
+
+def _merge_opt_ebi_step_diagnostics(
+    acc: EBIStepDiagnostics | None,
+    inc: EBIStepDiagnostics | None,
+    *,
+    to_host: bool = True,
+) -> EBIStepDiagnostics | None:
+    """Merge an optional :class:`EBIStepDiagnostics` across multi-hour Python loops."""
+    if inc is None:
+        return acc
+    inc_norm = _to_host_tree(inc) if to_host else inc
+    if acc is None:
+        return inc_norm
+    if to_host:
+        return EBIStepDiagnostics(
+            total_iterations=np.asarray(
+                int(acc.total_iterations) + int(inc_norm.total_iterations), dtype=np.int64
+            ),
+            max_iterations=np.asarray(
+                max(int(acc.max_iterations), int(inc_norm.max_iterations)), dtype=np.int32
+            ),
+            max_nbkups=np.asarray(
+                max(int(acc.max_nbkups), int(inc_norm.max_nbkups)), dtype=np.int32
+            ),
+            failed_cells=np.asarray(
+                int(acc.failed_cells) + int(inc_norm.failed_cells), dtype=np.int32
+            ),
+            extra_minutes_total=np.asarray(
+                float(acc.extra_minutes_total) + float(inc_norm.extra_minutes_total),
+                dtype=np.float64,
+            ),
+            max_extra_minutes=np.asarray(
+                max(float(acc.max_extra_minutes), float(inc_norm.max_extra_minutes)),
+                dtype=np.float64,
+            ),
+            cells_with_extra_min=np.asarray(
+                int(acc.cells_with_extra_min) + int(inc_norm.cells_with_extra_min),
+                dtype=np.int32,
+            ),
+        )
+    return _merge_ebi_step_diagnostics(acc, inc_norm)
+
+
 def chem_3d_step(
     rtab: RateTable,
     ktab: KineticsTable,
@@ -1601,6 +1696,7 @@ def chem_3d_step(
     dt_sec: float | jax.Array,
     *,
     config: ROS3Config = ROS3Config(),
+    chem_solver: ChemSolver = "ros3",
     sparse_pattern: SparseLUPattern | None = None,
     het_override: jax.Array | None = None,
     rj_override: jax.Array | None = None,
@@ -1609,7 +1705,7 @@ def chem_3d_step(
     checkpoint_chunks: bool = False,
     return_diagnostics: bool = False,
     track_clamped_mass: bool | None = None,
-) -> jax.Array | tuple[jax.Array, ROS3StepDiagnostics]:
+) -> jax.Array | tuple[jax.Array, ROS3StepDiagnostics | EBIStepDiagnostics]:
     """Advance gas-phase CB6r5 chemistry across all `(nz, ny, nx)` grid cells.
 
     Vectorizes `chem_step` over all `nz * ny * nx` cells via `jax.vmap` (or
@@ -1680,6 +1776,9 @@ def chem_3d_step(
         else jnp.asarray(met.lsunlight, dtype=jnp.bool_)
     )
 
+    if chem_solver not in ("ros3", "ebi"):
+        raise ValueError(f"Unsupported chem_solver={chem_solver!r}; expected 'ros3' or 'ebi'.")
+
     def _cell_chem(
         c: jax.Array,
         t: jax.Array,
@@ -1704,11 +1803,33 @@ def chem_3d_step(
             dt_min,
             config=config,
             sparse_pattern=sparse_pattern,
+            solver=chem_solver,
             return_diagnostics=return_diagnostics,
             track_clamped_mass=track_clamped_mass,
         )
 
-    def _agg_diag(diag, valid_mask: jax.Array | None = None) -> ROS3StepDiagnostics:
+    def _agg_diag(
+        diag, valid_mask: jax.Array | None = None
+    ) -> ROS3StepDiagnostics | EBIStepDiagnostics:
+        if chem_solver == "ebi":
+            n_iter = diag.n_iter if valid_mask is None else jnp.where(valid_mask, diag.n_iter, 0)
+            nbkups = (
+                diag.max_nbkups if valid_mask is None else jnp.where(valid_mask, diag.max_nbkups, 0)
+            )
+            failed = diag.failed if valid_mask is None else (diag.failed & valid_mask)
+            extra_m = (
+                diag.extra_min if valid_mask is None else jnp.where(valid_mask, diag.extra_min, 0.0)
+            )
+            has_extra = extra_m > 0.0
+            return EBIStepDiagnostics(
+                total_iterations=jnp.sum(n_iter.astype(jnp.int64), dtype=jnp.int64),
+                max_iterations=jnp.max(n_iter.astype(jnp.int32)),
+                max_nbkups=jnp.max(nbkups.astype(jnp.int32)),
+                failed_cells=jnp.sum(failed.astype(jnp.int32), dtype=jnp.int32),
+                extra_minutes_total=jnp.sum(extra_m, dtype=jnp.float64),
+                max_extra_minutes=jnp.max(extra_m),
+                cells_with_extra_min=jnp.sum(has_extra.astype(jnp.int32), dtype=jnp.int32),
+            )
         unfin = diag.unfinished if valid_mask is None else (diag.unfinished & valid_mask)
         shortfall_s = jax.lax.stop_gradient(diag.time_shortfall_min * 60.0)
         clamped_c = jax.lax.stop_gradient(diag.clamped_mass)
@@ -1769,18 +1890,26 @@ def chem_3d_step(
     if return_diagnostics:
         valid_flat = jnp.arange(n_pad, dtype=jnp.int32) < n_cells
         valid_chunks = valid_flat.reshape((n_chunks, cs))
+        merge_diag = (
+            _merge_ebi_step_diagnostics if chem_solver == "ebi" else _merge_ros3_step_diagnostics
+        )
+        zero_diag = (
+            _zero_ebi_step_diagnostics()
+            if chem_solver == "ebi"
+            else _zero_ros3_step_diagnostics(n_spc)
+        )
 
-        def _scan_body_diag(diag_acc: ROS3StepDiagnostics, scan_in):
+        def _scan_body_diag(diag_acc, scan_in):
             chunk_in, valid_mask = scan_in
             y_chunk, d_chunk = jax.vmap(_cell_chem)(*chunk_in)
-            diag_next = _merge_ros3_step_diagnostics(diag_acc, _agg_diag(d_chunk, valid_mask))
+            diag_next = merge_diag(diag_acc, _agg_diag(d_chunk, valid_mask))
             return diag_next, y_chunk
 
         if checkpoint_chunks:
             _scan_body_diag = jax.checkpoint(_scan_body_diag)
 
         diag_tot, out_chunks = jax.lax.scan(
-            _scan_body_diag, _zero_ros3_step_diagnostics(n_spc), (chunked_inputs, valid_chunks)
+            _scan_body_diag, zero_diag, (chunked_inputs, valid_chunks)
         )
         out_flat = out_chunks.reshape((n_pad, n_spc))[:n_cells]
         return out_flat.reshape((nz, ny, nx, n_spc)), diag_tot
@@ -2031,6 +2160,7 @@ def _chem_and_aero_block(
     dt_arr: jax.Array,
     *,
     ros3_config: ROS3Config,
+    chem_solver: ChemSolver,
     sparse_pattern: SparseLUPattern | None,
     chem_chunk_size: int | None,
     chem_checkpoint_chunks: bool,
@@ -2077,7 +2207,7 @@ def _chem_and_aero_block(
     jax.Array | None,
     AeroState | None,
     jax.Array | None,
-    ROS3StepDiagnostics | None,
+    ROS3StepDiagnostics | EBIStepDiagnostics | None,
 ]:
     """Run exact CMAQ ``sciproc.F`` block: ``[PHOT ->] [CLDPROC ->] [KHETERO ->] CHEM [-> PVO3] [-> AERO]``.
 
@@ -2301,6 +2431,7 @@ def _chem_and_aero_block(
             m_in,
             dt_in,
             config=ros3_config,
+            chem_solver=chem_solver,
             sparse_pattern=sparse_pattern,
             het_override=h_in,
             rj_override=rj_in,
@@ -2314,7 +2445,7 @@ def _chem_and_aero_block(
     if checkpoint_operators:
         _run_chem = jax.checkpoint(_run_chem)
 
-    ros3_diag: ROS3StepDiagnostics | None = None
+    ros3_diag: ROS3StepDiagnostics | EBIStepDiagnostics | None = None
     if not aero_active:
         if return_ros3_diagnostics:
             conc_chem, ros3_diag = _run_chem(conc, met, None, rj_eff, lsun_eff, dt_arr)
@@ -2556,6 +2687,7 @@ def step_3d(
     *,
     splitting: SplittingScheme = "sequential",
     ros3_config: ROS3Config = ROS3Config(),
+    chem_solver: ChemSolver = "ros3",
     sparse_pattern: SparseLUPattern | None = None,
     chem_chunk_size: int | None = None,
     chem_checkpoint_chunks: bool = False,
@@ -2615,7 +2747,7 @@ def step_3d(
     return_ros3_diagnostics: bool = False,
     track_ros3_clamped_mass: bool | None = None,
     transport_density_bounds: TransportDensityBounds | None = None,
-) -> State3D | tuple[State3D, ROS3StepDiagnostics]:
+) -> State3D | tuple[State3D, ROS3StepDiagnostics | EBIStepDiagnostics]:
     """Advance the 3D CMAQ model (gas-only or coupled gas + aerosol) by one sync step `dt_sec`.
 
     Operator splitting modes:
@@ -2746,6 +2878,7 @@ def step_3d(
     )
     chem_aero_kwargs = dict(
         ros3_config=ros3_config,
+        chem_solver=chem_solver,
         sparse_pattern=sparse_pattern,
         chem_chunk_size=chem_chunk_size,
         chem_checkpoint_chunks=chem_checkpoint_chunks,
@@ -2995,6 +3128,7 @@ def run_3d_trajectory(
     *,
     splitting: SplittingScheme = "sequential",
     ros3_config: ROS3Config = ROS3Config(),
+    chem_solver: ChemSolver = "ros3",
     sparse_pattern: SparseLUPattern | None = None,
     chem_chunk_size: int | None = None,
     chem_checkpoint_chunks: bool = False,
@@ -3134,6 +3268,7 @@ def run_3d_trajectory(
     step_kwargs = dict(
         splitting=splitting,
         ros3_config=ros3_config,
+        chem_solver=chem_solver,
         sparse_pattern=sparse_pattern,
         chem_chunk_size=chem_chunk_size,
         chem_checkpoint_chunks=chem_checkpoint_chunks,
@@ -3260,6 +3395,7 @@ def run_3d_trajectory(
         "nh3_bidi_emis_ag_hour",
         "nh3_bidi_emis_bio_hour",
         "ros3_diag",
+        "ebi_diag",
     ],
     meta_fields=[],
 )
@@ -3311,6 +3447,7 @@ class HourlyStepOutput:
     nh3_bidi_emis_ag_hour: jax.Array | None = None
     nh3_bidi_emis_bio_hour: jax.Array | None = None
     ros3_diag: ROS3StepDiagnostics | None = None
+    ebi_diag: EBIStepDiagnostics | None = None
 
 
 @dataclass(frozen=True)
@@ -3605,6 +3742,7 @@ def run_3d_hour(
     interp_midpoint: bool = True,
     splitting: SplittingScheme = "sequential",
     ros3_config: ROS3Config = ROS3Config(),
+    chem_solver: ChemSolver = "ros3",
     sparse_pattern: SparseLUPattern | None = None,
     chem_chunk_size: int | None = None,
     chem_checkpoint_chunks: bool = False,
@@ -3774,6 +3912,7 @@ def run_3d_hour(
     step_kwargs = dict(
         splitting=splitting,
         ros3_config=ros3_config,
+        chem_solver=chem_solver,
         sparse_pattern=sparse_pattern,
         chem_chunk_size=chem_chunk_size,
         chem_checkpoint_chunks=chem_checkpoint_chunks,
@@ -3866,7 +4005,18 @@ def run_3d_hour(
         if state_init.aero is not None
         else None
     )
-    ros3_diag0 = _zero_ros3_step_diagnostics(ktab.n_species) if return_ros3_diagnostics else None
+    chem_diag0 = (
+        (
+            _zero_ebi_step_diagnostics()
+            if chem_solver == "ebi"
+            else _zero_ros3_step_diagnostics(ktab.n_species)
+        )
+        if return_ros3_diagnostics
+        else None
+    )
+    merge_step_diag = (
+        _merge_ebi_step_diagnostics if chem_solver == "ebi" else _merge_ros3_step_diagnostics
+    )
 
     @jax.checkpoint
     def _scan_step(carry, w_in):
@@ -3886,7 +4036,7 @@ def run_3d_hour(
                 **step_kwargs,
             )
             assert r_diag is not None
-            r_diag_n = _merge_ros3_step_diagnostics(r_diag, step_diag)
+            r_diag_n = merge_step_diag(r_diag, step_diag)
         else:
             st_next = step_3d(
                 rtab,
@@ -3908,9 +4058,9 @@ def run_3d_hour(
         )
         return (st_next, c_sum_n, nr_sum_n, a_sum_n, r_diag_n), None
 
-    (state_end, conc_sum, nr_sum, aero_sum, ros3_diag_end), _ = jax.lax.scan(
+    (state_end, conc_sum, nr_sum, aero_sum, chem_diag_end), _ = jax.lax.scan(
         _scan_step,
-        (state_init, conc_sum0, nr_sum0, aero_sum0, ros3_diag0),
+        (state_init, conc_sum0, nr_sum0, aero_sum0, chem_diag0),
         (weights, w_start, w_end),
     )
 
@@ -3999,7 +4149,8 @@ def run_3d_hour(
         nh3_bidi_emis_hour=nh3_bidi_emis_hour,
         nh3_bidi_emis_ag_hour=nh3_bidi_emis_ag_hour,
         nh3_bidi_emis_bio_hour=nh3_bidi_emis_bio_hour,
-        ros3_diag=ros3_diag_end,
+        ros3_diag=None if chem_solver == "ebi" else chem_diag_end,
+        ebi_diag=chem_diag_end if chem_solver == "ebi" else None,
     )
 
 
