@@ -189,12 +189,19 @@ See [`notebooks/cmaq_jax_12se1_colab.ipynb`](../notebooks/cmaq_jax_12se1_colab.i
 
 ### GPU Chunking & Precision Profiles (`run.advanced`, `run.precision`)
 
-| GPU / Device | Recommended Precision | Forward `chem_chunk_size` | Adjoint / HVP `chem_chunk_size` | `aero_chunk_z` | Notes |
-| :--- | :---: | ---: | ---: | ---: | :--- |
-| **NVIDIA H100 NVL / H100 80–94 GB** | `fp64` | `16384` | `2048`–`4096` | `35` (fwd) / `5` (adj) | `28.1 s/hr` warm `fp64` on 12SE1 (`11.3 GB` VRAM; `checkpoint_chunks: false` and `checkpoint_operators: false` for fwd). |
-| **NVIDIA A100 40–80 GB** | `fp64` | `8192`–`16384` | `2048` | `5` (fwd) / `1` (adj) | Keep chunk & operator checkpointing on (`auto` or `true`) for adjoint/HVP. |
-| **NVIDIA L4 24 GB** | `mixed` (fwd) | `1024`–`2048` | `1024` | `5` (fwd) / `1` (adj) | `132.0 s/hr` warm (`8.8 GB` VRAM); max hourly surface domain-mean diff vs. `fp64` is `0.003 ppb` `O3` / `0.009 ug/m^3` `PM2.5`. |
-| **CPU (testing)** | `fp64` | `512`–`1024` | `512` | `1` | Set `checkpoint_chunks: false` and `checkpoint_operators: false`. |
+With `chem_chunk_size: auto` (the default), the chemistry chunk is the smaller of two limits:
+
+- **Speed target:** about 18 cells per streaming multiprocessor (SM), read from the GPU at startup (L4: 58 SMs → `1024`; H100/H200: 132 SMs → `2368`; B200: 148 SMs → `2624`). Each chunk runs ROS3 until its stiffest cell finishes, so once a chunk keeps every SM busy, making it larger only adds waiting. On an L4 (12SE1, `cb6r5_ae7_aq`, `mixed`, forward), hour-1 wall time was lowest at `1024` cells: `512` was 11% slower, `2048` 5%, `4096` 16%, and the old memory-maximal `9344` 26% slower. The 18-cells-per-SM constant is provisional for other GPUs until measured there.
+- **Memory cap:** the largest chunk that fits the memory budget. It applies for second-order modes on small GPUs and for large domains (e.g. `12US1` on an 80 GB GPU).
+
+`run_summary.json` records which limit applied (`chem_chunk_basis`: `speed`, `memory` or `user`) and the GPU's SM count. Rematerialization (`checkpoint_chunks`, `checkpoint_operators`) is turned on automatically only for `adjoint` and `hvp`, the modes that have a reverse pass. An explicit `chem_chunk_size` always overrides `auto`.
+
+| GPU / Device | Recommended Precision | Forward `chem_chunk_size` | Adjoint / HVP `chem_chunk_size` | Notes |
+| :--- | :---: | ---: | ---: | :--- |
+| **NVIDIA H100 / H200** | `fp64` | `auto` (`2368`, not yet measured) | `auto` | Archived H100 NVL run: `28.1 s/hr` warm `fp64` on 12SE1 with chem `16384`; a chunk-size sweep is pending. The 12SE1 reverse hour needs about 55 GB. |
+| **NVIDIA A100 40–80 GB** | `fp64` | `auto` (`1920`) | `auto` | |
+| **NVIDIA L4 24 GB** | `mixed` | `1024` (measured best) | not feasible for 12SE1 | About `140 s/hr` warm, `6.7 GB` peak. The 12SE1 adjoint/HVP reverse hour (about 55 GB) does not fit. |
+| **CPU (testing)** | `fp64` | `auto` (`1024`) | `auto` | Small bundles only. |
 
 ---
 

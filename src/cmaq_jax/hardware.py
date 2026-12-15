@@ -8,6 +8,11 @@ from estimated usable memory, domain shape ``(nz, ny, nx)``, execution mode
 (``forward``, ``ddm``, ``hddm``, ``adjoint``, ``hvp``), and numerical precision
 (``fp64``, ``mixed``).
 
+The chemistry chunk is the smaller of a memory cap and a speed target. Each chunk
+runs ROS3 until its stiffest cell finishes, so beyond the size that keeps the GPU's
+streaming multiprocessors (SMs) busy, larger chunks only add lockstep waste. The
+speed target scales with the GPU's SM count (see ``_CHEM_CELLS_PER_SM``).
+
 Any parameter explicitly overridden by the user in YAML (non-``None``, non-``"auto"``)
 takes precedence over the auto-tuned value.
 """
@@ -38,6 +43,8 @@ class HardwareInfo:
     vram_free_gb: float | None = None  # Reported free GPU VRAM [GiB] from cudart/nvidia-smi
     jax_in_use_gb: float = 0.0  # Current JAX device reserved/in-use bytes [GiB] (avoids double-counting)
     vram_source: str | None = None  # "cudart" | "nvidia-smi" | "memory_stats" | "device_kind" | None
+    sm_count: int | None = None  # GPU streaming multiprocessor count, or None (CPU / unknown)
+    sm_source: str | None = None  # "pjrt" | "cudart" | "device_kind" | None
 
 
 @dataclass(frozen=True)
@@ -52,6 +59,8 @@ class AutoChunkProfile:
     checkpoint_operators: bool
     work_budget_gb: float
     hardware: HardwareInfo
+    chem_chunk_basis: str = "memory"  # "speed" | "memory" | "user" | "unchunked"
+    chem_chunk_target: int | None = None  # speed target [cells] before memory capping
 
 
 # Calibrated single-device memory-model constants (GiB, forward fp64 reference on 12SE1 35x80x100):
@@ -62,7 +71,6 @@ _GPU_USABLE_FRAC: float = 0.72
 _CPU_USABLE_FRAC: float = 0.40
 _OP_BUDGET_FRAC: float = 0.35
 _BASE_STATE_GB_PER_CELL_FP64: float = 1.2e-5  # ~12 KiB/cell -> 3.36 GiB on 280k cells
-_REMAT_BUDGET_THRESHOLD_GB: float = 12.0
 
 _STATE_MODE_MULT: dict[str, float] = {
     "forward": 1.0,
@@ -89,6 +97,34 @@ _CLD_GB_PER_ROW_REF: float = 0.075       # RESCLD + CONVCLD_ACM + AQCHEM per 100
 _REF_HORIZ_CELLS: float = 8000.0  # 12SE1 ny*nx = 80*100
 _REF_NX: float = 100.0            # 12SE1 nx = 100
 _CHEM_MIN_CHUNK: int = 256
+# Speed-optimal chemistry chunk ~= cells needed to keep every SM busy. Calibrated on an
+# NVIDIA L4 (58 SMs), 12SE1 cb6r5_ae7_aq, mixed precision, forward mode (hour-1 wall time,
+# other chunks auto): 512 cells +11%, 1024 best, 2048 +5%, 4096 +16%, 9344 (memory-max) +26%.
+# 1024 / 58 ~= 18 cells per SM. Provisional for other GPUs, mechanisms and modes until
+# calibrated (e.g. an H200 sweep); explicit ``chem_chunk_size`` always overrides it.
+_CHEM_CELLS_PER_SM: float = 18.0
+# CPU has no SM count; small chunks also limit lockstep cost there (provisional).
+_CPU_CHEM_TARGET_CELLS: int = 1024
+# Fallback SM counts by device name (checked in order; more specific names first).
+_SM_COUNT_BY_KIND: tuple[tuple[str, int], ...] = (
+    ("B200", 148),
+    ("H200", 132),
+    ("H100 NVL", 132),
+    ("H100 PCIE", 114),
+    ("H100", 132),
+    ("A100", 108),
+    ("L40S", 142),
+    ("L40", 142),
+    ("A10G", 80),
+    ("A10", 72),
+    ("A6000", 84),
+    ("A40", 84),
+    ("L4", 58),
+    ("V100", 80),
+    ("T4", 40),
+    ("4090", 128),
+    ("3090", 82),
+)
 _CHEM_MAX_CHUNK: int = 32768
 _CHEM_WARP_ALIGN: int = 64
 
@@ -113,6 +149,15 @@ def _parse_vram_gb_from_device_kind(device_kind: str) -> float | None:
         return 24.0
     if "T4" in s or "V100" in s:
         return 16.0
+    return None
+
+
+def _parse_sm_count_from_device_kind(device_kind: str) -> int | None:
+    """Best-effort SM count from the GPU model name."""
+    s = device_kind.upper()
+    for key, n_sm in _SM_COUNT_BY_KIND:
+        if key in s:
+            return n_sm
     return None
 
 
@@ -201,6 +246,50 @@ def _query_cuda_mem_get_info_gb(
         except Exception:
             continue
     return None, None
+
+
+def _query_cuda_sm_count(device: Any | None = None) -> int | None:
+    """Query the SM count via ``cudaDeviceGetAttribute(cudaDevAttrMultiProcessorCount)``."""
+    dev_id = _resolve_local_hardware_id(device)
+    for libname in _candidate_cudart_libs():
+        try:
+            cudart = ctypes.CDLL(libname)
+            val = ctypes.c_int(0)
+            # cudaDevAttrMultiProcessorCount = 16
+            if cudart.cudaDeviceGetAttribute(ctypes.byref(val), ctypes.c_int(16), ctypes.c_int(dev_id)) == 0 and val.value > 0:
+                return int(val.value)
+        except Exception:
+            continue
+    return None
+
+
+def _resolve_sm_count(device: Any | None, device_kind: str) -> tuple[int | None, str | None]:
+    """Return ``(sm_count, source)`` from PJRT ``core_count``, cudart, or the device name."""
+    try:
+        cc = getattr(device, "core_count", None) if device is not None else None
+        if cc is not None and int(cc) > 0:
+            return int(cc), "pjrt"
+    except Exception:
+        pass
+    n = _query_cuda_sm_count(device)
+    if n is not None:
+        return n, "cudart"
+    n = _parse_sm_count_from_device_kind(device_kind)
+    if n is not None:
+        return n, "device_kind"
+    return None, None
+
+
+def _chem_speed_target(hw: "HardwareInfo") -> int | None:
+    """Speed-optimal chemistry chunk target in cells (``None`` if unknown)."""
+    if hw.platform == "gpu":
+        n_sm = hw.sm_count if hw.sm_count else _parse_sm_count_from_device_kind(hw.device_kind)
+        if n_sm:
+            return max(_CHEM_MIN_CHUNK, int(round(_CHEM_CELLS_PER_SM * float(n_sm))))
+        return None
+    if hw.platform == "cpu":
+        return _CPU_CHEM_TARGET_CELLS
+    return None
 
 
 def _resolve_nvidia_smi_gpu_id(device: Any | None = None) -> str:
@@ -336,6 +425,10 @@ def detect_hardware(device: Any | None = None) -> HardwareInfo:
             if vram_gb is not None:
                 vram_source = "device_kind"
 
+    sm_count, sm_source = (None, None)
+    if platform == "gpu":
+        sm_count, sm_source = _resolve_sm_count(device, device_kind)
+
     return HardwareInfo(
         platform=platform,
         device_kind=device_kind,
@@ -345,6 +438,8 @@ def detect_hardware(device: Any | None = None) -> HardwareInfo:
         vram_free_gb=vram_free_gb,
         jax_in_use_gb=jax_in_use_gb,
         vram_source=vram_source,
+        sm_count=sm_count,
+        sm_source=sm_source,
     )
 
 
@@ -503,7 +598,12 @@ def resolve_auto_chunk_profile(
     eff_op_budget_gb = op_budget_gb / (op_mult * prec_mult)
 
     # Continuous operator chunk sizing with balanced scan tightening (minimizes lax.scan padding)
-    raw_chem = eff_op_budget_gb / _CHEM_GB_PER_CELL
+    raw_chem_mem = eff_op_budget_gb / _CHEM_GB_PER_CELL
+    chem_target = _chem_speed_target(hw)
+    if chem_target is not None and chem_target < raw_chem_mem:
+        raw_chem, chem_basis = float(chem_target), "speed"
+    else:
+        raw_chem, chem_basis = raw_chem_mem, "memory"
     d_chem = _tighten_cell_chunk(
         n_cells,
         raw_chem,
@@ -521,10 +621,10 @@ def resolve_auto_chunk_profile(
     d_py = _tighten_axis_chunk(ny_i, int(math.floor(eff_op_budget_gb / phot_cost_per_y)))
     d_cy = _tighten_axis_chunk(ny_i, int(math.floor(eff_op_budget_gb / cld_cost_per_y)))
 
-    # Reverse AD always enables rematerialization; forward modes enable it only under tight headroom
-    tight_headroom = (hw.platform == "gpu") and (work_budget_gb < _REMAT_BUDGET_THRESHOLD_GB)
-    d_ckpt_c = is_rev or tight_headroom
-    d_ckpt_o = is_rev or tight_headroom
+    # Rematerialization only saves memory when there is a reverse pass (adjoint / hvp).
+    # Forward, DDM and HDDM keep no reverse tape, so it would only add overhead there.
+    d_ckpt_c = is_rev
+    d_ckpt_o = is_rev
 
     def _resolve_int_chunk(user_val: int | str | None, auto_val: int, upper: int) -> int | None:
         if _is_auto(user_val):
@@ -541,8 +641,12 @@ def resolve_auto_chunk_profile(
             f"Expected YAML boolean (true/false) or 'auto', got {user_val!r} ({type(user_val).__name__})."
         )
 
+    chem_resolved = _resolve_int_chunk(chem_chunk_size, d_chem, n_cells)
+    if not _is_auto(chem_chunk_size):
+        chem_basis = "user" if chem_resolved is not None else "unchunked"
+
     return AutoChunkProfile(
-        chem_chunk_size=_resolve_int_chunk(chem_chunk_size, d_chem, n_cells),
+        chem_chunk_size=chem_resolved,
         aero_chunk_z=_resolve_int_chunk(aero_chunk_z, d_az, nz_i),
         phot_chunk_y=_resolve_int_chunk(phot_chunk_y, d_py, ny_i),
         cld_chunk_y=_resolve_int_chunk(cld_chunk_y, d_cy, ny_i),
@@ -550,6 +654,8 @@ def resolve_auto_chunk_profile(
         checkpoint_operators=_resolve_bool(checkpoint_operators, d_ckpt_o),
         work_budget_gb=work_budget_gb,
         hardware=hw,
+        chem_chunk_basis=chem_basis,
+        chem_chunk_target=chem_target,
     )
 
 
@@ -563,7 +669,8 @@ def format_auto_chunk_summary(profile: AutoChunkProfile) -> str:
     )
     return (
         f"{hw.device_kind} ({hw.platform}, {mem_str}, budget={profile.work_budget_gb:.1f} GB) -> "
-        f"chem={profile.chem_chunk_size}, aero_z={profile.aero_chunk_z}, "
+        f"chem={profile.chem_chunk_size} [{profile.chem_chunk_basis}"
+        f"{f', {hw.sm_count} SMs' if hw.sm_count else ''}], aero_z={profile.aero_chunk_z}, "
         f"phot_y={profile.phot_chunk_y}, cld_y={profile.cld_chunk_y}, "
         f"ckpt_chunks={profile.checkpoint_chunks}, ckpt_ops={profile.checkpoint_operators}"
     )

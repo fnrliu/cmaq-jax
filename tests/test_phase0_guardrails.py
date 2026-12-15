@@ -29,6 +29,7 @@ from cmaq_jax.hardware import (
     _query_cuda_mem_get_info_gb,
     _resolve_nvidia_smi_gpu_id,
     detect_hardware,
+    format_auto_chunk_summary,
     resolve_auto_chunk_profile,
 )
 from cmaq_jax.rates import calc_rconst
@@ -736,3 +737,39 @@ def test_hardware_cudart_device_selection_and_vram_source(
     info_stats = detect_hardware(_FakeGpuDevice())
     assert info_stats.vram_source == "memory_stats"
     assert info_stats.vram_gb == pytest.approx(76.0)
+
+
+def test_gpu_sm_count_detection_and_speed_target() -> None:
+    """SM count comes from PJRT core_count, cudart, or the device name, and sets the chemistry speed target."""
+    from types import SimpleNamespace
+
+    from cmaq_jax.hardware import (
+        _chem_speed_target,
+        _parse_sm_count_from_device_kind,
+        _resolve_sm_count,
+    )
+
+    assert _parse_sm_count_from_device_kind("NVIDIA L4") == 58
+    assert _parse_sm_count_from_device_kind("NVIDIA L40S") == 142
+    assert _parse_sm_count_from_device_kind("NVIDIA A100-SXM4-80GB") == 108
+    assert _parse_sm_count_from_device_kind("NVIDIA A10G") == 80
+    assert _parse_sm_count_from_device_kind("NVIDIA H100 PCIe") == 114
+    assert _parse_sm_count_from_device_kind("NVIDIA H100 NVL") == 132
+    assert _parse_sm_count_from_device_kind("NVIDIA H200") == 132
+    assert _parse_sm_count_from_device_kind("Unknown accelerator") is None
+
+    # PJRT core_count wins over the name table
+    assert _resolve_sm_count(SimpleNamespace(core_count=60, local_hardware_id=0), "NVIDIA L4") == (60, "pjrt")
+
+    l4 = HardwareInfo(platform="gpu", device_kind="NVIDIA L4", vram_gb=16.5, cpu_ram_gb=53.0, cpu_count=12,
+                      sm_count=58, sm_source="cudart")
+    assert _chem_speed_target(l4) == 1044  # 18 cells/SM x 58 SMs, before 64-alignment
+    p = resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="forward", precision="mixed", hardware=l4)
+    assert (p.chem_chunk_size, p.chem_chunk_basis, p.chem_chunk_target) == (1024, "speed", 1044)
+    assert p.checkpoint_chunks is False and p.checkpoint_operators is False
+    assert "[speed, 58 SMs]" in format_auto_chunk_summary(p)
+
+    # Reverse modes rematerialize; HVP on a small GPU becomes memory-bound
+    p_hvp = resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="hvp", precision="fp64", hardware=l4)
+    assert p_hvp.checkpoint_chunks is True and p_hvp.checkpoint_operators is True
+    assert p_hvp.chem_chunk_basis == "memory" and p_hvp.chem_chunk_size < 1024

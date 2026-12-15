@@ -410,21 +410,26 @@ def test_hardware_auto_chunk_profile_continuous_scaling_and_overrides():
         assert lo.cld_chunk_y <= hi.cld_chunk_y
 
     p_t4, p_l4, p_a100, p_h100, p_h200, p_b200 = fwd_profiles
-    assert p_t4.checkpoint_chunks is True and p_t4.checkpoint_operators is True
+    # Forward mode keeps no reverse tape, so rematerialization stays off even on small GPUs
+    assert p_t4.checkpoint_chunks is False and p_t4.checkpoint_operators is False
+    # Chemistry chunk = min(memory cap, ~18 cells per SM): L4 (58 SMs) -> 1024, H200 (132 SMs) -> 2368
+    assert (p_l4.chem_chunk_size, p_l4.chem_chunk_basis) == (1024, "speed")
+    assert (p_h200.chem_chunk_size, p_h200.chem_chunk_basis) == (2368, "speed")
+    assert p_t4.chem_chunk_size < p_l4.chem_chunk_size < p_a100.chem_chunk_size < p_h100.chem_chunk_size
     assert p_h200.aero_chunk_z == 35 and p_h200.phot_chunk_y == 80
     assert p_h200.checkpoint_chunks is False and p_h200.checkpoint_operators is False
     assert "H200" in format_auto_chunk_summary(p_h200) and "budget=" in format_auto_chunk_summary(p_h200)
 
     # Mixed precision increases available chunks on constrained GPUs
     p_l4_mix = resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="forward", precision="mixed", hardware=l4)
-    assert p_l4_mix.chem_chunk_size > p_l4.chem_chunk_size
+    assert p_l4_mix.chem_chunk_size >= p_l4.chem_chunk_size
     assert p_l4_mix.aero_chunk_z > p_l4.aero_chunk_z
 
     # Reverse AD (adjoint / hvp) enables rematerialization and scales smoothly beyond 80 GB (H200 / B200)
     p_adj_h100 = resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="adjoint", precision="fp64", hardware=h100_80)
     p_adj_h200 = resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="adjoint", precision="fp64", hardware=h200)
     assert p_adj_h100.checkpoint_chunks is True and p_adj_h100.checkpoint_operators is True
-    assert p_adj_h200.chem_chunk_size > p_adj_h100.chem_chunk_size
+    assert p_adj_h200.chem_chunk_size >= p_adj_h100.chem_chunk_size
     assert p_adj_h200.aero_chunk_z > p_adj_h100.aero_chunk_z
     assert p_adj_h200.phot_chunk_y > p_adj_h100.phot_chunk_y
 
@@ -442,7 +447,8 @@ def test_hardware_auto_chunk_profile_continuous_scaling_and_overrides():
     p_conus_b200 = resolve_auto_chunk_profile(nz=35, ny=299, nx=459, mode="forward", precision="fp64", hardware=b200)
     assert p_conus_h100.aero_chunk_z < p_h100.aero_chunk_z
     assert p_conus_h100.phot_chunk_y < p_h100.phot_chunk_y
-    assert p_conus_h100.checkpoint_chunks is True
+    assert p_conus_h100.checkpoint_chunks is False  # forward: no rematerialization
+    assert p_conus_h100.chem_chunk_basis == "memory"  # 12US1 on 80 GB is memory-bound
     assert p_conus_h200.chem_chunk_size > p_conus_h100.chem_chunk_size
     assert p_conus_b200.phot_chunk_y > p_conus_h200.phot_chunk_y
 
@@ -452,6 +458,7 @@ def test_hardware_auto_chunk_profile_continuous_scaling_and_overrides():
         chem_chunk_size=1234, aero_chunk_z=0, checkpoint_chunks=True,
     )
     assert p_ovr.chem_chunk_size == 1234
+    assert p_ovr.chem_chunk_basis == "user"
     assert p_ovr.aero_chunk_z is None
     assert p_ovr.checkpoint_chunks is True
     assert p_ovr.checkpoint_operators is False
