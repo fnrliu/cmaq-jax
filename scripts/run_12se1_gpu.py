@@ -52,6 +52,7 @@ from cmaq_jax.config import (
 )
 from cmaq_jax.hardware import format_auto_chunk_summary, resolve_auto_chunk_profile
 from cmaq_jax.driver_3d import (
+    EBIStepDiagnostics,
     Grid3D,
     HourlyStepOutput,
     Met3D,
@@ -60,6 +61,7 @@ from cmaq_jax.driver_3d import (
     State3D,
     _atomic_write_json,
     _mark_checkpoint_aborted,
+    _merge_opt_ebi_step_diagnostics,
     _merge_opt_ros3_step_diagnostics,
     _normalize_state3d,
     _save_ros3_diag_npz_atomic,
@@ -165,6 +167,36 @@ def _summarize_ros3_diag(
             "S_species_ppm": float(s_fam),
         },
     }
+
+
+def _summarize_ebi_diag(
+    diag: EBIStepDiagnostics | None,
+) -> dict[str, object] | None:
+    """Convert an :class:`EBIStepDiagnostics` PyTree into a JSON-serializable summary."""
+    if diag is None:
+        return None
+    return {
+        "total_iterations": int(diag.total_iterations),
+        "max_iterations": int(diag.max_iterations),
+        "max_nbkups": int(diag.max_nbkups),
+        "failed_cells": int(diag.failed_cells),
+        "extra_minutes_total": float(diag.extra_minutes_total),
+        "max_extra_minutes": float(diag.max_extra_minutes),
+        "cells_with_extra_min": int(diag.cells_with_extra_min),
+    }
+
+
+def _check_ebi_failed_guard(
+    *,
+    fail_on_unfinished: bool,
+    failed_cells: int,
+    mode: str,
+) -> None:
+    if fail_on_unfinished and failed_cells > 0:
+        raise RuntimeError(
+            f"EBI failed convergence (DTC <= DTMIN) in {failed_cells} (step, cell) evaluation(s) "
+            f"during mode={mode!r} with fail_on_ros3_unfinished enabled."
+        )
 
 
 def _check_ros3_unfinished_guard(
@@ -995,6 +1027,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Warn instead of raising ValueError when checkpoint_meta.json differs from current physics/aqchem_smooth_ph settings.",
     )
     p.add_argument(
+        "--chem-solver",
+        type=str,
+        choices=("ros3", "ebi"),
+        default="ros3",
+        help=(
+            "Gas-phase chemistry integrator: 'ros3' (default, differentiable) or "
+            "'ebi' (CMAQ v6.0 EBI for cb6r5_ae7_aq, forward-only)."
+        ),
+    )
+    p.add_argument(
         "--rtol",
         type=float,
         default=_DEFAULT_ROS3.rtol,
@@ -1620,10 +1662,21 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
 
     iso_compat = isorropia_compat_from_config(isorropia_reverse_bugfix=args.isorropia_reverse_bugfix)
 
+    if args.chem_solver == "ebi" and args.mode != "forward":
+        raise ValueError(
+            f"chem_solver='ebi' is forward-only and cannot be used with sensitivity "
+            f"mode={args.mode!r}; use chem_solver='ros3'."
+        )
+    if args.chem_solver == "ebi" and mech_spec.name != "cb6r5_ae7_aq":
+        raise ValueError(
+            f"chem_solver='ebi' is only implemented for mechanism 'cb6r5_ae7_aq', "
+            f"got {mech_spec.name!r}."
+        )
+
     if isinstance(args.track_ros3_clamped_mass, str) and args.track_ros3_clamped_mass == "auto":
-        track_ros3_clamped_mass = args.mode not in ("adjoint", "hvp")
+        track_ros3_clamped_mass = (args.chem_solver == "ros3") and (args.mode not in ("adjoint", "hvp"))
     else:
-        track_ros3_clamped_mass = bool(args.track_ros3_clamped_mass)
+        track_ros3_clamped_mass = bool(args.track_ros3_clamped_mass) and (args.chem_solver == "ros3")
 
     if args.save_forward_checkpoints is not None and args.mode != "forward":
         raise ValueError("--save-forward-checkpoints is only supported in --mode forward.")
@@ -1643,6 +1696,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
 
     ckpt_meta: dict[str, object] = {
         "precision": str(args.precision),
+        "chem_solver": str(args.chem_solver),
         "aqchem_smooth_ph": bool(aqchem_smooth_ph),
         "volinorg_stop_grad_coarse_rev": bool(volinorg_stop_grad_coarse_rev),
         "mech": mech_spec.name,
@@ -1721,6 +1775,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             n_steps=args.steps_per_hour,
             dt_sec=args.dt_sec,
             ros3_config=ros3_cfg,
+            chem_solver=args.chem_solver,
             sparse_pattern=model.sparse_lu,
             chem_chunk_size=chem_chunk,
             chem_checkpoint_chunks=ckpt_chunks,
@@ -1801,7 +1856,11 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         flush=True,
     )
     print(f"Hours        : {args.start_hour}..{args.start_hour + n_hours - 1} ({n_hours}h, {args.steps_per_hour}x{args.dt_sec:.0f}s)", flush=True)
-    print(f"Mechanism    : {mech_spec.name} ({model.mech.n_species} gas/het, {aero_table.n_aerospc} AE, {aero_map.n_nr} NR)", flush=True)
+    print(
+        f"Mechanism    : {mech_spec.name} (solver={args.chem_solver}; "
+        f"{model.mech.n_species} gas/het, {aero_table.n_aerospc} AE, {aero_map.n_nr} NR)",
+        flush=True,
+    )
     print(f"Hardware     : {format_auto_chunk_summary(chunk_profile)}", flush=True)
     if args.cache_dir is not None:
         print(f"XLA cache    : {args.cache_dir}", flush=True)
@@ -1809,16 +1868,19 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
     git_sha, git_dirty = _get_git_provenance()
     summary: dict[str, object] = {
         "mode": args.mode,
+        "chem_solver": str(args.chem_solver),
         "precision": str(args.precision),
         "jax_default_matmul_precision": jax.config.jax_default_matmul_precision,
         "mech": mech_spec.name,
         "git_sha": git_sha,
         "git_dirty": git_dirty,
-        "rtol": float(args.rtol),
-        "atol": float(args.atol),
-        "ros3_dt_min": float(args.ros3_dt_min),
-        "ros3_max_steps": int(args.ros3_max_steps),
-        "ros3_clamped_mass_tracked": bool(track_ros3_clamped_mass),
+        "rtol": float(args.rtol) if args.chem_solver == "ros3" else None,
+        "atol": float(args.atol) if args.chem_solver == "ros3" else None,
+        "ros3_dt_min": float(args.ros3_dt_min) if args.chem_solver == "ros3" else None,
+        "ros3_max_steps": int(args.ros3_max_steps) if args.chem_solver == "ros3" else None,
+        "ros3_clamped_mass_tracked": (
+            bool(track_ros3_clamped_mass) if args.chem_solver == "ros3" else None
+        ),
         "config_file": str(args.config) if getattr(args, "config", None) is not None else None,
         "bundle_dir": str(args.bundle_dir),
         "output_dir": str(out_dir),
@@ -1875,6 +1937,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         cold_compile_and_h0: float | None = None
         ros3_diag_total: ROS3StepDiagnostics | None = None
         ros3_diag_hours = 0
+        ebi_diag_total: EBIStepDiagnostics | None = None
+        ebi_diag_hours = 0
         explicit_restart_hours: set[int] = set()
         if args.restart_hours:
             for tok in str(args.restart_hours).split(","):
@@ -1950,9 +2014,10 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                     hour_times.append(elapsed)
 
                     state = hr_out.state_end
-                    ros3_unfin_h = 0
-                    ros3_short_h = 0.0
-                    ros3_steps_h = 0
+                    is_ebi = args.chem_solver == "ebi"
+                    ros3_unfin_h: int | None = None if is_ebi else 0
+                    ros3_short_h: float | None = None if is_ebi else 0.0
+                    ros3_steps_h: int | None = None if is_ebi else 0
                     ros3_diag_host = None
                     if hr_out.ros3_diag is not None:
                         ros3_diag_hours += 1
@@ -1963,6 +2028,26 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                         ros3_unfin_h = int(ros3_diag_host.unfinished_cells)
                         ros3_short_h = float(ros3_diag_host.max_shortfall_s)
                         ros3_steps_h = int(ros3_diag_host.max_steps_used)
+                    ebi_iter_h: int | None = 0 if is_ebi else None
+                    ebi_max_iter_h: int | None = 0 if is_ebi else None
+                    ebi_max_nbkups_h: int | None = 0 if is_ebi else None
+                    ebi_failed_h: int | None = 0 if is_ebi else None
+                    ebi_extra_min_h: float | None = 0.0 if is_ebi else None
+                    ebi_max_extra_min_h: float | None = 0.0 if is_ebi else None
+                    ebi_extra_cells_h: int | None = 0 if is_ebi else None
+                    if hr_out.ebi_diag is not None:
+                        ebi_diag_hours += 1
+                        ebi_diag_host = jax.device_get(hr_out.ebi_diag)
+                        ebi_diag_total = _merge_opt_ebi_step_diagnostics(
+                            ebi_diag_total, ebi_diag_host
+                        )
+                        ebi_iter_h = int(ebi_diag_host.total_iterations)
+                        ebi_max_iter_h = int(ebi_diag_host.max_iterations)
+                        ebi_max_nbkups_h = int(ebi_diag_host.max_nbkups)
+                        ebi_failed_h = int(ebi_diag_host.failed_cells)
+                        ebi_extra_min_h = float(ebi_diag_host.extra_minutes_total)
+                        ebi_max_extra_min_h = float(ebi_diag_host.max_extra_minutes)
+                        ebi_extra_cells_h = int(ebi_diag_host.cells_with_extra_min)
 
                     aelmo = (
                         compute_aelmo(aero_table, hr_out.aero_aconc)
@@ -2015,39 +2100,57 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                         )
                     )
 
-                    hourly_diag.append(
-                        {
-                            "hour": float(h),
-                            "wall_s": elapsed,
-                            "o3_sfc_ppb": o3_ppb,
-                            "pm25_sfc_ugm3": pm25_ug,
-                            "ros3_unfinished_cells": ros3_unfin_h,
-                            "ros3_max_shortfall_s": ros3_short_h,
-                            "ros3_max_steps_used": ros3_steps_h,
-                        }
-                    )
+                    hour_rec: dict[str, object] = {
+                        "hour": float(h),
+                        "wall_s": elapsed,
+                        "o3_sfc_ppb": o3_ppb,
+                        "pm25_sfc_ugm3": pm25_ug,
+                        "ros3_unfinished_cells": ros3_unfin_h,
+                        "ros3_max_shortfall_s": ros3_short_h,
+                        "ros3_max_steps_used": ros3_steps_h,
+                    }
+                    if is_ebi:
+                        hour_rec.update(
+                            {
+                                "ebi_total_iterations": ebi_iter_h,
+                                "ebi_max_iterations": ebi_max_iter_h,
+                                "ebi_max_nbkups": ebi_max_nbkups_h,
+                                "ebi_failed_cells": ebi_failed_h,
+                                "ebi_extra_minutes_total": ebi_extra_min_h,
+                                "ebi_max_extra_minutes": ebi_max_extra_min_h,
+                                "ebi_cells_with_extra_min": ebi_extra_cells_h,
+                            }
+                        )
+                    hourly_diag.append(hour_rec)  # type: ignore[arg-type]
                     vram_str = f" | peak_vram={vram_gb:.2f} GB" if vram_gb is not None else ""
-                    ros3_str = (
-                        f" | WARNING: ros3_unfinished={ros3_unfin_h} (max_shortfall={ros3_short_h:.2f}s)"
-                        if ros3_unfin_h > 0
-                        else ""
-                    )
+                    if is_ebi:
+                        solver_str = (
+                            f" | WARNING: ebi_failed={ebi_failed_h}"
+                            if (ebi_failed_h or 0) > 0
+                            else ""
+                        )
+                    else:
+                        solver_str = (
+                            f" | WARNING: ros3_unfinished={ros3_unfin_h} (max_shortfall={ros3_short_h:.2f}s)"
+                            if (ros3_unfin_h or 0) > 0
+                            else ""
+                        )
                     print(
                         f"[Hour {h:04d}] wall={elapsed:6.2f}s | sfc O3={o3_ppb:6.2f} ppb | "
-                        f"sfc PM2.5={pm25_ug:6.2f} ug/m3{vram_str}{ros3_str}",
+                        f"sfc PM2.5={pm25_ug:6.2f} ug/m3{vram_str}{solver_str}",
                         flush=True,
                     )
 
-                    # Fail fast BEFORE queuing restart or forward checkpoints for a truncated hour
-                    if args.fail_on_ros3_unfinished and ros3_unfin_h > 0:
+                    # Fail fast BEFORE queuing restart or forward checkpoints for a truncated/failed hour
+                    if (not is_ebi) and args.fail_on_ros3_unfinished and (ros3_unfin_h or 0) > 0:
                         _mark_checkpoint_aborted(fwd_ckpt_dir, reason="ros3_unfinished_forward")
                         ros3_fail_sum = _summarize_ros3_diag(ros3_diag_total, model.mech.species) or {}
                         summary.update(
                             {
                                 "status": "failed_ros3_unfinished",
-                                "ros3_unfinished_cells_total": int(ros3_fail_sum.get("unfinished_cells", ros3_unfin_h)),
-                                "ros3_max_shortfall_s": float(ros3_fail_sum.get("max_shortfall_s", ros3_short_h)),
-                                "ros3_max_steps_used": int(ros3_fail_sum.get("max_steps_used", ros3_steps_h)),
+                                "ros3_unfinished_cells_total": int(ros3_fail_sum.get("unfinished_cells", ros3_unfin_h or 0)),
+                                "ros3_max_shortfall_s": float(ros3_fail_sum.get("max_shortfall_s", ros3_short_h or 0.0)),
+                                "ros3_max_steps_used": int(ros3_fail_sum.get("max_steps_used", ros3_steps_h or 0)),
                                 "ros3_diag_coverage": f"{ros3_diag_hours}/{n_hours} hours",
                                 "ros3_clamped_mass_by_species_ppm": ros3_fail_sum.get("clamped_mass_by_species_ppm", {}),
                                 "ros3_clamped_mass_families_ppm": ros3_fail_sum.get("clamped_mass_families_ppm", {}),
@@ -2059,6 +2162,35 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                             fail_on_unfinished=True,
                             unfinished_cells=int(summary["ros3_unfinished_cells_total"]),  # type: ignore[arg-type]
                             max_shortfall_s=float(summary["ros3_max_shortfall_s"]),  # type: ignore[arg-type]
+                            mode="forward",
+                        )
+                    if is_ebi and args.fail_on_ros3_unfinished and (ebi_failed_h or 0) > 0:
+                        _mark_checkpoint_aborted(fwd_ckpt_dir, reason="ebi_failed_forward")
+                        ebi_fail_sum = _summarize_ebi_diag(ebi_diag_total) or {}
+                        summary.update(
+                            {
+                                "status": "failed_ebi_convergence",
+                                "ros3_unfinished_cells_total": None,
+                                "ros3_max_shortfall_s": None,
+                                "ros3_max_steps_used": None,
+                                "ros3_diag_coverage": None,
+                                "ros3_clamped_mass_by_species_ppm": None,
+                                "ros3_clamped_mass_families_ppm": None,
+                                "ebi_total_iterations": int(ebi_fail_sum.get("total_iterations", ebi_iter_h or 0)),
+                                "ebi_max_iterations": int(ebi_fail_sum.get("max_iterations", ebi_max_iter_h or 0)),
+                                "ebi_max_nbkups": int(ebi_fail_sum.get("max_nbkups", ebi_max_nbkups_h or 0)),
+                                "ebi_failed_cells_total": int(ebi_fail_sum.get("failed_cells", ebi_failed_h or 0)),
+                                "ebi_extra_minutes_total": float(ebi_fail_sum.get("extra_minutes_total", ebi_extra_min_h or 0.0)),
+                                "ebi_max_extra_minutes": float(ebi_fail_sum.get("max_extra_minutes", ebi_max_extra_min_h or 0.0)),
+                                "ebi_cells_with_extra_min": int(ebi_fail_sum.get("cells_with_extra_min", ebi_extra_cells_h or 0)),
+                                "ebi_diag_coverage": f"{ebi_diag_hours}/{n_hours} hours",
+                                "hourly": hourly_diag,
+                            }
+                        )
+                        (out_dir / "run_summary.json").write_text(json.dumps(summary, indent=2))
+                        _check_ebi_failed_guard(
+                            fail_on_unfinished=True,
+                            failed_cells=int(summary["ebi_failed_cells_total"]),  # type: ignore[arg-type]
                             mode="forward",
                         )
 
@@ -2119,58 +2251,124 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
 
         total_wall = time.perf_counter() - t_run_start
         warm_times = hour_times[1:] if len(hour_times) > 1 else hour_times
-        ros3_sum = _summarize_ros3_diag(ros3_diag_total, model.mech.species) or {
-            "unfinished_cells": 0,
-            "max_shortfall_s": 0.0,
-            "max_steps_used": 0,
-            "clamped_mass_by_species_ppm": {},
-            "clamped_mass_families_ppm": {"N_species_ppm": 0.0, "S_species_ppm": 0.0},
-        }
-        ros3_unfinished_total = int(ros3_sum["unfinished_cells"])  # type: ignore[arg-type]
-        ros3_max_shortfall_s_all = float(ros3_sum["max_shortfall_s"])  # type: ignore[arg-type]
-        ros3_max_steps_all = int(ros3_sum["max_steps_used"])  # type: ignore[arg-type]
-        summary.update(
-            {
-                "cold_compile_plus_h0_s": cold_compile_and_h0,
-                "mean_warm_hour_s": float(np.mean(warm_times)),
-                "total_wall_s": total_wall,
-                "peak_vram_gb": _peak_vram_gb(),
-                "ros3_unfinished_cells_total": ros3_unfinished_total,
-                "ros3_max_shortfall_s": ros3_max_shortfall_s_all,
-                "ros3_max_steps_used": ros3_max_steps_all,
-                "ros3_diag_coverage": f"{ros3_diag_hours}/{n_hours} hours",
-                "ros3_clamped_mass_by_species_ppm": ros3_sum["clamped_mass_by_species_ppm"],
-                "ros3_clamped_mass_families_ppm": ros3_sum["clamped_mass_families_ppm"],
-                "hourly": hourly_diag,
-                **(
-                    {"forward_checkpoint_dir": str(fwd_ckpt_dir)}
-                    if fwd_ckpt_dir is not None
-                    else {}
-                ),
+        is_ebi_run = args.chem_solver == "ebi"
+        if is_ebi_run:
+            ebi_sum = _summarize_ebi_diag(ebi_diag_total) or {
+                "total_iterations": 0,
+                "max_iterations": 0,
+                "max_nbkups": 0,
+                "failed_cells": 0,
+                "extra_minutes_total": 0.0,
+                "max_extra_minutes": 0.0,
+                "cells_with_extra_min": 0,
             }
-        )
+            ebi_failed_total = int(ebi_sum["failed_cells"])  # type: ignore[arg-type]
+            summary.update(
+                {
+                    "cold_compile_plus_h0_s": cold_compile_and_h0,
+                    "mean_warm_hour_s": float(np.mean(warm_times)),
+                    "total_wall_s": total_wall,
+                    "peak_vram_gb": _peak_vram_gb(),
+                    "ros3_unfinished_cells_total": None,
+                    "ros3_max_shortfall_s": None,
+                    "ros3_max_steps_used": None,
+                    "ros3_diag_coverage": None,
+                    "ros3_clamped_mass_by_species_ppm": None,
+                    "ros3_clamped_mass_families_ppm": None,
+                    "ebi_total_iterations": int(ebi_sum["total_iterations"]),  # type: ignore[arg-type]
+                    "ebi_max_iterations": int(ebi_sum["max_iterations"]),  # type: ignore[arg-type]
+                    "ebi_max_nbkups": int(ebi_sum["max_nbkups"]),  # type: ignore[arg-type]
+                    "ebi_failed_cells_total": ebi_failed_total,
+                    "ebi_extra_minutes_total": float(ebi_sum["extra_minutes_total"]),  # type: ignore[arg-type]
+                    "ebi_max_extra_minutes": float(ebi_sum["max_extra_minutes"]),  # type: ignore[arg-type]
+                    "ebi_cells_with_extra_min": int(ebi_sum["cells_with_extra_min"]),  # type: ignore[arg-type]
+                    "ebi_diag_coverage": f"{ebi_diag_hours}/{n_hours} hours",
+                    "hourly": hourly_diag,
+                    **(
+                        {"forward_checkpoint_dir": str(fwd_ckpt_dir)}
+                        if fwd_ckpt_dir is not None
+                        else {}
+                    ),
+                }
+            )
+        else:
+            ros3_sum = _summarize_ros3_diag(ros3_diag_total, model.mech.species) or {
+                "unfinished_cells": 0,
+                "max_shortfall_s": 0.0,
+                "max_steps_used": 0,
+                "clamped_mass_by_species_ppm": {},
+                "clamped_mass_families_ppm": {"N_species_ppm": 0.0, "S_species_ppm": 0.0},
+            }
+            ros3_unfinished_total = int(ros3_sum["unfinished_cells"])  # type: ignore[arg-type]
+            ros3_max_shortfall_s_all = float(ros3_sum["max_shortfall_s"])  # type: ignore[arg-type]
+            ros3_max_steps_all = int(ros3_sum["max_steps_used"])  # type: ignore[arg-type]
+            summary.update(
+                {
+                    "cold_compile_plus_h0_s": cold_compile_and_h0,
+                    "mean_warm_hour_s": float(np.mean(warm_times)),
+                    "total_wall_s": total_wall,
+                    "peak_vram_gb": _peak_vram_gb(),
+                    "ros3_unfinished_cells_total": ros3_unfinished_total,
+                    "ros3_max_shortfall_s": ros3_max_shortfall_s_all,
+                    "ros3_max_steps_used": ros3_max_steps_all,
+                    "ros3_diag_coverage": f"{ros3_diag_hours}/{n_hours} hours",
+                    "ros3_clamped_mass_by_species_ppm": ros3_sum["clamped_mass_by_species_ppm"],
+                    "ros3_clamped_mass_families_ppm": ros3_sum["clamped_mass_families_ppm"],
+                    "ebi_total_iterations": None,
+                    "ebi_max_iterations": None,
+                    "ebi_max_nbkups": None,
+                    "ebi_failed_cells_total": None,
+                    "ebi_extra_minutes_total": None,
+                    "ebi_max_extra_minutes": None,
+                    "ebi_cells_with_extra_min": None,
+                    "ebi_diag_coverage": None,
+                    "hourly": hourly_diag,
+                    **(
+                        {"forward_checkpoint_dir": str(fwd_ckpt_dir)}
+                        if fwd_ckpt_dir is not None
+                        else {}
+                    ),
+                }
+            )
         summary_path = out_dir / "run_summary.json"
         summary_path.write_text(json.dumps(summary, indent=2))
         peak_vram = summary["peak_vram_gb"]
         peak_vram_str = f", peak_vram={peak_vram:.2f} GB" if peak_vram is not None else ""
         cold_str = f"{cold_compile_and_h0:.2f}s" if cold_compile_and_h0 is not None else "n/a"
+        if is_ebi_run:
+            diag_tail = (
+                f"ebi_total_iter={summary['ebi_total_iterations']} "
+                f"(max_nbkups={summary['ebi_max_nbkups']}, failed={summary['ebi_failed_cells_total']}, "
+                f"extra_min={summary['ebi_extra_minutes_total']:.4f})"
+            )
+        else:
+            diag_tail = (
+                f"ros3_unfinished_cells={ros3_unfinished_total} "
+                f"(max_shortfall={ros3_max_shortfall_s_all:.3f}s, max_steps={ros3_max_steps_all})"
+            )
         print(
             f"\nForward complete: total={total_wall:.2f}s, "
             f"cold compile+h0={cold_str}, "
             f"mean warm hour={summary['mean_warm_hour_s']:.2f}s{peak_vram_str}, "
-            f"ros3_unfinished_cells={ros3_unfinished_total} "
-            f"(max_shortfall={ros3_max_shortfall_s_all:.3f}s, max_steps={ros3_max_steps_all})",
+            f"{diag_tail}",
             flush=True,
         )
         print(f"Outputs      : {out_dir}", flush=True)
         print(f"Summary      : {summary_path}", flush=True)
         print(f"Resolved cfg : {resolved_cfg_path}", flush=True)
-        _check_ros3_unfinished_guard(
-            fail_on_unfinished=bool(args.fail_on_ros3_unfinished),
-            unfinished_cells=ros3_unfinished_total,
-            max_shortfall_s=ros3_max_shortfall_s_all,
-            mode="forward",
-        )
+        if is_ebi_run:
+            _check_ebi_failed_guard(
+                fail_on_unfinished=bool(args.fail_on_ros3_unfinished),
+                failed_cells=int(summary["ebi_failed_cells_total"]),  # type: ignore[arg-type]
+                mode="forward",
+            )
+        else:
+            _check_ros3_unfinished_guard(
+                fail_on_unfinished=bool(args.fail_on_ros3_unfinished),
+                unfinished_cells=ros3_unfinished_total,
+                max_shortfall_s=ros3_max_shortfall_s_all,
+                mode="forward",
+            )
         return summary
 
     # ------------------------------------------------------------------

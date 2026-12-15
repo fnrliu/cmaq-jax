@@ -100,6 +100,7 @@ run:
     checkpoint_chunks: auto
     checkpoint_operators: auto
     prefetch: true
+    chem_solver: ebi                 # ros3 | ebi — EBI for forward parity with the EBI-based EPA 12SE1 reference
     rtol: 1.0e-3
     atol: 1.0e-7
     ros3_max_steps: 128

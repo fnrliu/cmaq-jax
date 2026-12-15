@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import jax
 import jax.numpy as jnp
@@ -13,8 +14,11 @@ from .kinetics import KineticsTable, build_kinetics_table
 from .mechanisms import DEFAULT_MECHANISM, get_mechanism_spec
 from .mechparse import Mechanism, parse_def_file
 from .rates import RateTable, build_rate_table, calc_rconst
+from .solvers.ebi_cb6r5 import EBIDiagnostics, ebi_integrate
 from .solvers.ros3 import ROS3Config, ROS3Diagnostics, ros3_integrate
 from .solvers.sparse_lu import SparseLUPattern, build_sparse_lu_pattern
+
+ChemSolver = Literal["ros3", "ebi"]
 
 DEFAULT_DEF_PATH = resolve_cmaq_file("MECHS/cb6r5_ae7_aq/mech_cb6r5_ae7_aq.def")
 
@@ -76,15 +80,33 @@ def chem_step(
     config: ROS3Config = ROS3Config(),
     sparse_pattern: SparseLUPattern | None = None,
     *,
+    solver: ChemSolver = "ros3",
     return_diagnostics: bool = False,
     track_clamped_mass: bool | None = None,
-) -> jax.Array | tuple[jax.Array, ROS3Diagnostics]:
+) -> jax.Array | tuple[jax.Array, ROS3Diagnostics | EBIDiagnostics]:
     """Advance gas-phase chemistry by `dt` minutes for a single grid cell.
 
     This is the core operator designed for `jax.vmap` across 3D CMAQ-jax cells
     and `jax.checkpoint` across outer time steps.
+
+    Args:
+        solver: Gas-phase chemistry integrator: ``"ros3"`` (default, differentiable)
+            or ``"ebi"`` (forward-only CMAQ v6.0 EBI for ``cb6r5_ae7_aq``).
     """
+    if solver not in ("ros3", "ebi"):
+        raise ValueError(f"Unsupported chem solver {solver!r}; expected 'ros3' or 'ebi'.")
     rki = calc_rconst(rtab, temp, pres, h2o, rj, het, seawater, lsunlight)
+    if solver == "ebi":
+        y_next, diag = ebi_integrate(
+            conc,
+            rki,
+            dt,
+            return_diagnostics=return_diagnostics,
+        )
+        if return_diagnostics:
+            assert isinstance(diag, EBIDiagnostics)
+            return y_next, diag
+        return y_next
     y_next, diag = ros3_integrate(
         ktab,
         conc,
@@ -116,6 +138,8 @@ def chem_step_batched(
     config: ROS3Config = ROS3Config(),
     chunk_size: int = 256,
     sparse_pattern: SparseLUPattern | None = None,
+    *,
+    solver: ChemSolver = "ros3",
 ) -> jax.Array:
     """Advance chemistry for `N` cells using memory-bounded `lax.map` chunking.
 
@@ -127,7 +151,7 @@ def chem_step_batched(
         c, t, p, w, j, h, sw, sun = args
         return chem_step(
             rtab, ktab, c, t, p, w, j, h, sw, sun, dt,
-            config=config, sparse_pattern=sparse_pattern,
+            config=config, sparse_pattern=sparse_pattern, solver=solver,
         )
 
     return jax.lax.map(
@@ -151,6 +175,8 @@ def run_box_trajectory(
     dt: float,
     config: ROS3Config = ROS3Config(),
     emissions: jax.Array | None = None,
+    *,
+    solver: ChemSolver = "ros3",
 ) -> jax.Array:
     """Integrate a multi-step box trajectory using checkpointed `lax.scan`.
 
@@ -171,7 +197,8 @@ def run_box_trajectory(
         # Simple operator-split emissions (half before, half after chemistry)
         y_in = y + 0.5 * dt * emis_i
         y_mid = chem_step(
-            rtab, ktab, y_in, t_i, p_i, w_i, rj_i, het_i, sw_i, sun_i, dt, config=config
+            rtab, ktab, y_in, t_i, p_i, w_i, rj_i, het_i, sw_i, sun_i, dt,
+            config=config, solver=solver,
         )
         y_out = jnp.maximum(y_mid + 0.5 * dt * emis_i, 1.0e-30)
         return y_out, y_out

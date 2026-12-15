@@ -12,6 +12,7 @@ dist/
 
 # External data, archives, and large binaries
 /data/
+/external/
 *.tar
 *.tar.gz
 *.npz

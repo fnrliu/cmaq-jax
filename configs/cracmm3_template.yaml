@@ -78,6 +78,7 @@ run:
     checkpoint_chunks: auto
     checkpoint_operators: auto
     prefetch: true
+    chem_solver: ros3                # ros3 (default, required for CRACMM and sensitivities) | ebi (cb6r5_ae7_aq forward-only)
     rtol: 1.0e-3
     atol: 1.0e-7
     ros3_max_steps: 128
