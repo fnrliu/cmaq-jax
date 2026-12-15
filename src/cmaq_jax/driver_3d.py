@@ -3215,7 +3215,9 @@ class HourlyStepOutput:
 
     Attributes:
         state_end: End-of-hour prognostic `State3D` (cumulative `ddep` and `wdep` preserved).
-        aconc: Hourly-averaged gas mixing ratios, shape `(nz, ny, nx, n_spc)` `[ppmV]`.
+        aconc: Hourly-averaged gas mixing ratios, shape `(nz, ny, nx, n_spc)` `[ppmV]`,
+            using CMAQ's trapezoidal rule `(0.5*C_0 + C_1 + ... + C_{N-1} + 0.5*C_N) / N`
+            (also used for `nr_aconc` and `aero_aconc`).
         nr_aconc: Optional hourly-averaged `NR` gas mixing ratios, shape
             `(nz, ny, nx, n_nr)` `[ppmV]`.
         aero_aconc: Optional hourly-averaged 3D `AeroState`
@@ -3607,8 +3609,8 @@ def run_3d_hour(
     """Stream one hour (`n_steps` sync steps of `dt_sec`) without stacking history in VRAM.
 
     Each synchronization step is wrapped in `@jax.checkpoint` inside a
-    `jax.lax.scan` that accumulates running hourly averages (`aconc`,
-    `nr_aconc`, `aero_aconc`) and returns only the end-of-hour `State3D`,
+    `jax.lax.scan` that accumulates trapezoidal hourly averages (`aconc`,
+    `nr_aconc`, `aero_aconc`; CMAQ `driver.F` rule) and returns only the end-of-hour `State3D`,
     hourly-averaged `ACONC`, and hourly `DRYDEP` increments (`ddep_hour`,
     `nr_ddep_hour`, `aero_ddep_hour`).
 
@@ -3821,12 +3823,25 @@ def run_3d_hour(
         weights,
     )
 
+    # Trapezoidal hourly average over the N sync steps, as in CMAQ v6.0 driver.F
+    # (AGRID: start-of-hour C_0 plus 2*C_k per step, finalized as 0.5/N*(AGRID - C_N))
+    # and ELMO_PROC.F (same rule for AELMO):
+    #     ACONC = (0.5*C_0 + C_1 + ... + C_{N-1} + 0.5*C_N) / N.
+    # The scan sums end-of-step states C_1 + ... + C_N, so add 0.5*(C_0 - C_N).
     inv_n = jnp.asarray(1.0 / float(n_steps_int), dtype=state_init.conc.dtype)
-    aconc = conc_sum * inv_n
-    nr_aconc = nr_sum * inv_n if nr_sum is not None else None
+
+    def _trapezoid(acc_sum: jax.Array, c_start: jax.Array, c_end: jax.Array) -> jax.Array:
+        return (acc_sum + 0.5 * (c_start - c_end)) * inv_n
+
+    aconc = _trapezoid(conc_sum, state_init.conc, state_end.conc)
+    nr_aconc = (
+        _trapezoid(nr_sum, state_init.nr_conc, state_end.nr_conc)
+        if (nr_sum is not None and state_init.nr_conc is not None and state_end.nr_conc is not None)
+        else None
+    )
     aero_aconc = (
-        jax.tree_util.tree_map(lambda a: a * inv_n, aero_sum)
-        if aero_sum is not None
+        jax.tree_util.tree_map(_trapezoid, aero_sum, state_init.aero, state_end.aero)
+        if (aero_sum is not None and state_init.aero is not None and state_end.aero is not None)
         else None
     )
 

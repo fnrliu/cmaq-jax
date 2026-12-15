@@ -365,7 +365,7 @@ def test_volinorg_hoisted_batched_isorropia_parity_and_ad(aero_map):
 
 
 def test_run_3d_hour_matches_trajectory_and_saves_full_drydep(model: CB6r5Model, aero_map, tmp_path):
-    """`run_3d_hour` matches `run_3d_trajectory` (state_end, ACONC mean, hourly DRYDEP) & saves all DDEP."""
+    """`run_3d_hour` matches `run_3d_trajectory` (state_end, trapezoidal ACONC, hourly DRYDEP) & saves all DDEP."""
     state0, met0, grid = _make_small_3d_problem(model, aero_map, nz=3, ny=2, nx=2)
     met1 = dataclasses.replace(met0, temp=met0.temp + 2.0, emis=met0.emis * 1.4)
     n_steps = 3
@@ -406,9 +406,13 @@ def test_run_3d_hour_matches_trajectory_and_saves_full_drydep(model: CB6r5Model,
     )
 
     np.testing.assert_allclose(np.asarray(hr_out.state_end.conc), np.asarray(traj.conc[-1]), rtol=1.0e-13, atol=1.0e-15)
-    np.testing.assert_allclose(np.asarray(hr_out.aconc), np.asarray(jnp.mean(traj.conc[1:], axis=0)), rtol=1.0e-13, atol=1.0e-15)
-    np.testing.assert_allclose(np.asarray(hr_out.nr_aconc), np.asarray(jnp.mean(traj.nr_conc[1:], axis=0)), rtol=1.0e-13, atol=1.0e-15)
-    np.testing.assert_allclose(np.asarray(hr_out.aero_aconc.mass), np.asarray(jnp.mean(traj.aero.mass[1:], axis=0)), rtol=1.0e-13, atol=1.0e-15)
+    def _trapezoid(x):  # CMAQ driver.F: (0.5*C_0 + C_1 + ... + C_{N-1} + 0.5*C_N) / N, x[0] = state0
+        x = np.asarray(x)
+        return (0.5 * x[0] + x[1:-1].sum(axis=0) + 0.5 * x[-1]) / (x.shape[0] - 1)
+
+    np.testing.assert_allclose(np.asarray(hr_out.aconc), _trapezoid(traj.conc), rtol=1.0e-13, atol=1.0e-15)
+    np.testing.assert_allclose(np.asarray(hr_out.nr_aconc), _trapezoid(traj.nr_conc), rtol=1.0e-13, atol=1.0e-15)
+    np.testing.assert_allclose(np.asarray(hr_out.aero_aconc.mass), _trapezoid(traj.aero.mass), rtol=1.0e-13, atol=1.0e-15)
     np.testing.assert_allclose(np.asarray(hr_out.ddep_hour), np.asarray(traj.ddep[-1] - state0.ddep), rtol=1.0e-13, atol=1.0e-15)
     np.testing.assert_allclose(np.asarray(hr_out.nr_ddep_hour), np.asarray(traj.nr_ddep[-1] - state0.nr_ddep), rtol=1.0e-13, atol=1.0e-15)
     np.testing.assert_allclose(
@@ -972,3 +976,36 @@ def test_checkpointed_transport_and_vdiff_second_order_ad_vs_fd(model: CB6r5Mode
     fd_hvp_v = (gv_fn(c0 + eps * dc) - gv_fn(c0 - eps * dc)) / (2.0 * eps)
     assert bool(jnp.all(jnp.isfinite(hvp_v)))
     np.testing.assert_allclose(np.asarray(hvp_v), np.asarray(fd_hvp_v), rtol=1.0e-5, atol=1.0e-9)
+
+
+def test_run_3d_hour_aconc_uses_cmaq_trapezoidal_rule(model: CB6r5Model, aero_map, monkeypatch):
+    """Hourly averages follow CMAQ v6.0 driver.F / ELMO_PROC.F: (0.5*C_0 + C_1 + ... + C_{N-1} + 0.5*C_N) / N.
+
+    `step_3d` is replaced by a stub that adds a constant each sync step, so C_k = C_0 + k*d and the
+    trapezoidal average is exactly C_0 + d*N/2 (the old end-of-step mean would give C_0 + d*(N+1)/2).
+    """
+    import cmaq_jax.driver_3d as d3
+
+    state0, met0, grid = _make_small_3d_problem(model, aero_map, nz=2, ny=2, nx=2)
+    d_gas, d_nr, d_aero = 1.0e-3, 2.0e-3, 0.5
+
+    def _stub_step(rtab, ktab, st, met, grd, dt, **kwargs):
+        return dataclasses.replace(
+            st,
+            conc=st.conc + d_gas,
+            nr_conc=st.nr_conc + d_nr,
+            aero=jax.tree_util.tree_map(lambda a: a + d_aero, st.aero),
+        )
+
+    monkeypatch.setattr(d3, "step_3d", _stub_step)
+    n_steps = 4
+    hr = d3.run_3d_hour(
+        model.rtab, model.ktab, state0, met0, grid, met_end=None, n_steps=n_steps, dt_sec=300.0,
+        sparse_pattern=model.sparse_lu, aero_map=aero_map, enable_aero=True,
+    )
+    half = 0.5 * n_steps
+    np.testing.assert_allclose(np.asarray(hr.state_end.conc), np.asarray(state0.conc) + d_gas * n_steps, rtol=1e-13, atol=1e-15)
+    np.testing.assert_allclose(np.asarray(hr.aconc), np.asarray(state0.conc) + d_gas * half, rtol=1e-12, atol=1e-15)
+    np.testing.assert_allclose(np.asarray(hr.nr_aconc), np.asarray(state0.nr_conc) + d_nr * half, rtol=1e-12, atol=1e-15)
+    for got, a0 in zip(jax.tree_util.tree_leaves(hr.aero_aconc), jax.tree_util.tree_leaves(state0.aero)):
+        np.testing.assert_allclose(np.asarray(got), np.asarray(a0) + d_aero * half, rtol=1e-12, atol=1e-12)
