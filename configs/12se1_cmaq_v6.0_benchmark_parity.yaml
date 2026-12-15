@@ -89,7 +89,8 @@ run:
     online_aero_depv: true           # Online STAGE Emerson (2020) aerosol Vd
     abflux: true                     # CTM_ABFLUX=Y (if present in bundle)
     sfc_hono: true                   # CTM_SFC_HONO=Y (coupled surface 2 NO2 -> HONO + HNO3)
-    cmaq_iso_compat: true            # CMAQ v6.0 ISORROPIA II compatibility (forward M8 clamp + reverse CALCACT1)
+    isorropia_calcm8: cmaq            # ISORROPIA II sequential Na allocation in CALCM8, as in CMAQ v6.0 (exact = simultaneous)
+    isorropia_reverse_activity: cmaq  # CMAQ v6.0 coarse-mode reverse activity, incl. its ISRP4R bug (corrected = CALCACT4)
 
   # Advanced: hardware auto-chunking & solver budgets (leave at auto unless tuning manually)
   advanced:
@@ -137,7 +138,8 @@ verify:
   start_hour: 16
   hours: 2
   sfc_hono: true
-  cmaq_iso_compat: true
+  isorropia_calcm8: cmaq            # ISORROPIA II sequential Na allocation in CALCM8, as in CMAQ v6.0 (exact = simultaneous)
+  isorropia_reverse_activity: cmaq  # CMAQ v6.0 coarse-mode reverse activity, incl. its ISRP4R bug (corrected = CALCACT4)
   objective: o3_pm25                 # o3 | pm25 | o3_pm25
   ctrl_species: ["NO", "NO2", "SO2", "NH3"]
   fd_eps: 1.0e-4

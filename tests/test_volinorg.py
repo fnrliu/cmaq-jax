@@ -1662,3 +1662,56 @@ def test_reuse_forward_dir_ignores_volinorg_stop_grad_coarse_rev_mismatch(tmp_pa
 
 
 
+
+
+def test_isorropia_compat_split_resolution_and_routing(aero_table, monkeypatch):
+    """`isorropia_calcm8` drives the forward (fine) solver; `isorropia_reverse_activity` drives the reverse (coarse) one."""
+    import cmaq_jax.volinorg as vo
+    from cmaq_jax.isorropia import IsorropiaCompat, as_isorropia_compat, resolve_isorropia_compat
+
+    # Resolution: specific keys win; the legacy umbrella fills unset keys; a bool sets both.
+    assert resolve_isorropia_compat() == IsorropiaCompat(True, True)
+    assert resolve_isorropia_compat(cmaq_iso_compat=False) == IsorropiaCompat(False, False)
+    assert resolve_isorropia_compat(cmaq_iso_compat=False, isorropia_calcm8="cmaq") == IsorropiaCompat(True, False)
+    assert resolve_isorropia_compat(isorropia_reverse_activity="corrected") == IsorropiaCompat(True, False)
+    assert resolve_isorropia_compat(isorropia_calcm8="EXACT") == IsorropiaCompat(False, True)
+    with pytest.raises(ValueError, match="isorropia_calcm8"):
+        resolve_isorropia_compat(isorropia_calcm8="smooth")
+    with pytest.raises(ValueError, match="isorropia_reverse_activity"):
+        resolve_isorropia_compat(isorropia_reverse_activity="exact")
+    assert as_isorropia_compat(True) == IsorropiaCompat(True, True)
+    assert as_isorropia_compat(False) == IsorropiaCompat(False, False)
+
+    # Routing: record the flag each ISORROPIA call receives while volinorg_step traces.
+    seen: dict[str, list] = {"fwd": [], "rev": []}
+    orig_fwd, orig_rev = vo.isorropia_forward, vo._isorropia_reverse_with_x
+
+    def _fwd(*args, cmaq_iso_compat, **kwargs):
+        seen["fwd"].append(cmaq_iso_compat)
+        return orig_fwd(*args, cmaq_iso_compat=cmaq_iso_compat, **kwargs)
+
+    def _rev(*args, cmaq_iso_compat, **kwargs):
+        seen["rev"].append(cmaq_iso_compat)
+        return orig_rev(*args, cmaq_iso_compat=cmaq_iso_compat, **kwargs)
+
+    monkeypatch.setattr(vo, "isorropia_forward", _fwd)
+    monkeypatch.setattr(vo, "_isorropia_reverse_with_x", _rev)
+    case = _build_regime_cases(aero_table)[0]  # sulfate-poor haze with an active coarse mode
+
+    def _run(flags):
+        seen["fwd"].clear()
+        seen["rev"].clear()
+        return vo.volinorg_step(
+            aero_table, case.state, case.gas, jnp.asarray(case.temp), jnp.asarray(case.pres),
+            jnp.asarray(case.rh), case.dt, case.so4rate, minchk=True, cmaq_iso_compat=flags,
+        )
+
+    for flags in (IsorropiaCompat(calcm8=True, reverse_activity=False), IsorropiaCompat(calcm8=False, reverse_activity=True)):
+        _run(flags)
+        assert seen["fwd"] and all(v is flags.calcm8 for v in seen["fwd"]), seen
+        assert seen["rev"] and all(v is flags.reverse_activity for v in seen["rev"]), seen
+
+    # A plain bool still means "both", and gives the same result as the explicit pair.
+    res_bool = _run(True)
+    res_pair = _run(IsorropiaCompat(True, True))
+    np.testing.assert_array_equal(np.asarray(res_bool.aero.mass), np.asarray(res_pair.aero.mass))

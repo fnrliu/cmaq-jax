@@ -62,7 +62,9 @@ from .getpar import AeroModalParams, getpar, sanitize_aero_mass
 from .isorropia import (
     IDX_CL,
     IDX_NA,
+    IsorropiaCompat,
     _isorropia_reverse_with_x,
+    as_isorropia_compat,
     calc_zsr_water,
     isorropia_forward,
     isorropia_reverse,
@@ -1509,7 +1511,7 @@ def _volinorg_single(
     n_substeps: int,
     minchk: bool,
     gas_mw: tuple[float, float, float, float],
-    cmaq_iso_compat: bool = True,
+    cmaq_iso_compat: bool | IsorropiaCompat = True,
     stop_grad_coarse_rev: bool = False,
 ) -> VolInorgResult:
     """Single-cell CMAQ v6.0 Hybrid ``VOLINORG`` step (float64, branchless)."""
@@ -1534,7 +1536,7 @@ def _volinorg_single(
             rhi_safe,
             t_safe,
             include_undissociated_aq=False,
-            cmaq_iso_compat=cmaq_iso_compat,
+            cmaq_iso_compat=as_isorropia_compat(cmaq_iso_compat).reverse_activity,
             x_hint=None if x_hint is None else jax.lax.stop_gradient(x_hint),
         )
         carry_next = _volinorg_coarse_post_single(
@@ -1566,7 +1568,9 @@ def _volinorg_single(
 
             carry_fin, _ = jax.lax.fori_loop(1, n_substeps, _coarse_warm_body, (carry_1, x_rev_0))
     wi_fine, rhi, t_safe = _volinorg_fine_prep_single(table, carry_fin, ctx, gas_mw=gas_mw)
-    iso_fwd = isorropia_forward(wi_fine, rhi, t_safe, cmaq_iso_compat=cmaq_iso_compat)
+    iso_fwd = isorropia_forward(
+        wi_fine, rhi, t_safe, cmaq_iso_compat=as_isorropia_compat(cmaq_iso_compat).calcm8
+    )
     return _volinorg_fine_post_single(
         table,
         carry_fin,
@@ -1601,7 +1605,7 @@ def volinorg_step(
         MW_HNO3_DEFAULT,
         MW_HCL_DEFAULT,
     ),
-    cmaq_iso_compat: bool = True,
+    cmaq_iso_compat: bool | IsorropiaCompat = True,
     stop_grad_coarse_rev: bool = False,
 ) -> VolInorgResult:
     """Advance inorganic gas-aerosol mass transfer (CMAQ v6.0 Hybrid ``VOLINORG``).
@@ -1694,7 +1698,7 @@ def volinorg_step(
         n_substeps=int(n_substeps),
         minchk=bool(minchk),
         gas_mw=gas_mw,
-        cmaq_iso_compat=bool(cmaq_iso_compat),
+        cmaq_iso_compat=as_isorropia_compat(cmaq_iso_compat),
         stop_grad_coarse_rev=bool(stop_grad_coarse_rev),
     )
 
@@ -1751,7 +1755,7 @@ def volinorg_step(
         n_substeps=int(n_substeps),
         minchk=bool(minchk),
         gas_mw=gas_mw,
-        cmaq_iso_compat=bool(cmaq_iso_compat),
+        cmaq_iso_compat=as_isorropia_compat(cmaq_iso_compat),
         stop_grad_coarse_rev=bool(stop_grad_coarse_rev),
     )
     return jax.tree_util.tree_map(
@@ -1784,7 +1788,7 @@ def _volinorg_batch(
     n_substeps: int,
     minchk: bool,
     gas_mw: tuple[float, float, float, float],
-    cmaq_iso_compat: bool = True,
+    cmaq_iso_compat: bool | IsorropiaCompat = True,
     stop_grad_coarse_rev: bool = False,
 ) -> VolInorgResult:
     """JIT-compiled flat-batched ``VOLINORG`` with hoisted batched ISORROPIA II.
@@ -1850,7 +1854,7 @@ def _volinorg_batch(
             rhi_safe_b,
             t_safe_b,
             include_undissociated_aq=False,
-            cmaq_iso_compat=cmaq_iso_compat,
+            cmaq_iso_compat=as_isorropia_compat(cmaq_iso_compat).reverse_activity,
             x_hint=None if x_hint_b is None else jax.lax.stop_gradient(x_hint_b),
         )
         carry_next_b = jax.vmap(coarse_post_fn)(
@@ -1890,7 +1894,7 @@ def _volinorg_batch(
 
     # Hoisted batched Forward ISORROPIA II (dispatches to _packed_rescue_batch)
     iso_fwd_b = isorropia_forward(
-        wi_fine_b, rhi_b, t_safe_b, cmaq_iso_compat=cmaq_iso_compat
+        wi_fine_b, rhi_b, t_safe_b, cmaq_iso_compat=as_isorropia_compat(cmaq_iso_compat).calcm8
     )
 
     fine_post_fn = partial(_volinorg_fine_post_single, table, minchk=minchk, gas_mw=gas_mw)
@@ -1918,7 +1922,7 @@ def volinorg_3d_step(
         MW_HNO3_DEFAULT,
         MW_HCL_DEFAULT,
     ),
-    cmaq_iso_compat: bool = True,
+    cmaq_iso_compat: bool | IsorropiaCompat = True,
     stop_grad_coarse_rev: bool = False,
 ) -> VolInorgResult:
     """JIT-compiled 3D ``(nz, ny, nx)`` ``VOLINORG`` inorganic mass-transfer step.

@@ -24,7 +24,8 @@ run:
   steps_per_hour: 12
 
   physics:
-    cmaq_iso_compat: true
+    isorropia_calcm8: cmaq            # ISORROPIA II sequential Na allocation in CALCM8, as in CMAQ v6.0 (exact = simultaneous)
+    isorropia_reverse_activity: cmaq  # CMAQ v6.0 coarse-mode reverse activity, incl. its ISRP4R bug (corrected = CALCACT4)
     sfc_hono: true                   # Match 48h 12SE1 benchmark parity physics
 
   # Receptor & control specification

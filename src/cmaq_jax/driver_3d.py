@@ -82,6 +82,7 @@ from .cldproc import (
 )
 from .grav_setl import grav_setl_3d_step
 from .hadv import HadvBcon, hadv_coupled_step
+from .isorropia import IsorropiaCompat
 from .hdiff import (
     BoundaryCondition,
     compute_hdiff_coeffs,
@@ -2061,7 +2062,7 @@ def _chem_and_aero_block(
     aero_coag_moments: int,
     aero_do_modemerge: bool,
     aero_minchk: bool,
-    cmaq_iso_compat: bool = True,
+    cmaq_iso_compat: bool | IsorropiaCompat = True,
     volinorg_stop_grad_coarse_rev: bool = False,
     pvo3_active: bool = False,
     phot_cloud_optics_active: bool = False,
@@ -2582,7 +2583,7 @@ def step_3d(
     aero_coag_moments: int = 2,
     aero_do_modemerge: bool = True,
     aero_minchk: bool = True,
-    cmaq_iso_compat: bool = True,
+    cmaq_iso_compat: bool | IsorropiaCompat = True,
     volinorg_stop_grad_coarse_rev: bool = False,
     phot_table: PhotTable | None = None,
     optics_table: OpticsTable | None = None,
@@ -3021,7 +3022,7 @@ def run_3d_trajectory(
     aero_coag_moments: int = 2,
     aero_do_modemerge: bool = True,
     aero_minchk: bool = True,
-    cmaq_iso_compat: bool = True,
+    cmaq_iso_compat: bool | IsorropiaCompat = True,
     volinorg_stop_grad_coarse_rev: bool = False,
     phot_table: PhotTable | None = None,
     optics_table: OpticsTable | None = None,
@@ -3631,7 +3632,7 @@ def run_3d_hour(
     aero_coag_moments: int = 2,
     aero_do_modemerge: bool = True,
     aero_minchk: bool = True,
-    cmaq_iso_compat: bool = True,
+    cmaq_iso_compat: bool | IsorropiaCompat = True,
     volinorg_stop_grad_coarse_rev: bool = False,
     phot_table: PhotTable | None = None,
     optics_table: OpticsTable | None = None,

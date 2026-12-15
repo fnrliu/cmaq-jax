@@ -41,6 +41,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from cmaq_jax.aero import build_aero_mech_map, compute_pm25
+from cmaq_jax.isorropia import resolve_isorropia_compat
 from cmaq_jax.aq_data import build_aq_data_table
 from cmaq_jax.box import CB6r5Model
 from cmaq_jax.config import (
@@ -240,8 +241,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help=(
-            "Enable CMAQ v6.0 ISORROPIA II compatibility mode (default: True; matches "
+            "Legacy umbrella for both ISORROPIA switches below (isorropia_calcm8 and isorropia_reverse_activity); each specific key takes precedence when set. Enable CMAQ v6.0 ISORROPIA II compatibility mode (default: True; matches "
             "forward M8 clamp and reverse sulfate-poor CALCACT1)."
+        ),
+    )
+    p.add_argument(
+        "--isorropia-calcm8",
+        type=str,
+        choices=("cmaq", "exact"),
+        default=None,
+        help=(
+            "Forward ISORROPIA II CALCM8 sodium allocation: 'cmaq' (sequential NaNO3-then-NaCl allocation "
+            "of ISORROPIA II as in CMAQ v6.0) or 'exact' (simultaneous equilibrium). Default: follows "
+            "cmaq_iso_compat (True -> 'cmaq')."
+        ),
+    )
+    p.add_argument(
+        "--isorropia-reverse-activity",
+        type=str,
+        choices=("cmaq", "corrected"),
+        default=None,
+        help=(
+            "Reverse-mode (coarse) ISORROPIA activity coefficients: 'cmaq' (reproduces CMAQ v6.0 ISRP4R, "
+            "where sulfate-poor branches never copy W and fall back to CALCACT1 with GAMA=0.1) or "
+            "'corrected' (CALCACT4 in all regimes). Default: follows cmaq_iso_compat (True -> 'cmaq')."
         ),
     )
     p.add_argument(
@@ -368,6 +391,14 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
 
     nz, ny, nx, _ = state0.conc.shape
     n_cells = nz * ny * nx
+    iso_compat = resolve_isorropia_compat(
+        cmaq_iso_compat=args.cmaq_iso_compat,
+        isorropia_calcm8=args.isorropia_calcm8,
+        isorropia_reverse_activity=args.isorropia_reverse_activity,
+    )
+    iso_calcm8_label = "cmaq" if iso_compat.calcm8 else "exact"
+    iso_rev_label = "cmaq" if iso_compat.reverse_activity else "corrected"
+
     chunk_profile = resolve_auto_chunk_profile(
         nz=nz,
         ny=ny,
@@ -534,7 +565,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                 aero_chunk_z=aero_chunk,
                 aero_checkpoint_chunks=ckpt_chunks,
                 volinorg_n_substeps=args.volinorg_n_substeps,
-                cmaq_iso_compat=args.cmaq_iso_compat,
+                cmaq_iso_compat=iso_compat,
                 volinorg_stop_grad_coarse_rev=stop_grad_coarse_rev,
                 enable_grav_setl=grav_setl_enabled,
                 grav_setl_max_substeps=args.grav_setl_max_substeps,
@@ -909,7 +940,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "abflux_enabled": abflux_enabled,
         "pvo3_enabled": pvo3_enabled,
         "sfc_hono_enabled": sfc_hono_enabled,
-        "cmaq_iso_compat": bool(args.cmaq_iso_compat),
+        "isorropia_calcm8": iso_calcm8_label,
+        "isorropia_reverse_activity": iso_rev_label,
         "volinorg_stop_grad_coarse_rev": bool(volinorg_stop_grad_coarse_rev),
         "fd_eps": eps,
         "smooth_ph_check": smooth_ph_check,

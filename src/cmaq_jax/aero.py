@@ -67,6 +67,7 @@ from .soa import (
     load_soa_table,
     soa_step,
 )
+from .isorropia import IsorropiaCompat
 from .vdiff import air_density_kg_m3
 from .volinorg import (
     AERO_DYN_TSTEP,
@@ -638,7 +639,7 @@ def aero_step(
         MW_HNO3_DEFAULT,
         MW_HCL_DEFAULT,
     ),
-    cmaq_iso_compat: bool = True,
+    cmaq_iso_compat: bool | IsorropiaCompat = True,
     volinorg_stop_grad_coarse_rev: bool = False,
 ) -> AeroStepResult:
     """Advance full CMAQ v6.0 ``AEROPROC`` over a single cell or arbitrary batch ``(*batch,)``.
@@ -1035,7 +1036,7 @@ def aero_3d_step(
     coag_moments: int = 2,
     do_modemerge: bool = True,
     minchk: bool = True,
-    cmaq_iso_compat: bool = True,
+    cmaq_iso_compat: bool | IsorropiaCompat = True,
     volinorg_stop_grad_coarse_rev: bool = False,
 ) -> tuple[jax.Array, jax.Array | None, AeroState]:
     """Advance full 3D CMAQ v6.0 ``AERO_DRIVER`` over a ``(nz, ny, nx)`` domain.

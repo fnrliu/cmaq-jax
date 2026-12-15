@@ -42,6 +42,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -1106,6 +1107,64 @@ def _calc_log_gama_and_ionic_single(
     )
     log10_gama = _safe_clip(log10_gama, LOG10_GAMA_MIN, LOG10_GAMA_MAX)
     return log10_gama * LN10, ionic
+
+
+class IsorropiaCompat(NamedTuple):
+    """Which CMAQ v6.0 ISORROPIA II behaviours to reproduce, set separately.
+
+    Attributes:
+        calcm8: Forward mode. ``True`` reproduces ISORROPIA II's sequential sodium
+            allocation in ``CALCM8`` (NaNO3 first, then NaCl, with clamping), as in
+            CMAQ v6.0 and GEOS-Chem's ISORROPIA II. This is a design choice of
+            ISORROPIA II, not a bug. ``False`` solves the simultaneous equilibrium.
+        reverse_activity: Reverse mode (coarse particles). ``True`` reproduces CMAQ
+            v6.0 ``ISRP4R``: in the sulfate-poor branches (``CALCV7``/``CALCU8``/
+            ``CALCW13``) ``W`` is never copied from ``WAER``, so ``CALCACT`` falls back
+            to ``CALCACT1`` and ``GAMA(5,10,11)`` stay at ``0.1``. This is a bug in the
+            reverse mode; it suppresses equilibrium HNO3 and HCl by roughly 100x in
+            sulfate-poor coarse particles. ``False`` uses ``CALCACT4`` in all regimes.
+    """
+
+    calcm8: bool = True
+    reverse_activity: bool = True
+
+
+def as_isorropia_compat(flag: "bool | IsorropiaCompat") -> IsorropiaCompat:
+    """Return an :class:`IsorropiaCompat`; a plain ``bool`` sets both behaviours."""
+    if isinstance(flag, IsorropiaCompat):
+        return flag
+    b = bool(flag)
+    return IsorropiaCompat(calcm8=b, reverse_activity=b)
+
+
+def resolve_isorropia_compat(
+    *,
+    cmaq_iso_compat: bool | None = True,
+    isorropia_calcm8: str | None = None,
+    isorropia_reverse_activity: str | None = None,
+) -> IsorropiaCompat:
+    """Resolve run-config keys to an :class:`IsorropiaCompat`.
+
+    ``isorropia_calcm8`` (``"cmaq"`` | ``"exact"``) and ``isorropia_reverse_activity``
+    (``"cmaq"`` | ``"corrected"``) take precedence when set; otherwise each falls back to
+    the legacy umbrella ``cmaq_iso_compat`` (``True`` -> ``"cmaq"``).
+    """
+    base = True if cmaq_iso_compat is None else bool(cmaq_iso_compat)
+
+    def _pick(val: str | None, name: str, alt: str) -> bool:
+        if val is None:
+            return base
+        v = str(val).strip().lower()
+        if v == "cmaq":
+            return True
+        if v == alt:
+            return False
+        raise ValueError(f"{name} must be 'cmaq' or '{alt}', got {val!r}.")
+
+    return IsorropiaCompat(
+        calcm8=_pick(isorropia_calcm8, "isorropia_calcm8", "exact"),
+        reverse_activity=_pick(isorropia_reverse_activity, "isorropia_reverse_activity", "corrected"),
+    )
 
 
 def _rev_is_so4_poor(waer: jax.Array) -> jax.Array:
