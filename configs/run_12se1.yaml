@@ -36,7 +36,7 @@ restart:
 physics:
   aero: true                       # AERO7 modal aerosols + ISORROPIA II + ORGAER
   grav_setl: true                  # CTM_GRAV_SETL=Y
-  pvo3: true                       # CTM_PVO3=Y (if present in bundle)
+  pvo3: false                      # CTM_PVO3=N, as in the EPA run scripts (true = PV O3 scaling, if the bundle has PV)
   cldproc: true                    # ACM_AE7 resolved + convective clouds & AQCHEM
   phot_cloud_optics: true          # PHOT QR/QS/QG cloud optics + CAL_CFRAC_3D
   phot_acm_cloud: true             # USE_ACM_CLOUD=Y (2-pass subgrid convective attenuation)

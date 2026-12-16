@@ -1095,7 +1095,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--vdiff-max-substeps", type=int, default=64, help="Bounded ACM2 VDIFF substep budget (default: 64).")
     p.add_argument("--hadv-max-substeps", type=int, default=16, help="Bounded HADV substep budget (default: 16).")
-    p.add_argument("--hadv-cfl", type=float, default=0.75, help="Courant limit for adaptive HADV substeps (CMAQ CTM_ADV_CFL). Default 0.75 is CMAQ v6.0's code default; the EPA 12SE1 benchmark run script sets 0.95.")
+    p.add_argument("--hadv-cfl", type=float, default=0.95, help="Courant limit for adaptive HADV substeps (CMAQ CTM_ADV_CFL). Default 0.95 as in the EPA CMAQ v6.0 run scripts (CMAQ's code default is 0.75).")
     p.add_argument("--hdiff-max-substeps", type=int, default=32, help="Bounded HDIFF substep budget (default: 32).")
     p.add_argument("--grav-setl-max-substeps", type=int, default=11, help="Bounded GRAV_SETL CFL substep budget (default: 11).")
     p.add_argument("--vdiff-n-substeps", type=int, default=None, help="Optional fixed static VDIFF substep count for jump-free AD.")
@@ -1105,7 +1105,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--volinorg-n-substeps", type=int, default=None, help="Optional fixed static VOLINORG substep count.")
     p.add_argument("--disable-aero", action="store_true", help="Run gas-phase + inline photolysis only (disable AERO7).")
     p.add_argument("--disable-grav-setl", action="store_true", help="Disable aerosol gravitational settling (CTM_GRAV_SETL).")
-    p.add_argument("--disable-pvo3", action="store_true", help="Disable upper-tropospheric PV O3 scaling even when bundle contains PV.")
+    p.add_argument("--disable-pvo3", action="store_true", default=True, help="Upper-tropospheric PV O3 scaling is off by default, as in the EPA CMAQ v6.0 run scripts (CTM_PVO3 N); set `pvo3: true` to use it when the bundle contains PV.")
     p.add_argument("--disable-cldproc", action="store_true", help="Disable inline ACM_AE7 cloud dynamics and wet scavenging.")
     p.add_argument(
         "--disable-phot-cloud-optics",
@@ -1138,8 +1138,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--enable-sfc-hono",
-        action="store_true",
-        help="Enable CMAQ v6.0 CTM_SFC_HONO coupled surface heterogeneous 2 NO2 -> HONO + HNO3 reaction in VDIFF (default: False).",
+        type=parse_bool_or_auto,
+        default="auto",
+        help=(
+            "CMAQ v6.0 CTM_SFC_HONO coupled surface heterogeneous 2 NO2 -> HONO + HNO3 reaction in VDIFF. "
+            "'auto' (default) turns it on, as in the EPA run scripts, whenever the bundle has PURB and LAI and "
+            "the mechanism has HONO and HNO3 (every MCIP-derived bundle does), and prints a note if not; "
+            "true requires those inputs; false turns it off (CMAQ's code default)."
+        ),
     )
     p.add_argument(
         "--objective",
@@ -1616,7 +1622,21 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         and (met_peek.pvo3_lat is not None)
         and (met_peek.pvo3_gc is not None)
     )
-    sfc_hono_enabled = bool(args.enable_sfc_hono)
+    if args.enable_sfc_hono == "auto":
+        # EPA run scripts set CTM_SFC_HONO Y; on whenever the inputs exist (all MCIP-derived bundles).
+        sfc_hono_enabled = (
+            hono_idx is not None
+            and hno3_idx is not None
+            and grid.purb is not None
+            and (met_peek.lai is not None or met_peek.stage_aero_met is not None)
+        )
+        if not sfc_hono_enabled:
+            print(
+                "NOTE: sfc_hono=auto -> off: the bundle lacks PURB or LAI, or the mechanism lacks HONO/HNO3. "
+                "The EPA run scripts use CTM_SFC_HONO=Y; re-preprocess with PURB and LAI to match."
+            )
+    else:
+        sfc_hono_enabled = bool(args.enable_sfc_hono)
     if sfc_hono_enabled:
         if hono_idx is None or hno3_idx is None:
             raise ValueError(

@@ -103,7 +103,8 @@ for step in "${STEPS[@]}"; do
         --cache-dir "${CACHE_DIR}" \
         --enable-sfc-hono \
         --aqchem-smooth-ph \
-        --hadv-cfl 0.95
+        --hadv-cfl 0.95 \
+        --no-pvo3
       python runs/h200/tools/check_adjoint_fd.py "${OUT_ROOT}" | tee "${LOGS}/03_adjoint_fd_check.log"
       ;;
     4)
@@ -117,7 +118,8 @@ for step in "${STEPS[@]}"; do
         --cache-dir "${CACHE_DIR}" \
         --enable-sfc-hono \
         --aqchem-smooth-ph \
-        --hadv-cfl 0.95
+        --hadv-cfl 0.95 \
+        --no-pvo3
       ;;
     5)
       need "${OUT_ROOT}/02_ros3_forward_48h/restart_hour_0015.npz" 2

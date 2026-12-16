@@ -56,7 +56,7 @@ emissions:
   ltng: true                       # CTM_LTNG_NO=Y (lightning NO)
   wbdust: true                     # CTM_WB_DUST=Y (windblown dust)
   brown_veg: true                  # CTM_BROWN_VEG=Y (PV/NPV scaling in WBDUST)
-  pvo3: true                       # CTM_PVO3=Y (upper-tropospheric PV O3 scaling)
+  pvo3: false                      # Pack PV for CTM_PVO3 (EPA run scripts use N; set true only if you will run with pvo3: true)
   cldproc: true                    # Pack CloudMet3D fields for inline CLDPROC & PHOT_CLD
 
 # -----------------------------------------------------------------------------

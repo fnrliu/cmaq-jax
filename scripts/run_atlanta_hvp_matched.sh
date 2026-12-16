@@ -46,6 +46,7 @@ restart:
   restart_hours: [15]
 physics:
   sfc_hono: true
+  pvo3: false
 advanced:
   hadv_cfl: 0.95
   chem_chunk_size: auto
@@ -75,6 +76,7 @@ restart:
   resume_from: ${RESTART_H15}
 physics:
   sfc_hono: true
+  pvo3: false
   aqchem_smooth_ph: auto
   volinorg_stop_grad_coarse_rev: auto
 sensitivity:
@@ -107,4 +109,5 @@ python scripts/verify_hvp_bruteforce_sweep.py \
   --cache-dir "${CACHE_DIR}" \
   --enable-sfc-hono \
   --aqchem-smooth-ph \
-  --hadv-cfl 0.95
+  --hadv-cfl 0.95 \
+  --no-pvo3

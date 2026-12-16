@@ -15,6 +15,7 @@ run:
   steps_per_hour: 12
   physics:
     sfc_hono: true
+    pvo3: false                    # CTM_PVO3=N, as in the EPA 12SE1 run script
     isorropia_reverse_bugfix: false
   sensitivity:
     objective: o3

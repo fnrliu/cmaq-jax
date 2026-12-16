@@ -144,7 +144,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--atol", type=float, default=_ros3_def.atol, help="ROS3 absolute tolerance.")
     p.add_argument("--ros3-dt-min", type=float, default=_ros3_def.dt_min, help="ROS3 minimum substep [min].")
     p.add_argument("--ros3-max-steps", type=int, default=_ros3_def.max_steps, help="ROS3 max steps.")
-    p.add_argument("--hadv-cfl", type=float, default=0.75, help="Courant limit for adaptive HADV substeps (CMAQ CTM_ADV_CFL; must match the HVP run).")
+    p.add_argument("--hadv-cfl", type=float, default=0.95, help="Courant limit for adaptive HADV substeps (CMAQ CTM_ADV_CFL; must match the HVP run; default 0.95 as in the EPA run scripts).")
+    p.add_argument("--pvo3", action=argparse.BooleanOptionalAction, default=False, help="Upper-tropospheric PV O3 scaling (CTM_PVO3); off by default as in the EPA run scripts. Must match the HVP/adjoint run.")
     p.add_argument("--chem-chunk-size", type=int, default=4096, help="Chemistry chunk size (default: 4096 for L4).")
     p.add_argument("--aero-chunk-z", type=int, default=3, help="Aerosol vertical chunk size (default: 3).")
     p.add_argument("--phot-chunk-y", type=int, default=16, help="Photolysis y chunk size (default: 16).")
@@ -259,7 +260,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         and (met_peek.stage_bidi_met is not None)
     )
     pvo3_enabled = (
-        (met_peek.pv is not None)
+        bool(args.pvo3)
+        and (met_peek.pv is not None)
         and (met_peek.pvo3_lat is not None)
         and (met_peek.pvo3_gc is not None)
     )
@@ -479,6 +481,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
                 "isorropia_reverse_bugfix": bool(args.isorropia_reverse_bugfix),
                 "enable_sfc_hono": bool(sfc_hono_enabled),
                 "hadv_cfl": float(args.hadv_cfl),
+                "enable_pvo3": bool(pvo3_enabled),
             },
             "hvp_ref": hvp_ref,
             "scenarios": results,

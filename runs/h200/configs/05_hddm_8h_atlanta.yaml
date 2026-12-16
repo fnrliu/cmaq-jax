@@ -15,6 +15,7 @@ run:
     resume_from: ${OUT_ROOT}/02_ros3_forward_48h/restart_hour_0015.npz
   physics:
     sfc_hono: true
+    pvo3: false                    # CTM_PVO3=N, as in the EPA 12SE1 run script
     isorropia_reverse_bugfix: false
   sensitivity:
     objective: o3

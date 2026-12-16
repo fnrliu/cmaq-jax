@@ -1,0 +1,20 @@
+# =============================================================================
+# CMAQ-JAX minimal run configuration (12SE1)
+# =============================================================================
+# Usage:
+#   XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py configs/minimal_12se1.yaml
+#
+# Everything not listed here uses defaults that match the EPA CMAQ v6.0 run scripts
+# (run_cctm_Bench_2022_12SE1.csh): CTM_SFC_HONO=Y (whenever the bundle has PURB/LAI),
+# CTM_ABFLUX=Y, CTM_GRAV_SETL=Y,
+# CTM_PVO3=N, CTM_ADV_CFL=0.95, 300 s synchronization step, ROS3 gas chemistry,
+# ISORROPIA as in CMAQ (CALCM8, reverse-mode bug reproduced), GPU chunking auto-tuned.
+#
+# For every option (process switches, restarts, solver settings, guardrails),
+# see configs/run_12se1.yaml.
+# =============================================================================
+bundle_dir: ./data/bundle_12se1_48h
+output_dir: ./outputs/fwd_48h
+cache_dir: ./outputs/xla_cache
+precision: fp64                    # fp64 | mixed (recommended for 24 GB GPUs)
+hours: 48

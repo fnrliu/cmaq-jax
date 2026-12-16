@@ -8,6 +8,7 @@ verify:
   start_hour: 16
   hours: 2
   sfc_hono: true
+  pvo3: false                      # CTM_PVO3=N, as in the EPA 12SE1 run script
   isorropia_reverse_bugfix: false
   objective: o3_pm25
   ctrl_species: ["NO", "NO2", "SO2", "NH3"]

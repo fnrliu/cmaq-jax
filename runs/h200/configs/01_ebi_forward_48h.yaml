@@ -16,6 +16,7 @@ run:
     restart_hours: [24, 48]
   physics:
     sfc_hono: true
+    pvo3: false                    # CTM_PVO3=N, as in the EPA 12SE1 run script
     isorropia_reverse_bugfix: false
   advanced:
     hadv_cfl: 0.95                 # CMAQ CTM_ADV_CFL in the EPA 12SE1 run script

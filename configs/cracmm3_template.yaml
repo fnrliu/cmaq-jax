@@ -39,7 +39,7 @@ preprocess:
     ltng: true
     wbdust: true                     # Maps dust POA -> AROCN2OXY2 / AROCN2OXY8
     brown_veg: true
-    pvo3: true
+    pvo3: false                      # CTM_PVO3=N, as in the EPA run scripts (true = PV O3 scaling, if the bundle has PV)
     cldproc: true
 
   advanced:
@@ -61,13 +61,13 @@ run:
   physics:
     aero: true
     grav_setl: true
-    pvo3: true
+    pvo3: false                      # CTM_PVO3=N, as in the EPA run scripts (true = PV O3 scaling, if the bundle has PV)
     cldproc: true
     phot_cloud_optics: true
     phot_acm_cloud: true
     online_aero_depv: true
     abflux: true
-    sfc_hono: false
+    sfc_hono: true                   # CTM_SFC_HONO=Y, as in the EPA CRACMM3 run script (needs LAI in the bundle)
     isorropia_reverse_bugfix: false   # true = fix CMAQ v6.0's coarse-mode ISORROPIA reverse bug; false reproduces CMAQ
 
   advanced:
@@ -101,7 +101,7 @@ verify:
   output_dir: ./outputs/verify_ad_cracmm3
   start_hour: 16
   hours: 2
-  sfc_hono: false
+  sfc_hono: true                   # CTM_SFC_HONO=Y, as in the EPA CRACMM3 run script
   objective: o3_pm25
   ctrl_species: ["NO", "NO2", "SO2", "NH3"]
   fd_eps: 1.0e-4

@@ -54,7 +54,7 @@ preprocess:
     ltng: true                       # CTM_LTNG_NO=Y (lightning NO)
     wbdust: true                     # CTM_WB_DUST=Y (windblown dust)
     brown_veg: true                  # CTM_BROWN_VEG=Y (PV/NPV scaling in WBDUST)
-    pvo3: true                       # CTM_PVO3=Y (upper-tropospheric PV O3 scaling)
+    pvo3: false                      # CTM_PVO3=N, as in the EPA run scripts (true = PV O3 scaling, if the bundle has PV)
     cldproc: true                    # Pack CloudMet3D fields for inline CLDPROC & PHOT_CLD
 
   advanced:
@@ -82,7 +82,7 @@ run:
   physics:
     aero: true                       # AERO7 modal aerosols + ISORROPIA II + ORGAER
     grav_setl: true                  # CTM_GRAV_SETL=Y
-    pvo3: true                       # CTM_PVO3=Y (if present in bundle)
+    pvo3: false                      # CTM_PVO3=N, as in the EPA run scripts (true = PV O3 scaling, if the bundle has PV)
     cldproc: true                    # ACM_AE7 resolved + convective clouds & AQCHEM
     phot_cloud_optics: true          # PHOT QR/QS/QG cloud optics + CAL_CFRAC_3D
     phot_acm_cloud: true             # USE_ACM_CLOUD=Y (2-pass subgrid convective attenuation)

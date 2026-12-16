@@ -47,7 +47,7 @@ def test_bundled_parity_yaml_valid_for_all_four_scripts():
     assert pre_args.online_aero_depv is True
     assert pre_args.enable_abflux is True
     assert pre_args.enable_wbdust is True
-    assert pre_args.enable_pvo3 is True
+    assert pre_args.enable_pvo3 is False  # CTM_PVO3=N, as in the EPA 12SE1 run script
     assert pre_args.dates == "2022-07-01,2022-07-02"
 
     run_args = parse_args_with_config(
@@ -60,6 +60,8 @@ def test_bundled_parity_yaml_valid_for_all_four_scripts():
     assert run_args.hours == 48
     assert run_args.enable_sfc_hono is True
     assert run_args.isorropia_reverse_bugfix is False
+    assert run_args.disable_pvo3 is True  # PVO3 off, as in the EPA run script
+    assert run_args.hadv_cfl == 0.95
     assert run_args.chem_chunk_size == "auto"
     assert run_args.aero_chunk_z == "auto"
     assert run_args.checkpoint_chunks == "auto"
@@ -638,3 +640,35 @@ def test_removed_cmaq_iso_compat_key_gives_clear_message(tmp_path: Path):
     ok.write_text("bundle_dir: ./b\noutput_dir: ./o\nphysics:\n  isorropia_reverse_bugfix: true\n")
     args = parse_yaml_only_config(run_mod.build_arg_parser(), [str(ok)], section="run")
     assert args.isorropia_reverse_bugfix is True
+
+
+def test_minimal_run_yaml_defaults_match_epa_run_script(tmp_path: Path) -> None:
+    """A run YAML with only paths gets the EPA CMAQ v6.0 run-script settings (run_cctm_Bench_2022_12SE1.csh)."""
+    run_mod = _load_script_module("scripts/run_12se1_gpu.py", "_test_run_minimal")
+    ver_mod = _load_script_module("scripts/verify_12se1_sensitivities.py", "_test_ver_minimal")
+    cfg = tmp_path / "minimal.yaml"
+    cfg.write_text("bundle_dir: /x/bundle\noutput_dir: /x/out\n", encoding="utf-8")
+    for mod, section in ((run_mod, "run"), (ver_mod, "verify")):
+        a = parse_args_with_config(
+            mod.build_arg_parser(), ["--config", str(cfg)], section=section, required_fields=("bundle_dir", "output_dir")
+        )
+        assert a.enable_sfc_hono == "auto"  # CTM_SFC_HONO Y whenever the bundle has PURB/LAI
+        assert a.disable_pvo3 is True  # CTM_PVO3 N
+        assert a.hadv_cfl == 0.95  # CTM_ADV_CFL 0.95
+        assert a.disable_abflux is False and a.disable_grav_setl is False  # CTM_ABFLUX Y, CTM_GRAV_SETL Y
+        assert a.isorropia_reverse_bugfix is False
+    run_args = parse_args_with_config(
+        run_mod.build_arg_parser(), ["--config", str(cfg)], section="run", required_fields=("bundle_dir", "output_dir")
+    )
+    assert run_args.chem_solver == "ros3" and run_args.dt_sec == 300.0
+    cfg_on = tmp_path / "pvo3_on.yaml"
+    cfg_on.write_text("bundle_dir: /x\noutput_dir: /y\nphysics:\n  pvo3: true\n  sfc_hono: false\n", encoding="utf-8")
+    on = parse_args_with_config(
+        run_mod.build_arg_parser(), ["--config", str(cfg_on)], section="run", required_fields=("bundle_dir", "output_dir")
+    )
+    assert on.disable_pvo3 is False and on.enable_sfc_hono is False
+    minimal_template = Path(__file__).resolve().parents[1] / "configs" / "minimal_12se1.yaml"
+    t = parse_args_with_config(
+        run_mod.build_arg_parser(), ["--config", str(minimal_template)], section="run", required_fields=("bundle_dir", "output_dir")
+    )
+    assert t.enable_sfc_hono == "auto" and t.disable_pvo3 is True and t.hadv_cfl == 0.95

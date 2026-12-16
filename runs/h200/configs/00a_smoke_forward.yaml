@@ -12,6 +12,7 @@ run:
   save_forward_checkpoints: ${OUT_ROOT}/00a_smoke_forward_ckpt
   physics:
     sfc_hono: true
+    pvo3: false                    # CTM_PVO3=N, as in the EPA 12SE1 run script
     aqchem_smooth_ph: true
     isorropia_reverse_bugfix: false
   advanced:

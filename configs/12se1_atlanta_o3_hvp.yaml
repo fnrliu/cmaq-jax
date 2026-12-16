@@ -33,6 +33,7 @@ run:
   physics:
     isorropia_reverse_bugfix: false   # true = fix CMAQ v6.0's coarse-mode ISORROPIA reverse bug; false reproduces CMAQ
     sfc_hono: true                   # Consistent with 48h benchmark & 23h adjoint
+    pvo3: false                      # CTM_PVO3=N, as in the EPA run scripts (true = PV O3 scaling, if the bundle has PV)
 
   # Receptor, control, and tangent direction specification
   sensitivity:
