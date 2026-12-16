@@ -71,6 +71,9 @@ for pat in 'CCTM_ACONC*' 'CCTM_DRYDEP*' 'CCTM_WETDEP1*'; do
 done
 n=$(find "${REF_DIR}" -maxdepth 1 -name 'CCTM_ELMO*' 2>/dev/null | wc -l | tr -d ' ')
 say "reference CCTM_ELMO* files: ${n}"
+say "-- CMAQ sync step recomputed from the bundle winds (the EPA reference has no CMAQ logs)"
+python "${REPO_DIR}/runs/h200/tools/cmaq_sync_steps.py" "${BUNDLE_DIR}" \
+  --out "${OUT_ROOT}/logs/cmaq_sync_steps.json" 2>&1 | tee -a "${REPORT}" || say "(sync-step check failed; not fatal)"
 df -h "${OUT_ROOT}" | tail -1 | awk '{print "free space on OUT_ROOT: " $4}' | tee -a "${REPORT}"
 
 if [[ "${fail}" -ne 0 ]]; then

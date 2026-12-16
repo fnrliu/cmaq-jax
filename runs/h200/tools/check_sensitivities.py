@@ -37,7 +37,7 @@ def main() -> int:
     if missing:
         print(f"missing outputs for {missing}; skipping cross-check")
         return 0
-    d = {k: dict(np.load(p, allow_pickle=False)) for k, p in files.items()}
+    d = {k: dict(np.load(p, allow_pickle=True)) for k, p in files.items()}
 
     ctrl = [str(s) for s in d["hvp"]["ctrl_species"]]
     hvp_by_sp = np.asarray(d["hvp"]["total_hvp_by_species"], dtype=np.float64)

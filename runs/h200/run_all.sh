@@ -10,7 +10,7 @@
 #   0  smoke test: quick pytest, 2-h forward with checkpoints, 2-h adjoint reusing them
 #   1  EBI 48-h forward + evaluation against the EPA reference       (headline parity)
 #   2  ROS3 48-h forward + evaluation (also writes restarts for 4, 5)
-#   3  23-h Atlanta O3 adjoint
+#   3  23-h Atlanta O3 adjoint + brute-force check (five 23-h forward runs, NOx/ISOP scaled)
 #   4  8-h Atlanta O3 HVP + brute-force NOx/ISOP sweep                (needs 2)
 #   5  8-h DDM and HDDM cross-check against 4, 2-h AD/FD verification (needs 2; cross-check needs 4)
 #   6  optional: step 2 with ros3_max_steps 512, compared with step 2 (needs 2)
@@ -86,6 +86,20 @@ for step in "${STEPS[@]}"; do
       ;;
     3)
       part 03_adjoint_23h run_model 03_adjoint_23h_atlanta.yaml
+      # Brute-force check of the adjoint: same start state, window, objective and physics as step 3
+      # (smooth cloud pH as in adjoint mode), NOx at 0.95/1.00/1.05 and ISOP at 0.90/1.10.
+      part 03b_adjoint_bruteforce python scripts/verify_hvp_bruteforce_sweep.py \
+        --bundle-dir "${BUNDLE_DIR}" \
+        --start-hour 0 --hours 23 --objective-hours 15:23 \
+        --nox-scales 1.0,0.95,1.05 \
+        --include-isop-check --isop-check-nox 1.0 \
+        --ros3-max-steps 128 \
+        --output-dir "${OUT_ROOT}/03b_adjoint_bruteforce_23h" \
+        --cache-dir "${CACHE_DIR}" \
+        --enable-sfc-hono \
+        --aqchem-smooth-ph \
+        --hadv-cfl 0.95
+      python runs/h200/tools/check_adjoint_fd.py "${OUT_ROOT}" | tee "${LOGS}/03_adjoint_fd_check.log"
       ;;
     4)
       need "${OUT_ROOT}/02_ros3_forward_48h/restart_hour_0015.npz" 2

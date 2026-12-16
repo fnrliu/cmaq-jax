@@ -13,7 +13,7 @@ import numpy as np
 
 
 def _surface(path: Path) -> tuple[np.ndarray, np.ndarray | None]:
-    with np.load(path, allow_pickle=False) as z:
+    with np.load(path, allow_pickle=True) as z:
         species = [str(s) for s in z["gas_species"]]
         o3 = np.asarray(z["gas_aconc"][0, :, :, species.index("O3")], dtype=np.float64) * 1.0e3
         pm = np.asarray(z["aelmo_PM25_TOT"][0], dtype=np.float64) if "aelmo_PM25_TOT" in z else None
