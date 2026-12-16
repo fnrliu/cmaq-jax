@@ -214,6 +214,49 @@ def test_evaluate_12se1_smoke(tmp_path: Path) -> None:
     assert "O3" in summary["baseline_delta"]
     assert (out_dir / "eval_summary.json").is_file()
 
+    surface_npz = out_dir / "surface_48h.npz"
+    assert surface_npz.is_file()
+    assert summary["surface_npz"] == str(surface_npz)
+    with np.load(surface_npz) as sd:
+        assert sd["gas_O3"].shape == (2, ny, nx)
+        for key in (
+            "ref_gas_O3",
+            "aelmo_PM25_TOT",
+            "ref_aelmo_PM25_TOT",
+            "wdep_SO2",
+            "ref_wdep_SO2",
+            "wdep_HPLUS",
+            "ddep_O3",
+            "ref_ddep_O3",
+            "profile_labels",
+        ):
+            assert key in sd.files, f"missing {key} in surface_48h.npz"
+        assert any(k.startswith("profile_") and k != "profile_labels" for k in sd.files)
+
+    rt_out_dir = tmp_path / "eval_roundtrip"
+    cfg_rt = tmp_path / "eval_roundtrip.json"
+    cfg_rt.write_text(
+        json.dumps(
+            {
+                "jax_dir": str(jax_dir),
+                "ref_dir": str(ref_dir),
+                "output_dir": str(rt_out_dir),
+                "baseline_npz": str(surface_npz),
+                "dates": "2022-07-01",
+                "no_plots": True,
+                "allow_constant_rho1": True,
+                "ref_solver": "ebi",
+                "ref_sync_step": "advstep",
+            }
+        ),
+        encoding="utf-8",
+    )
+    rt_summary = eval_mod.main([str(cfg_rt)])
+    for spc in ("O3", "PM25_TOT"):
+        delta = rt_summary["baseline_delta"][spc]
+        assert np.isclose(delta["old_nmb_pct"], delta["new_nmb_pct"], rtol=1e-4, atol=1e-4)
+        assert np.isclose(delta["old_r2"], delta["new_r2"], rtol=1e-4, atol=1e-4)
+
 
 def test_evaluate_12se1_hplus_units_and_nh3_hcl(tmp_path: Path) -> None:
     """Verify exact raw HPLUS [mm mol L^-1] parity and NH3/HCL/FORM/ALD2 scoring across all tables."""

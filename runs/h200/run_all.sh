@@ -83,6 +83,11 @@ for step in "${STEPS[@]}"; do
     2)
       part 02_ros3_forward run_model 02_ros3_forward_48h.yaml
       part 02_ros3_evaluate evaluate 02_ros3_forward_48h.yaml
+      if [[ -f "${OUT_ROOT}/01_ebi_forward_48h/run_summary.json" ]]; then
+        part 02_ebi_vs_ros3 python runs/h200/tools/compare_forward.py \
+          "${OUT_ROOT}/01_ebi_forward_48h" "${OUT_ROOT}/02_ros3_forward_48h" \
+          "${OUT_ROOT}/02_ebi_vs_ros3_compare.json"
+      fi
       ;;
     3)
       part 03_adjoint_23h run_model 03_adjoint_23h_atlanta.yaml

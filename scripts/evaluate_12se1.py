@@ -251,6 +251,17 @@ def _parse_hour_files(jax_dir: Path) -> tuple[list[Path], list[int]]:
     return [indexed[h] for h in sorted_hours], sorted_hours
 
 
+def _pack_hourly_surface(arr: np.ndarray, hour_indices: Sequence[int]) -> np.ndarray:
+    """Pack ``(H, ny, nx)`` hourly fields into ``(max(hour_indices)+1, ny, nx)`` float32 with NaN fill."""
+    arr32 = np.asarray(arr, dtype=np.float32)
+    n_slots = (max(hour_indices) + 1) if hour_indices else 0
+    out = np.full((n_slots, arr32.shape[1], arr32.shape[2]), np.nan, dtype=np.float32)
+    if hour_indices:
+        idx = np.asarray(hour_indices[: arr32.shape[0]], dtype=np.int64)
+        out[idx] = arr32
+    return out
+
+
 def _concat_ref_var(
     paths: Sequence[Path],
     var_candidates: Sequence[str],
@@ -694,6 +705,11 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "aloft_cgrid": {},
     }
 
+    export: dict[str, object] = {
+        "hour_indices": np.asarray(hour_indices, dtype=np.int64),
+        "mech": np.asarray(mech_spec.name),
+    }
+
     # 1. Surface Gas ACONC (GC + NR e.g. NH3, CRACMM2 HCL)
     gas_rows: list[tuple[str, dict[str, float]]] = []
     plot_refs: dict[str, np.ndarray | None] = {"O3": None, "NO2": None, "SO2": None, "PM25": None}
@@ -702,10 +718,12 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         if not gas_sfc[s]:
             continue
         jm = np.stack(gas_sfc[s], axis=0)
+        export[f"gas_{s}"] = _pack_hourly_surface(jm * 1.0e-3, hour_indices)
         if s in plot_jax:
             plot_jax[s] = jm
         _, rm = _concat_ref_var(aconc_files, (s,), hour_indices, layer=0)
         if rm is not None:
+            export[f"ref_gas_{s}"] = _pack_hourly_surface(rm, hour_indices)
             rm_ppb = rm * 1.0e3
             if s in plot_refs:
                 plot_refs[s] = rm_ppb
@@ -719,10 +737,12 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         if not elmo_sfc[akey]:
             continue
         jm = np.stack(elmo_sfc[akey], axis=0)
+        export[akey] = _pack_hourly_surface(jm, hour_indices)
         if disp == "PM25_TOT":
             plot_jax["PM25"] = jm
         _, rm = _concat_ref_var(elmo_files, ref_cands, hour_indices, layer=0)
         if rm is not None:
+            export[f"ref_{akey}"] = _pack_hourly_surface(rm, hour_indices)
             if disp == "PM25_TOT":
                 plot_refs["PM25"] = rm
             m = compute_error_metrics(jm[: len(rm)], rm)
@@ -741,6 +761,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             m = compute_error_metrics(jm_tot, rm_tot)
             summary["wetdep_kg_ha"][s] = m  # type: ignore[index]
             wdep_rows.append((s, m))
+            export[f"wdep_{s}"] = np.asarray(jm_tot, dtype=np.float32)
+            export[f"ref_wdep_{s}"] = np.asarray(rm_tot, dtype=np.float32)
     for lbl, _, _ in _WETDEP_AERO_SPECIES:
         if not wdep_aero[lbl]:
             continue
@@ -751,6 +773,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             m = compute_error_metrics(jm_tot, rm_tot)
             summary["wetdep_kg_ha"][lbl] = m  # type: ignore[index]
             wdep_rows.append((lbl, m))
+            export[f"wdep_{lbl}"] = np.asarray(jm_tot, dtype=np.float32)
+            export[f"ref_wdep_{lbl}"] = np.asarray(rm_tot, dtype=np.float32)
     if wdep_hplus:
         jm_tot = np.sum(np.stack(wdep_hplus, axis=0), axis=0)
         _, rm = _concat_ref_var(wetdep_files, ("HPLUS",), hour_indices, layer=0)
@@ -759,6 +783,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             m = compute_error_metrics(jm_tot, rm_tot)
             summary["wetdep_kg_ha"]["HPLUS"] = m  # type: ignore[index]
             wdep_rows.append(("HPLUS", m))
+            export["wdep_HPLUS"] = np.asarray(jm_tot, dtype=np.float32)
+            export["ref_wdep_HPLUS"] = np.asarray(rm_tot, dtype=np.float32)
 
     # 4. Accumulated DRYDEP [kg ha^-1]
     rho1, rho1_source = _load_surface_rho1(args.bundle_dir, hour_indices, ny, nx)
@@ -777,6 +803,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             m = compute_error_metrics(jm_tot, rm_tot)
             summary["drydep_kg_ha"][s] = m  # type: ignore[index]
             ddep_rows.append((s, m))
+            export[f"ddep_{s}"] = np.asarray(jm_tot, dtype=np.float32)
+            export[f"ref_ddep_{s}"] = np.asarray(rm_tot, dtype=np.float32)
     if ddep_nh3_bidi_emis_raw:
         mw_nh3 = species_mw.get("NH3", 17.0)
         nh3_scale = (mw_nh3 / _MWAIR_G_MOL) * rho1 * 1.0e-2
@@ -784,9 +812,12 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         jm_emis_tot = np.sum(jm_emis_hr, axis=0)
         _, rm_emis = _concat_ref_var(drydep_files, ("NH3_Emis",), hour_indices, layer=0)
         if rm_emis is not None:
-            m = compute_error_metrics(jm_emis_tot, np.sum(rm_emis, axis=0))
+            rm_emis_tot = np.sum(rm_emis, axis=0)
+            m = compute_error_metrics(jm_emis_tot, rm_emis_tot)
             summary["drydep_kg_ha"]["NH3_Emis"] = m  # type: ignore[index]
             ddep_rows.append(("NH3_Emis", m))
+            export["ddep_NH3_Emis"] = np.asarray(jm_emis_tot, dtype=np.float32)
+            export["ref_ddep_NH3_Emis"] = np.asarray(rm_emis_tot, dtype=np.float32)
         for disp_lbl, raw_list in (
             ("NH3_Emis_Ag", ddep_nh3_bidi_emis_ag_raw),
             ("NH3_Emis_Bio", ddep_nh3_bidi_emis_bio_raw),
@@ -795,9 +826,12 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                 jm_comp_tot = np.sum(np.stack(raw_list, axis=0) * nh3_scale, axis=0)
                 _, rm_comp = _concat_ref_var(drydep_files, (disp_lbl,), hour_indices, layer=0)
                 if rm_comp is not None:
-                    m = compute_error_metrics(jm_comp_tot, np.sum(rm_comp, axis=0))
+                    rm_comp_tot = np.sum(rm_comp, axis=0)
+                    m = compute_error_metrics(jm_comp_tot, rm_comp_tot)
                     summary["drydep_kg_ha"][disp_lbl] = m  # type: ignore[index]
                     ddep_rows.append((disp_lbl, m))
+                    export[f"ddep_{disp_lbl}"] = np.asarray(jm_comp_tot, dtype=np.float32)
+                    export[f"ref_ddep_{disp_lbl}"] = np.asarray(rm_comp_tot, dtype=np.float32)
         if ddep_gas_raw["NH3"]:
             jm_nh3_dep = np.sum(
                 np.stack(ddep_gas_raw["NH3"], axis=0) * nh3_scale,
@@ -806,9 +840,12 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             jm_flux_tot = jm_nh3_dep - jm_emis_tot
             _, rm_flux = _concat_ref_var(drydep_files, ("NH3_Flux",), hour_indices, layer=0)
             if rm_flux is not None:
-                m = compute_error_metrics(jm_flux_tot, np.sum(rm_flux, axis=0))
+                rm_flux_tot = np.sum(rm_flux, axis=0)
+                m = compute_error_metrics(jm_flux_tot, rm_flux_tot)
                 summary["drydep_kg_ha"]["NH3_Flux"] = m  # type: ignore[index]
                 ddep_rows.append(("NH3_Flux", m))
+                export["ddep_NH3_Flux"] = np.asarray(jm_flux_tot, dtype=np.float32)
+                export["ref_ddep_NH3_Flux"] = np.asarray(rm_flux_tot, dtype=np.float32)
     for lbl, _, _ in _DRYDEP_AERO_SPECIES:
         if not ddep_aero_raw[lbl]:
             continue
@@ -819,6 +856,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             m = compute_error_metrics(jm_tot, rm_tot)
             summary["drydep_kg_ha"][lbl] = m  # type: ignore[index]
             ddep_rows.append((lbl, m))
+            export[f"ddep_{lbl}"] = np.asarray(jm_tot, dtype=np.float32)
+            export[f"ref_ddep_{lbl}"] = np.asarray(rm_tot, dtype=np.float32)
 
     # 5. 3D Aloft Vertical Profiles (restart_hour_0024/0048 vs. CCTM_CGRID_20220701/02)
     cgrid_profiles: dict[str, tuple[np.ndarray, np.ndarray]] = {}
@@ -885,6 +924,16 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                             np.mean(r3d, axis=(1, 2)),
                         )
         summary["aloft_cgrid"][f"hour_{target_hr:04d}"] = day_metrics  # type: ignore[index]
+
+    export["profile_labels"] = np.asarray(list(cgrid_profiles.keys()), dtype=str)
+    for i, (_, (j_prof, r_prof)) in enumerate(cgrid_profiles.items()):
+        export[f"profile_{i:02d}_jax"] = np.asarray(j_prof, dtype=np.float32)
+        export[f"profile_{i:02d}_ref"] = np.asarray(r_prof, dtype=np.float32)
+
+    surface_npz_path = out_dir / "surface_48h.npz"
+    np.savez_compressed(surface_npz_path, **export)
+    summary["surface_npz"] = str(surface_npz_path)
+    print(f"Saved surface evaluation arrays -> {surface_npz_path}")
 
     # 6. Optional Before-vs.-After Delta against previous baseline surface_48h.npz
     baseline_delta: dict[str, dict[str, float]] = {}

@@ -13,7 +13,7 @@ LIST="$(mktemp)"
        -name 'run_summary.json' -o -name 'resolved_config.json' -o -name 'eval_summary.json' \
     -o -name '*_sensitivities.npz' -o -name 'sensitivity_verification.json' \
     -o -name '*.png' -o -name '*.json' -o -name '*.csv' -o -name '*.txt' \
-    -o -name 'surface_48h.npz' \) -print
+    -o -name 'surface_48h.npz' -o -name 'sweep_surface_o3.npz' \) -print
   find ./logs ./configs ./.done -type f 2>/dev/null
   find . -maxdepth 2 -path '*_ckpt/checkpoint_meta.json' 2>/dev/null
 } | sort -u > "${LIST}"
