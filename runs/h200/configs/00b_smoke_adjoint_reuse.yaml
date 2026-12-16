@@ -18,6 +18,7 @@ run:
     objective: o3_pm25
     ctrl_species: ["NO", "NO2", "SO2", "NH3"]
   advanced:
+    hadv_cfl: 0.95                 # CMAQ CTM_ADV_CFL in the EPA 12SE1 run script
     chem_solver: ros3
   guardrails:
     fail_on_ros3_unfinished: true

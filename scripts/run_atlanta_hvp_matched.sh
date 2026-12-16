@@ -47,6 +47,7 @@ restart:
 physics:
   sfc_hono: true
 advanced:
+  hadv_cfl: 0.95
   chem_chunk_size: auto
   aero_chunk_z: auto
   phot_chunk_y: auto
@@ -88,6 +89,7 @@ sensitivity:
   checkpoint_dir: ${HVP_CKPT_DIR}
   reverse_checkpoint_every: 1
 advanced:
+  hadv_cfl: 0.95
   chem_chunk_size: auto
   aero_chunk_z: auto
   phot_chunk_y: auto
@@ -104,4 +106,5 @@ python scripts/verify_hvp_bruteforce_sweep.py \
   --output-dir "${SWEEP_DIR}" \
   --cache-dir "${CACHE_DIR}" \
   --enable-sfc-hono \
-  --aqchem-smooth-ph
+  --aqchem-smooth-ph \
+  --hadv-cfl 0.95

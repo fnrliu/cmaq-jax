@@ -14,6 +14,7 @@ run:
     sfc_hono: true
     isorropia_reverse_bugfix: false
   advanced:
+    hadv_cfl: 0.95                 # CMAQ CTM_ADV_CFL in the EPA 12SE1 run script
     chem_solver: ros3
     rtol: 1.0e-3
     atol: 1.0e-7

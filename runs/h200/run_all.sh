@@ -97,7 +97,8 @@ for step in "${STEPS[@]}"; do
         --output-dir "${OUT_ROOT}/04_hvp_bruteforce_sweep" \
         --cache-dir "${CACHE_DIR}" \
         --enable-sfc-hono \
-        --aqchem-smooth-ph
+        --aqchem-smooth-ph \
+        --hadv-cfl 0.95
       ;;
     5)
       need "${OUT_ROOT}/02_ros3_forward_48h/restart_hour_0015.npz" 2

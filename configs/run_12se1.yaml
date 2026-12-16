@@ -66,6 +66,7 @@ advanced:
   aqchem_max_substeps: 256
   vdiff_max_substeps: 64
   hadv_max_substeps: 16
+  hadv_cfl: 0.95                   # CMAQ CTM_ADV_CFL as set in the EPA 12SE1 run script (CMAQ code default 0.75)
   hdiff_max_substeps: 32
   grav_setl_max_substeps: 11
 

@@ -1395,3 +1395,34 @@ def test_ppm_non_boundary_domain_false_path():
         loss_nb, (0, 1), (jnp.asarray(con_pad), jnp.asarray(vel_per)), seed=95
     )
 
+
+
+def test_hadv_substeps_follow_cmaq_advstep_layer_rule_with_cfl():
+    """Per-layer HADV substeps match CMAQ advstep.F (layers above SIGMA_SYNC_TOP) for a 300 s step.
+
+    CMAQ picks the smallest REP dividing SYNC with WIND_IDX * SYNC / REP < CFL. For SYNC = 300 s every
+    REP <= 6 divides 300, so in that range this equals floor(WIND_IDX * SYNC / CFL) + 1. Checked at the
+    CMAQ code default (0.75) and the EPA 12SE1 run-script value (0.95), which give different counts.
+    """
+    from cmaq_jax.hadv import compute_hadv_substeps
+
+    sync, dx = 300.0, 12000.0
+    speeds = np.array([5.0, 25.0, 31.0, 38.5, 45.0, 61.0, 80.0, 110.0, 140.0])  # m/s, one per layer (off the exact thresholds)
+    nz, ny, nx = len(speeds), 4, 5
+    u = np.broadcast_to(speeds[:, None, None], (nz, ny, nx + 1)).copy()  # uniform: no divergence
+    v = np.zeros((nz, ny + 1, nx))
+
+    def cmaq_nadvs(wind_idx: float, cfl: float) -> int:
+        for rep in range(1, int(sync) + 1):
+            if int(sync) % rep == 0 and wind_idx * (sync / rep) < cfl:
+                return rep
+        raise AssertionError("no solution")
+
+    counts = {}
+    for cfl in (0.75, 0.95):
+        got = np.asarray(compute_hadv_substeps(u, v, dx, dx, sync, cfl_max=cfl, max_substeps=64))
+        want = np.array([cmaq_nadvs(s / dx, cfl) for s in speeds])
+        assert want.max() <= 6  # inside the range where every count divides 300 s
+        np.testing.assert_array_equal(got, want)
+        counts[cfl] = got
+    assert np.any(counts[0.75] != counts[0.95])

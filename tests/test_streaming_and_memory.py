@@ -1107,3 +1107,24 @@ def test_run_3d_hour_passes_start_and_end_of_step_density_bounds(model: CB6r5Mod
     d3.run_3d_hour(model.rtab, model.ktab, state0, met0, grid, met_end=met1,
                    cmaq_transport_density_timing=False, **common)
     assert seen and all(b is None for b in seen)
+
+
+def test_run_3d_hour_passes_hadv_cfl_to_advection(model: CB6r5Model, aero_map, monkeypatch):
+    """`hadv_cfl` (CMAQ CTM_ADV_CFL) reaches both HADV calls; the default stays at CMAQ's 0.75."""
+    import cmaq_jax.driver_3d as d3
+
+    state0, met0, grid = _make_small_3d_problem(model, aero_map, nz=2, ny=2, nx=2)
+    seen: list[float] = []
+    real = d3.hadv_coupled_step
+
+    def _spy(*args, cfl_max=None, **kwargs):
+        seen.append(cfl_max)
+        return real(*args, cfl_max=cfl_max, **kwargs)
+
+    monkeypatch.setattr(d3, "hadv_coupled_step", _spy)
+    common = dict(n_steps=1, dt_sec=300.0, sparse_pattern=model.sparse_lu, aero_map=aero_map, enable_aero=False)
+    d3.run_3d_hour(model.rtab, model.ktab, state0, met0, grid, hadv_cfl=0.95, **common)
+    assert seen and all(c == 0.95 for c in seen)
+    seen.clear()
+    d3.run_3d_hour(model.rtab, model.ktab, state0, met0, grid, **common)
+    assert seen and all(c == 0.75 for c in seen)

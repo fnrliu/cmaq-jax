@@ -25,6 +25,7 @@ run:
     spatial_controls: true
     ctrl_species: ["NO", "NO2", "ISOP", "TERP", "FORM", "OLE", "TOL", "XYLMN", "NH3", "SO2"]
   advanced:
+    hadv_cfl: 0.95                 # CMAQ CTM_ADV_CFL in the EPA 12SE1 run script
     chem_solver: ros3
     ros3_max_steps: 128
   guardrails:

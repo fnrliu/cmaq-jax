@@ -85,6 +85,7 @@ run:
     aqchem_max_substeps: 256
     vdiff_max_substeps: 64
     hadv_max_substeps: 16
+    hadv_cfl: 0.95                   # CMAQ CTM_ADV_CFL as set in the EPA run scripts (CMAQ code default 0.75)
     hdiff_max_substeps: 32
     grav_setl_max_substeps: 11
 
@@ -106,6 +107,7 @@ verify:
   fd_eps: 1.0e-4
   skip_second_order: false
   taylor_deltas: [-0.2, -0.5]
+  hadv_cfl: 0.95                   # CMAQ CTM_ADV_CFL as set in the EPA run scripts (CMAQ code default 0.75)
   advanced:
     chem_chunk_size: auto
     aero_chunk_z: auto

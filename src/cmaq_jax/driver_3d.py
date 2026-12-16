@@ -1965,6 +1965,7 @@ def _transport_forward_block(
     *,
     hdiff_bc: BoundaryCondition,
     hadv_max_substeps: int,
+    hadv_cfl: float = 0.75,
     hadv_n_substeps: int | jax.Array | None,
     hdiff_max_substeps: int,
     hdiff_n_substeps: int | None,
@@ -2012,6 +2013,7 @@ def _transport_forward_block(
         bcon=bcon_packed,
         xy_first=xy_first,
         max_substeps=hadv_max_substeps,
+        cfl_max=hadv_cfl,
         n_substeps=hadv_n_substeps,
     )
     q2, rhoj_end, _ = zadv_coupled_step(
@@ -2079,6 +2081,7 @@ def _transport_mirrored_block(
     *,
     hdiff_bc: BoundaryCondition,
     hadv_max_substeps: int,
+    hadv_cfl: float = 0.75,
     hadv_n_substeps: int | jax.Array | None,
     hdiff_max_substeps: int,
     hdiff_n_substeps: int | None,
@@ -2122,6 +2125,7 @@ def _transport_mirrored_block(
         bcon=bcon_packed,
         xy_first=xy_first,
         max_substeps=hadv_max_substeps,
+        cfl_max=hadv_cfl,
         n_substeps=hadv_n_substeps,
     )
     q7, rhoj_end, _ = zadv_coupled_step(
@@ -2696,6 +2700,7 @@ def step_3d(
     vdiff_max_substeps: int = 1024,
     vdiff_n_substeps: int | None = None,
     hadv_max_substeps: int = 256,
+    hadv_cfl: float = 0.75,
     hadv_n_substeps: int | jax.Array | None = None,
     hdiff_max_substeps: int = 1024,
     hdiff_n_substeps: int | None = None,
@@ -2793,6 +2798,9 @@ def step_3d(
         vdiff_max_substeps: Bounded substep budget for adaptive `VDIFF`.
         vdiff_n_substeps: Optional static substep override for `VDIFF`.
         hadv_max_substeps: Bounded substep budget for adaptive `HADV`.
+        hadv_cfl:
+            Courant limit for adaptive `HADV` substeps (CMAQ `CTM_ADV_CFL`; CMAQ v6.0's code default
+            is 0.75, and the EPA 12SE1/12US1 run scripts set 0.95).
         hadv_n_substeps: Optional static `int` or `(nz,)` substep override for `HADV`.
         hdiff_max_substeps: Bounded substep budget for adaptive `HDIFF`.
         hdiff_n_substeps: Optional static substep override for `HDIFF`.
@@ -2868,6 +2876,7 @@ def step_3d(
     trans_kwargs = dict(
         hdiff_bc=hdiff_bc,
         hadv_max_substeps=hadv_max_substeps,
+        hadv_cfl=hadv_cfl,
         hadv_n_substeps=hadv_n_substeps,
         hdiff_max_substeps=hdiff_max_substeps,
         hdiff_n_substeps=hdiff_n_substeps,
@@ -3137,6 +3146,7 @@ def run_3d_trajectory(
     vdiff_max_substeps: int = 1024,
     vdiff_n_substeps: int | None = None,
     hadv_max_substeps: int = 256,
+    hadv_cfl: float = 0.75,
     hadv_n_substeps: int | jax.Array | None = None,
     hdiff_max_substeps: int = 1024,
     hdiff_n_substeps: int | None = None,
@@ -3210,6 +3220,9 @@ def run_3d_trajectory(
         vdiff_max_substeps: Bounded substep budget for adaptive `VDIFF`.
         vdiff_n_substeps: Optional static substep override for `VDIFF`.
         hadv_max_substeps: Bounded substep budget for adaptive `HADV`.
+        hadv_cfl:
+            Courant limit for adaptive `HADV` substeps (CMAQ `CTM_ADV_CFL`; CMAQ v6.0's code default
+            is 0.75, and the EPA 12SE1/12US1 run scripts set 0.95).
         hadv_n_substeps: Optional static `int` or `(nz,)` substep override for `HADV`.
         hdiff_max_substeps: Bounded substep budget for adaptive `HDIFF`.
         hdiff_n_substeps: Optional static substep override for `HDIFF`.
@@ -3277,6 +3290,7 @@ def run_3d_trajectory(
         vdiff_max_substeps=vdiff_max_substeps,
         vdiff_n_substeps=vdiff_n_substeps,
         hadv_max_substeps=hadv_max_substeps,
+        hadv_cfl=hadv_cfl,
         hadv_n_substeps=hadv_n_substeps,
         hdiff_max_substeps=hdiff_max_substeps,
         hdiff_n_substeps=hdiff_n_substeps,
@@ -3751,6 +3765,7 @@ def run_3d_hour(
     vdiff_max_substeps: int = 1024,
     vdiff_n_substeps: int | None = None,
     hadv_max_substeps: int = 256,
+    hadv_cfl: float = 0.75,
     hadv_n_substeps: int | jax.Array | None = None,
     hdiff_max_substeps: int = 1024,
     hdiff_n_substeps: int | None = None,
@@ -3843,6 +3858,9 @@ def run_3d_hour(
         vdiff_max_substeps: Bounded substep budget for `VDIFF`.
         vdiff_n_substeps: Optional static substep count for `VDIFF`.
         hadv_max_substeps: Bounded substep budget for `HADV`.
+        hadv_cfl:
+            Courant limit for adaptive `HADV` substeps (CMAQ `CTM_ADV_CFL`; CMAQ v6.0's code default
+            is 0.75, and the EPA 12SE1/12US1 run scripts set 0.95).
         hadv_n_substeps: Optional static substep count for `HADV`.
         hdiff_max_substeps: Bounded substep budget for `HDIFF`.
         hdiff_n_substeps: Optional static substep count for `HDIFF`.
@@ -3921,6 +3939,7 @@ def run_3d_hour(
         vdiff_max_substeps=vdiff_max_substeps,
         vdiff_n_substeps=vdiff_n_substeps,
         hadv_max_substeps=hadv_max_substeps,
+        hadv_cfl=hadv_cfl,
         hadv_n_substeps=hadv_n_substeps,
         hdiff_max_substeps=hdiff_max_substeps,
         hdiff_n_substeps=hdiff_n_substeps,

@@ -248,6 +248,7 @@ See annotated templates in [`configs/12se1_cmaq_v6.0_benchmark_parity.yaml`](../
 | `chem_solver` | `EBI` vs. `ROS3` | `"ros3"` | Gas-phase chemistry solver: `"ros3"` (default, mechanism-agnostic, differentiable) or `"ebi"` (CMAQ v6.0 EBI for `cb6r5_ae7_aq`, forward-only for EPA parity). |
 | `rtol`, `atol`, `ros3_dt_min`, `ros3_max_steps` | `ROS3` tolerances & step budget | `1e-3`, `1e-7`, `1e-15`, `128` | Stiff gas solver tolerances (`atol` in ppm, `ros3_dt_min` in minutes) and step budget per sync step. Check `ros3_unfinished_cells_total` in `run_summary.json` before lowering `ros3_max_steps`. |
 | `*_max_substeps` / `*_n_substeps` | Substep limits | `64/16/32/11` | Bounded CFL budgets (set `*_n_substeps` for fixed jump-free AD). |
+| `hadv_cfl` | `CTM_ADV_CFL` | `0.75` | Courant limit for the per-layer horizontal advection substeps. `0.75` is CMAQ v6.0's code default; the EPA 12SE1 run script (and the bundled 12SE1 configs) use `0.95`. |
 | `objective` | Sensitivity metric `J` | `"o3_pm25"` | Objective: `o3` `[ppbV]`, `pm25` `[ug m^-3]`, `o3_pm25`, `species`, `ddep`, or `wdep`. |
 | `objective_species` | Target species | `null` | Comma-separated species for `objective: species|ddep|wdep` (e.g. `"NO2"`, `"NH3"`, `"ASO4"`, `"PM25"`). |
 | `vertical_layer` / `vertical_weights` | Column / AK weights | `null` / `null` | Single layer `k` or vertical/3D averaging kernel (`.npy`/`.npz`/CSV) for satellite columns (e.g. TEMPO/TROPOMI). |

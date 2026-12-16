@@ -208,6 +208,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--ros3-max-steps", type=int, default=_ros3_def.max_steps, help="ROS3 max substeps.")
     p.add_argument("--vdiff-n-substeps", type=int, default=None, help="Optional fixed static VDIFF substeps.")
     p.add_argument("--hadv-n-substeps", type=int, default=None, help="Optional fixed static HADV substeps.")
+    p.add_argument("--hadv-cfl", type=float, default=0.75, help="Courant limit for adaptive HADV substeps (CMAQ CTM_ADV_CFL). Default 0.75 is CMAQ v6.0's code default; the EPA 12SE1 benchmark run script sets 0.95.")
     p.add_argument("--hdiff-n-substeps", type=int, default=None, help="Optional fixed static HDIFF substeps.")
     p.add_argument("--grav-setl-max-substeps", type=int, default=11, help="Bounded GRAV_SETL CFL substep budget (default: 11).")
     p.add_argument("--grav-setl-n-substeps", type=int, default=None, help="Optional fixed static GRAV_SETL substeps.")
@@ -531,6 +532,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                 checkpoint_operators=ckpt_ops,
                 vdiff_n_substeps=args.vdiff_n_substeps,
                 hadv_n_substeps=args.hadv_n_substeps,
+                hadv_cfl=args.hadv_cfl,
                 hdiff_n_substeps=args.hdiff_n_substeps,
                 aero_map=aero_map if aero_enabled else None,
                 enable_aero=aero_enabled,

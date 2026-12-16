@@ -1095,6 +1095,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--vdiff-max-substeps", type=int, default=64, help="Bounded ACM2 VDIFF substep budget (default: 64).")
     p.add_argument("--hadv-max-substeps", type=int, default=16, help="Bounded HADV substep budget (default: 16).")
+    p.add_argument("--hadv-cfl", type=float, default=0.75, help="Courant limit for adaptive HADV substeps (CMAQ CTM_ADV_CFL). Default 0.75 is CMAQ v6.0's code default; the EPA 12SE1 benchmark run script sets 0.95.")
     p.add_argument("--hdiff-max-substeps", type=int, default=32, help="Bounded HDIFF substep budget (default: 32).")
     p.add_argument("--grav-setl-max-substeps", type=int, default=11, help="Bounded GRAV_SETL CFL substep budget (default: 11).")
     p.add_argument("--vdiff-n-substeps", type=int, default=None, help="Optional fixed static VDIFF substep count for jump-free AD.")
@@ -1720,6 +1721,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "ros3_max_steps": int(args.ros3_max_steps),
         "vdiff_max_substeps": int(args.vdiff_max_substeps),
         "hadv_max_substeps": int(args.hadv_max_substeps),
+        "hadv_cfl": float(args.hadv_cfl),
         "hdiff_max_substeps": int(args.hdiff_max_substeps),
         "grav_setl_max_substeps": int(args.grav_setl_max_substeps),
         "vdiff_n_substeps": args.vdiff_n_substeps,
@@ -1783,6 +1785,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             vdiff_max_substeps=args.vdiff_max_substeps,
             vdiff_n_substeps=args.vdiff_n_substeps,
             hadv_max_substeps=args.hadv_max_substeps,
+            hadv_cfl=args.hadv_cfl,
             hadv_n_substeps=args.hadv_n_substeps,
             hdiff_max_substeps=args.hdiff_max_substeps,
             hdiff_n_substeps=args.hdiff_n_substeps,
