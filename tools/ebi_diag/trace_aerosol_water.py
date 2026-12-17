@@ -47,7 +47,7 @@ def main() -> int:
 
     tab = build_aero_mech_map(CB6r5Model.from_mechanism(a.mech).mech, mech_name=a.mech).aero_table
     spc = list(tab.species)
-    idx = {s: spc.index(s) for s in ("AORGH2O", "AH2O", "APOC", "ASO4")}
+    idx = {s: spc.index(s) for s in ("AORGH2O", "AH2O", "APOC", "APNCOM", "ASO4")}
 
     a.out_dir.mkdir(parents=True, exist_ok=True)
     raw = yaml.safe_load(a.config.read_text())
@@ -72,11 +72,15 @@ def main() -> int:
             m = np.asarray(mass_j)
             w = m[..., idx["AORGH2O"]]
             k, j, i = np.unravel_index(np.argmax(w), w.shape)
-            parts = [f"max AORGH2O {w.max():9.3g} at ({k},{j},{i})"]
+            poc, nc = m[..., idx["APOC"]], m[..., idx["APNCOM"]]
+            ratio = nc / np.maximum(poc, 1e-300)
+            rk, rj, ri = np.unravel_index(np.argmax(ratio), ratio.shape)
+            parts = [f"max AORGH2O {w.max():9.3g} at ({k},{j},{i}); max APNCOM/APOC {ratio[rk, rj, ri]:8.2g} at "
+                     f"({rk},{rj},{ri}) [APOC {poc[rk, rj, ri]:.2g}, APNCOM {nc[rk, rj, ri]:.2g}]"]
             for (ck, cj, ci) in cells:
                 c = m[ck, cj, ci]
                 parts.append(f"({ck},{cj},{ci}) AORGH2O {c[idx['AORGH2O']]:9.3g} AH2O {c[idx['AH2O']]:8.3g} "
-                             f"APOC {c[idx['APOC']]:8.3g} ASO4 {c[idx['ASO4']]:8.3g}")
+                             f"APOC {c[idx['APOC']]:8.3g} APNCOM {c[idx['APNCOM']]:8.3g} ASO4 {c[idx['ASO4']]:8.3g}")
             records.append((step, STAGES.index(stage), f"step {step:02d} {stage:<12s} " + " | ".join(parts)))
         return cb
 
