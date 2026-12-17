@@ -60,6 +60,7 @@ preprocess:
 
   advanced:
     pt3d_ipvert: 0                   # 0 = Turner default (12SE1 benchmark), 1 = Gillani
+    emis_source_diagnostics: false   # true = write per-source hourly domain totals & layer profiles to emis_source_diagnostics.npz
     compress: false                  # true = smaller disk, slower load
 
 # -----------------------------------------------------------------------------

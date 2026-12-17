@@ -37,6 +37,11 @@ _SFACTOR2: float = 0.12
 # Standard CMAQ air molar mass [kg mol^-1] (const_mod.f90: MWAIR = 28.9628 g/mol)
 _MWAIR_KG_MOL: float = 28.9628e-3
 
+# CMAQ LTNG_DEFN.F L622 tests `OCEAN_MASK .GT. 0.2` in REAL(4) where LTNG_AllParms stores
+# open-ocean cells as REAL(4) 0.2 (= 0.20000000298023224 in float64). Comparing against
+# float32(0.2) preserves CMAQ's exact linear branch on open-ocean cells when promoted to float64.
+_OCNMASK_LOG_THRESH: float = float(jnp.asarray(0.2, dtype=jnp.float32))
+
 
 def select_seasonal_iccg(
     iccg_sum: jax.Array,
@@ -146,7 +151,7 @@ def compute_ltng_column_no_from_rc(
     rc_pos = rc_a > 0.0
     rc_safe = jnp.where(rc_pos, rc_a, 1.0)
     scl_factor = jnp.exp(icp_lg)
-    use_log = (rc_a > scl_factor) & (om > 0.2)
+    use_log = (rc_a > scl_factor) & (om > _OCNMASK_LOG_THRESH)
 
     flashes_log = jnp.exp(slp_lg * jnp.log(rc_safe) + icp_lg)
     flashes_lin = slp * rc_a + icp
