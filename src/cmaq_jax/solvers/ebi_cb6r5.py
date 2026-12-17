@@ -18,6 +18,14 @@ Deviations from Fortran forced by JAX / 3D batching:
   3. ``N_INR_STEPS = 2 ** NBKUPS`` (``hrsolver.F`` L408) is held in ``int64``
      instead of Fortran default 32-bit ``INTEGER`` to avoid overflow if a test
      uses a very large ``chemstep`` requiring >30 halvings.
+  4. Control flow: ``hrsolver.F``'s three nested loops (``TSTEP_EBI`` ->
+     ``SUBSTEP_EBI`` -> ``ITER_SUBSTEP``) are flattened into a single
+     ``jax.lax.while_loop`` (one tick = one EBI iteration) with identical state
+     transitions. Under ``jax.vmap``, nested ``while_loop``s cause inactive
+     (already-finished or exited) cells to re-execute inner loops on every
+     substep of slower sibling cells, producing multiplicative ghost-iteration
+     slowdowns; a single flat loop eliminates all ghost iterations so a chunk
+     takes strictly ``max(cell.n_iter)`` ticks.
 """
 
 from __future__ import annotations
@@ -968,29 +976,35 @@ def ebi_integrate(
     # NOTMAX evaluated once before TSTEP_EBI (hrsolver.F L226-233)
     notmax = yc_init <= _MAXPRED
 
-    # Initial state for TSTEP_EBI (hrsolver.F L212-218)
-    init_outer = (
-        yc_init,                                 # yc
-        yc_init,                                 # yc0
-        ebi_tmstep,                              # dtc
-        jnp.asarray(1, dtype=jnp.int64),         # n_inr_steps (int64; hrsolver.F L408)
-        jnp.asarray(0, dtype=jnp.int32),         # nbkups
-        jnp.asarray(0, dtype=jnp.int32),         # max_nbkups
-        jnp.asarray(1, dtype=jnp.int32),         # nebi
-        jnp.asarray(0, dtype=jnp.int32),         # n_ebi_it
-        jnp.asarray(True, dtype=jnp.bool_),      # lebi_conv
-        jnp.asarray(False, dtype=jnp.bool_),     # failed
-        jnp.asarray(0.0, dtype=jnp.float64),     # extra_min (quirk diagnostic)
-        jnp.asarray(0.0, dtype=jnp.float64),     # total_integrated_min
-        yc_init,                                 # last_conv_yc
+    # Initial state for the flattened TSTEP_EBI / SUBSTEP_EBI / ITER_SUBSTEP state
+    # machine (hrsolver.F L212-218). Flattening all three Fortran loops into one
+    # jax.lax.while_loop (1 tick = 1 EBI iteration) preserves hrsolver.F's exact
+    # control flow while preventing inactive cells under jax.vmap from re-running
+    # inner ITER_SUBSTEP ghost iterations on every substep of slower cells.
+    init_state = (
+        yc_init,                                 # 0: yc
+        yc_init,                                 # 1: yc0
+        ebi_tmstep,                              # 2: dtc
+        jnp.asarray(1, dtype=jnp.int64),         # 3: n_inr_steps (int64; hrsolver.F L408)
+        jnp.asarray(0, dtype=jnp.int32),         # 4: nbkups
+        jnp.asarray(0, dtype=jnp.int32),         # 5: max_nbkups
+        jnp.asarray(1, dtype=jnp.int32),         # 6: nebi (1..n_ebi_steps)
+        jnp.asarray(1, dtype=jnp.int64),         # 7: ninr (1..n_inr_steps)
+        jnp.asarray(0, dtype=jnp.int32),         # 8: iter_cnt (0.._NEBITER-1 within substep)
+        jnp.asarray(0, dtype=jnp.int32),         # 9: n_ebi_it (cumulative iterations)
+        jnp.asarray(True, dtype=jnp.bool_),      # 10: lebi_conv
+        jnp.asarray(False, dtype=jnp.bool_),     # 11: failed
+        jnp.asarray(0.0, dtype=jnp.float64),     # 12: extra_min (quirk diagnostic)
+        jnp.asarray(0.0, dtype=jnp.float64),     # 13: total_integrated_min
+        yc_init,                                 # 14: last_conv_yc
     )
 
-    def _outer_cond(outer_carry):
-        nebi = outer_carry[6]
-        failed = outer_carry[9]
+    def _cond_fn(carry):
+        nebi = carry[6]
+        failed = carry[11]
         return (nebi <= n_ebi_steps) & (~failed)
 
-    def _outer_body(outer_carry):
+    def _body_fn(carry):
         (
             yc,
             yc0,
@@ -999,187 +1013,110 @@ def ebi_integrate(
             nbkups,
             max_nbkups,
             nebi,
+            ninr,
+            iter_cnt,
             n_ebi_it,
             lebi_conv,
             failed,
             extra_min,
             total_integrated_min,
             last_conv_yc,
-        ) = outer_carry
+        ) = carry
 
-        # SUBSTEP_EBI: DO NINR = 1, N_INR_STEPS (hrsolver.F L240-427)
-        init_sub = (
-            yc,
-            yc0,
-            dtc,
-            n_inr_steps,
-            nbkups,
-            max_nbkups,
-            jnp.asarray(1, dtype=jnp.int64),     # ninr
-            n_ebi_it,
-            lebi_conv,
-            jnp.asarray(False, dtype=jnp.bool_), # substep_exit
-            failed,
-            extra_min,
-            total_integrated_min,
-            last_conv_yc,
+        # hrsolver.F L243: at start of each substep (iter_cnt == 0), IF ( LEBI_CONV ) YC0 = YC.
+        # Preserves the CMAQ quirk where YC0 advances to the start of the current substep
+        # (NINR > 1), so a failure on NINR > 1 restarts a full EBI_TMSTEP from that point.
+        yc0_eff = jnp.where((iter_cnt == 0) & lebi_conv, yc, yc0)
+
+        # Single backward-Euler iteration (hrsolver.F L248-328)
+        n_ebi_it_next = n_ebi_it + 1
+        iter_after = iter_cnt + 1
+        ycp, conv_now, mxfl_now = _ebi_single_iteration(
+            yc, yc0_eff, rki_arr, dtc, rtol, notmax
         )
 
-        def _sub_cond(sub_carry):
-            n_inr = sub_carry[3]
-            ninr = sub_carry[6]
-            sub_exit = sub_carry[9]
-            sub_failed = sub_carry[10]
-            return (ninr <= n_inr) & (~sub_exit) & (~sub_failed)
+        # Mutually exclusive outcomes:
+        #   1. conv_now: substep converged -> advance NINR (L378) or complete EBI step (L429-439)
+        #   2. sub_fail: hit MAXPRED (L330) or exhausted NEBITER (L382) -> halve or fail (L384-425)
+        #   3. still_iter: continue ITER_SUBSTEP on next tick with YC = YCP (L327)
+        sub_fail = (~conv_now) & (mxfl_now | (iter_after >= _NEBITER))
+        step_done = conv_now & (ninr >= n_inr_steps)
+        sub_cont = conv_now & (ninr < n_inr_steps)
 
-        def _sub_body(sub_carry):
-            (
-                s_yc,
-                s_yc0,
-                s_dtc,
-                s_n_inr_steps,
-                s_nbkups,
-                s_max_nbkups,
-                s_ninr,
-                s_n_ebi_it,
-                s_lebi_conv,
-                _s_exit,
-                _s_failed,
-                s_extra_min,
-                s_tot_min,
-                s_last_conv_yc,
-            ) = sub_carry
+        nbkups_fail = nbkups + 1
+        can_halve = dtc > _DTMIN
+        halve_fail = sub_fail & can_halve
+        fatal_fail = sub_fail & (~can_halve)
 
-            # hrsolver.F L243: IF ( LEBI_CONV ) YC0 = YC
-            # Note: reproduces the CMAQ quirk where YC0 advances to the start of the
-            # current substep (NINR > 1), so a failure on NINR > 1 restarts a full
-            # EBI_TMSTEP from that later substep's start.
-            s_yc0 = jnp.where(s_lebi_conv, s_yc, s_yc0)
+        # Quirk accounting: when substep NINR > 1 fails and halves, (NINR - 1) * dtc
+        # minutes already converged in this EBI step attempt and the restart will integrate
+        # another full EBI_TMSTEP (2**NBKUPS * 0.5 * dtc == EBI_TMSTEP).
+        extra_inc = jnp.where(
+            halve_fail,
+            (ninr - 1).astype(jnp.float64) * dtc,
+            0.0,
+        )
+        shift_exp = jnp.minimum(nbkups_fail.astype(jnp.int64), jnp.int64(62))
 
-            # ITER_SUBSTEP: DO ITER = 1, NEBITER (hrsolver.F L245-382)
-            init_iter = (
-                s_yc,
-                jnp.asarray(0, dtype=jnp.int32),     # iter_count
-                s_n_ebi_it,
-                jnp.asarray(False, dtype=jnp.bool_), # iter_lebi_conv
-                jnp.asarray(False, dtype=jnp.bool_), # iter_done (conv or mxfl)
-            )
-
-            def _iter_cond(it_carry):
-                it_cnt = it_carry[1]
-                it_done = it_carry[4]
-                return (it_cnt < _NEBITER) & (~it_done)
-
-            def _iter_body(it_carry):
-                i_yc, i_cnt, i_n_ebi_it, _i_conv, _i_done = it_carry
-                i_n_ebi_it_next = i_n_ebi_it + 1  # hrsolver.F L248
-                i_yc_next, i_conv_next, i_mxfl = _ebi_single_iteration(
-                    i_yc, s_yc0, rki_arr, s_dtc, rtol, notmax
-                )
-                i_done_next = i_mxfl | i_conv_next  # hrsolver.F L330, L353/L378
-                return (i_yc_next, i_cnt + 1, i_n_ebi_it_next, i_conv_next, i_done_next)
-
-            it_yc, _it_cnt, it_n_ebi_it, it_conv, _it_done = jax.lax.while_loop(
-                _iter_cond, _iter_body, init_iter
-            )
-
-            # Branch on substep convergence (hrsolver.F L353-425)
-            # Converged: CYCLE SUBSTEP_EBI (L378)
-            # Failed: NBKUPS += 1 (L384); IF (DTC > DTMIN) halve & EXIT SUBSTEP_EBI (L387-410);
-            #         ELSE fatal failure (L412-425; JAX deviation: record failed & return last_conv_yc).
-            nbkups_fail = s_nbkups + 1
-            can_halve = s_dtc > _DTMIN
-            fatal_fail = (~it_conv) & (~can_halve)
-            halve_fail = (~it_conv) & can_halve
-
-            # Quirk accounting: when substep NINR > 1 fails and halves, (NINR - 1) * s_dtc
-            # minutes already converged in this EBI step attempt and the restart will integrate
-            # another full EBI_TMSTEP (2**NBKUPS * 0.5 * s_dtc == EBI_TMSTEP).
-            extra_inc = jnp.where(
-                halve_fail,
-                (s_ninr - 1).astype(jnp.float64) * s_dtc,
-                0.0,
-            )
-
-            next_yc = jnp.where(
-                it_conv,
-                it_yc,
-                jnp.where(can_halve, s_yc0, s_last_conv_yc),
-            )
-            next_last_conv_yc = jnp.where(it_conv, it_yc, s_last_conv_yc)
-            next_dtc = jnp.where(halve_fail, 0.5 * s_dtc, s_dtc)
-            next_nbkups = jnp.where(it_conv, s_nbkups, nbkups_fail)
-            next_max_nbkups = jnp.maximum(s_max_nbkups, next_nbkups)
-            # Guard shift count when fatal_fail occurs so shift stays in valid [0, 62] range
-            shift_exp = jnp.minimum(nbkups_fail.astype(jnp.int64), jnp.int64(62))
-            next_n_inr_steps = jnp.where(
-                halve_fail,
-                jnp.left_shift(jnp.int64(1), shift_exp),
-                s_n_inr_steps,
-            )
-            next_ninr = jnp.where(it_conv, s_ninr + 1, s_ninr)
-            next_sub_exit = ~it_conv
-            next_tot_min = s_tot_min + jnp.where(it_conv, s_dtc, 0.0)
-            next_extra_min = s_extra_min + extra_inc
-
-            return (
-                next_yc,
-                s_yc0,
-                next_dtc,
-                next_n_inr_steps,
-                next_nbkups,
-                next_max_nbkups,
-                next_ninr,
-                it_n_ebi_it,
-                it_conv,
-                next_sub_exit,
-                fatal_fail,
-                next_extra_min,
-                next_tot_min,
-                next_last_conv_yc,
-            )
-
-        (
-            yc,
-            yc0,
-            dtc,
-            n_inr_steps,
-            nbkups,
-            max_nbkups,
-            _ninr,
-            n_ebi_it,
-            lebi_conv,
-            _sub_exit,
-            failed,
-            extra_min,
-            total_integrated_min,
-            last_conv_yc,
-        ) = jax.lax.while_loop(_sub_cond, _sub_body, init_sub)
-
-        # hrsolver.F L429-439: IF ( LEBI_CONV ) THEN NEBI += 1; reset backups if any
-        step_done = lebi_conv & (~failed)
-        nebi = jnp.where(step_done, nebi + 1, nebi)
-        nbkups = jnp.where(step_done, jnp.asarray(0, dtype=jnp.int32), nbkups)
-        n_inr_steps = jnp.where(step_done, jnp.asarray(1, dtype=jnp.int64), n_inr_steps)
-        dtc = jnp.where(step_done, ebi_tmstep, dtc)
+        next_yc = jnp.where(
+            halve_fail,
+            yc0_eff,
+            jnp.where(fatal_fail, last_conv_yc, ycp),
+        )
+        next_last_conv_yc = jnp.where(conv_now, ycp, last_conv_yc)
+        next_dtc = jnp.where(
+            step_done,
+            ebi_tmstep,
+            jnp.where(halve_fail, 0.5 * dtc, dtc),
+        )
+        next_nbkups = jnp.where(
+            step_done,
+            jnp.asarray(0, dtype=jnp.int32),
+            jnp.where(sub_fail, nbkups_fail, nbkups),
+        )
+        next_max_nbkups = jnp.maximum(
+            max_nbkups, jnp.where(sub_fail, nbkups_fail, nbkups)
+        )
+        next_n_inr_steps = jnp.where(
+            step_done,
+            jnp.asarray(1, dtype=jnp.int64),
+            jnp.where(halve_fail, jnp.left_shift(jnp.int64(1), shift_exp), n_inr_steps),
+        )
+        next_nebi = jnp.where(step_done, nebi + 1, nebi)
+        next_ninr = jnp.where(
+            step_done | halve_fail,
+            jnp.asarray(1, dtype=jnp.int64),
+            jnp.where(sub_cont, ninr + 1, ninr),
+        )
+        next_iter_cnt = jnp.where(
+            conv_now | sub_fail,
+            jnp.asarray(0, dtype=jnp.int32),
+            iter_after,
+        )
+        next_lebi_conv = conv_now
+        next_failed = failed | fatal_fail
+        next_tot_min = total_integrated_min + jnp.where(conv_now, dtc, 0.0)
+        next_extra_min = extra_min + extra_inc
 
         return (
-            yc,
-            yc0,
-            dtc,
-            n_inr_steps,
-            nbkups,
-            max_nbkups,
-            nebi,
-            n_ebi_it,
-            lebi_conv,
-            failed,
-            extra_min,
-            total_integrated_min,
-            last_conv_yc,
+            next_yc,
+            yc0_eff,
+            next_dtc,
+            next_n_inr_steps,
+            next_nbkups,
+            next_max_nbkups,
+            next_nebi,
+            next_ninr,
+            next_iter_cnt,
+            n_ebi_it_next,
+            next_lebi_conv,
+            next_failed,
+            next_extra_min,
+            next_tot_min,
+            next_last_conv_yc,
         )
 
-    final_outer = jax.lax.while_loop(_outer_cond, _outer_body, init_outer)
+    final_state = jax.lax.while_loop(_cond_fn, _body_fn, init_state)
     (
         yc_fin,
         _yc0,
@@ -1188,13 +1125,15 @@ def ebi_integrate(
         _nbkups,
         max_nbkups_fin,
         _nebi,
+        _ninr,
+        _iter_cnt,
         n_ebi_it_fin,
         _lebi_conv,
         failed_fin,
         extra_min_fin,
         total_integrated_min_fin,
         last_conv_yc_fin,
-    ) = final_outer
+    ) = final_state
 
     # On fatal failure return last converged YC; apply exit floor (hrdriver.F L452)
     yc_selected = jnp.where(failed_fin, last_conv_yc_fin, yc_fin)

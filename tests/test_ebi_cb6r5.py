@@ -547,6 +547,100 @@ def test_ebi_fatal_failure_returns_last_converged_and_sets_failed(model: CB6r5Mo
     np.testing.assert_allclose(np.asarray(yc_out), np.maximum(y0, 1.0e-30), rtol=0.0, atol=0.0)
 
 
+def test_ebi_mixed_normal_quirk_stiff_vmap_no_ghost_iterations(model: CB6r5Model) -> None:
+    """Verify mixed normal/quirk/stiff vmap uses a single flat while_loop with exact single-cell parity."""
+    import time
+
+    rj = jnp.asarray(midday_photolysis_rates(model.mech), dtype=jnp.float64)
+    het = jnp.zeros((len(model.mech.hetero),), dtype=jnp.float64)
+    het_o3_idx = next(i for i, r in enumerate(model.mech.reactions) if r.label == "HET_SO2_O3")
+
+    y_norm = np.asarray(
+        model.make_conc(
+            {"O3": 0.04, "NO": 0.02, "NO2": 0.02, "CO": 0.5, "ISOP": 0.002, "PAR": 0.1, "FORM": 0.005}
+        ),
+        dtype=np.float64,
+    )
+    r_norm = np.asarray(
+        calc_rconst(model.rtab, 298.15, 1.0, 15000.0, rj, het, 0.0, True), dtype=np.float64
+    )
+    y_slow = np.asarray(
+        model.make_conc(
+            {"O3": 0.10, "NO": 0.2, "NO2": 0.2, "CO": 2.0, "ISOP": 0.05, "OLE": 0.05, "PAR": 1.0, "FORM": 0.05}
+        ),
+        dtype=np.float64,
+    )
+    y_quirk = np.asarray(
+        model.make_conc(
+            {"NO": 10.0, "NO2": 5.0, "O3": 50.0, "OLE": 10.0, "ISOP": 10.0, "PAR": 2.0, "FORM": 1.0, "SO2": 50.0}
+        ),
+        dtype=np.float64,
+    )
+    r_quirk = np.asarray(
+        calc_rconst(model.rtab, 305.0, 1.0, 20000.0, rj, het, 0.0, True), dtype=np.float64
+    )
+    y_stiff = np.asarray(
+        model.make_conc({"O3": 0.050, "NO2": 0.010, "NO": 0.002, "SO2": 1.0e-5}),
+        dtype=np.float64,
+    )
+    r_stiff = np.array(
+        calc_rconst(model.rtab, 298.15, 1.0, 15000.0, rj, het, 0.0, True),
+        dtype=np.float64,
+        copy=True,
+    )
+    r_stiff[het_o3_idx] = 4.0e12
+
+    ys = [y_norm, y_slow, y_quirk, y_stiff]
+    rs = [r_norm, r_norm, r_quirk, r_stiff]
+    Y = jnp.asarray(np.stack(ys))
+    R = jnp.asarray(np.stack(rs))
+
+    fn_single = jax.jit(lambda y, r: ebi_integrate(y, r, 5.0, return_diagnostics=True))
+    fn_batch = jax.jit(jax.vmap(lambda y, r: ebi_integrate(y, r, 5.0, return_diagnostics=True)))
+
+    # Structural regression check: a single flat while_loop prevents nested-loop ghost iterations.
+    hlo_text = fn_batch.lower(Y, R).as_text()
+    assert hlo_text.count("while(") == 1, f"Expected 1 flat while_loop in HLO, got {hlo_text.count('while(')}"
+
+    # Reference single-cell runs
+    ref_y, ref_it, ref_bk, ref_fail, ref_ex, ref_tot = [], [], [], [], [], []
+    t_stiff_alone = 0.0
+    for idx, (y_i, r_i) in enumerate(zip(ys, rs)):
+        t0 = time.perf_counter()
+        yc_i, d_i = fn_single(jnp.asarray(y_i), jnp.asarray(r_i))
+        jax.block_until_ready(yc_i)
+        elapsed_i = time.perf_counter() - t0
+        if idx == 3:
+            t_stiff_alone = elapsed_i
+        ref_y.append(np.asarray(yc_i))
+        ref_it.append(int(d_i.n_iter))
+        ref_bk.append(int(d_i.max_nbkups))
+        ref_fail.append(bool(d_i.failed))
+        ref_ex.append(float(d_i.extra_min))
+        ref_tot.append(float(d_i.total_integrated_min))
+
+    # Warmup compile + timed mixed batch
+    yb, db = fn_batch(Y, R)
+    jax.block_until_ready(yb)
+    t0 = time.perf_counter()
+    yb, db = fn_batch(Y, R)
+    jax.block_until_ready(yb)
+    t_batch = time.perf_counter() - t0
+
+    np.testing.assert_allclose(np.asarray(yb), np.stack(ref_y), rtol=1e-13, atol=0.0)
+    np.testing.assert_array_equal(np.asarray(db.n_iter), np.asarray(ref_it, dtype=np.int32))
+    np.testing.assert_array_equal(np.asarray(db.max_nbkups), np.asarray(ref_bk, dtype=np.int32))
+    np.testing.assert_array_equal(np.asarray(db.failed), np.asarray(ref_fail, dtype=bool))
+    np.testing.assert_allclose(np.asarray(db.extra_min), np.asarray(ref_ex), rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(
+        np.asarray(db.total_integrated_min), np.asarray(ref_tot), rtol=0.0, atol=1e-12
+    )
+    # Guard against multiplicative ghost-iteration slowdown (nested loops took ~2.4s vs ~0.05s flat)
+    assert t_batch < max(15.0 * t_stiff_alone, 0.5), (
+        f"Mixed vmap batch too slow: t_batch={t_batch:.3f}s vs t_stiff_alone={t_stiff_alone:.3f}s"
+    )
+
+
 # ---------------------------------------------------------------------------
 # 5. EBI vs ROS3 comparison in cmaq-jax
 # ---------------------------------------------------------------------------
