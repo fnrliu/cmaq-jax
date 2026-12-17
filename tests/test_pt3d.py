@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import tempfile
 from pathlib import Path
 
 import jax
@@ -36,7 +37,8 @@ from cmaq_jax.solvers.ros3 import ROS3Config
 jax.config.update("jax_enable_x64", True)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-FORTRAN_PT3D_BIN = REPO_ROOT / "reference" / "fortran_pt3d" / "build" / "eval_pt3d"
+FORTRAN_PT3D_BIN_R8 = REPO_ROOT / "tools" / "emis_harness" / "build" / "pt3d_driver_r8"
+FORTRAN_PT3D_BIN_R4 = REPO_ROOT / "tools" / "emis_harness" / "build" / "pt3d_driver"
 
 
 def _standard_35layer_profile(regime: str) -> dict[str, np.ndarray | float]:
@@ -93,55 +95,82 @@ def _standard_35layer_profile(regime: str) -> dict[str, np.ndarray | float]:
     dens0 = psfc_pa / (287.075 * ta[0])
     return dict(
         zf=zf, zh=zh, ta=ta, qv=qv, uw=uw, vw=vw, pres_face_mb=pres_face_mb,
+        x3face=x3face, vgtop=vgtop,
         hmix=hmix, hfx_w=hfx_w, psfc_pa=psfc_pa, tsfc=tsfc, ustar=ustar, dens0=dens0,
     )
 
 
-def _run_fortran_pt3d(cases: list[dict]) -> list[dict[str, np.ndarray | float | int]]:
-    if not FORTRAN_PT3D_BIN.exists():
-        pytest.skip(f"Fortran reference harness not present: {FORTRAN_PT3D_BIN}")
-    emlays = len(cases[0]["zf"])
-    lines = [f"{len(cases)} {emlays}"]
-    for c in cases:
-        lines.append(
-            f"{1 if c['fire'] else 0} {int(c['ipvert'])} "
-            f"{c['hmix']:.16e} {c['hfx_w']:.16e} {c['psfc_pa']:.16e} {c['tsfc']:.16e} "
-            f"{c['ustar']:.16e} {c['dens0']:.16e} "
-            f"{c['stkht']:.16e} {c['stkdm']:.16e} {c['stktk']:.16e} {c['stkve']:.16e} "
-            f"{c['hflux']:.16e} {c['acres']:.16e}"
-        )
-        for k in ("zf", "zh", "ta", "qv", "uw", "vw", "pres_face_mb"):
-            lines.append(" ".join(f"{v:.16e}" for v in c[k]))
-    proc = subprocess.run(
-        [str(FORTRAN_PT3D_BIN)],
-        input="\n".join(lines) + "\n",
-        text=True,
-        capture_output=True,
-        check=True,
+def _run_fortran_pt3d_case(binary: Path, c: dict) -> dict[str, np.ndarray | float | int]:
+    """Run one 1x1 column case through ``tools/emis_harness`` ``pt3d_driver[_r8]``."""
+    emlays = len(c["zf"])
+    nx, ny = 1, 1
+    zf_3d = np.asarray(c["zf"], dtype=np.float64)[:, None, None]
+    zh_3d = np.asarray(c["zh"], dtype=np.float64)[:, None, None]
+    ta_3d = np.asarray(c["ta"], dtype=np.float64)[:, None, None]
+    qv_3d = np.asarray(c["qv"], dtype=np.float64)[:, None, None]
+    dens1_2d = np.array([[c["dens0"]]], dtype=np.float64)
+    u_cstag = np.broadcast_to(np.asarray(c["uw"], dtype=np.float64)[:, None, None], (emlays, ny, nx + 1))
+    v_cstag = np.broadcast_to(np.asarray(c["vw"], dtype=np.float64)[:, None, None], (emlays, ny + 1, nx))
+
+    with tempfile.TemporaryDirectory() as td:
+        in_p = Path(td) / "in.bin"
+        out_p = Path(td) / "out.bin"
+        with open(in_p, "wb") as f:
+            np.array([nx, ny, emlays, 1, 1 if c["fire"] else 0, int(c["ipvert"])], dtype=np.int32).tofile(f)
+            np.array([c["vgtop"]], dtype=np.float64).tofile(f)
+            np.asarray(c["x3face"][: emlays + 1], dtype=np.float64).tofile(f)
+            for arr in (
+                zf_3d, zh_3d, ta_3d, qv_3d, dens1_2d, u_cstag, v_cstag,
+                np.array([[c["hfx_w"]]], dtype=np.float64),
+                np.array([[c["hmix"]]], dtype=np.float64),
+                np.array([[c["tsfc"]]], dtype=np.float64),
+                np.array([[c["ustar"]]], dtype=np.float64),
+                np.array([[c["psfc_pa"]]], dtype=np.float64),
+            ):
+                np.ascontiguousarray(arr, dtype=np.float64).tofile(f)
+            np.array([1], dtype=np.int32).tofile(f)  # 1-based col
+            np.array([1], dtype=np.int32).tofile(f)  # 1-based row
+            for val in (c["stkht"], c["stkdm"], c["stktk"], c["stkve"], c["hflux"], c["acres"]):
+                np.array([val], dtype=np.float64).tofile(f)
+
+        subprocess.run([str(binary), str(in_p), str(out_p)], check=True)
+
+        with open(out_p, "rb") as f:
+            ptlays = int(np.fromfile(f, dtype=np.int32, count=1)[0])
+            lstk = int(np.fromfile(f, dtype=np.int32, count=1)[0])
+            lpbl = int(np.fromfile(f, dtype=np.int32, count=1)[0])
+            lbot = int(np.fromfile(f, dtype=np.int32, count=1)[0])
+            ltop = int(np.fromfile(f, dtype=np.int32, count=1)[0])
+            tstk = float(np.fromfile(f, dtype=np.float64, count=1)[0])
+            wstk = float(np.fromfile(f, dtype=np.float64, count=1)[0])
+            zplm = float(np.fromfile(f, dtype=np.float64, count=1)[0])
+            zbot = float(np.fromfile(f, dtype=np.float64, count=1)[0])
+            ztop = float(np.fromfile(f, dtype=np.float64, count=1)[0])
+            lfrac = np.fromfile(f, dtype=np.float64, count=emlays)
+
+    return dict(
+        ptlays=ptlays,
+        lstk_1based=lstk,
+        lpbl_1based=lpbl,
+        lbot_1based=lbot,
+        ltop_1based=ltop,
+        tstk=tstk,
+        wstk=wstk,
+        zplm=zplm,
+        zbot=zbot,
+        ztop=ztop,
+        lfrac=lfrac,
     )
-    out_lines = [ln.strip() for ln in proc.stdout.strip().splitlines() if ln.strip()]
-    assert len(out_lines) == 2 * len(cases)
-    results = []
-    for i in range(len(cases)):
-        h = out_lines[2 * i].split()
-        lf = np.array([float(x) for x in out_lines[2 * i + 1].split()], dtype=np.float64)
-        results.append(
-            dict(
-                lstk_1based=int(h[0]),
-                lpbl_1based=int(h[1]),
-                tstk=float(h[2]),
-                wstk=float(h[3]),
-                zplm=float(h[4]),
-                zbot=float(h[5]),
-                ztop=float(h[6]),
-                lfrac=lf,
-            )
-        )
-    return results
+
+
+def _run_fortran_pt3d(cases: list[dict], binary: Path = FORTRAN_PT3D_BIN_R8) -> list[dict[str, np.ndarray | float | int]]:
+    if not binary.exists():
+        pytest.skip(f"Fortran reference harness not present: {binary}")
+    return [_run_fortran_pt3d_case(binary, c) for c in cases]
 
 
 def test_pt3d_fortran_parity() -> None:
-    """Verify <1e-11 float64 parity against untouched CMAQ preplm/plmris/fire_plmris/plsprd."""
+    """Verify <1e-11 REAL(8) and native REAL(4) parity against untouched CMAQ v6.0 Fortran."""
     p_unst = _standard_35layer_profile("unstable")
     p_stab = _standard_35layer_profile("stable")
     p_neut = _standard_35layer_profile("neutral")
@@ -169,11 +198,14 @@ def test_pt3d_fortran_parity() -> None:
         dict(**p_stab, fire=True, ipvert=1, stkht=0.0, stkdm=0.0, stktk=0.0, stkve=0.0, hflux=2.5e5, acres=0.0),
         # 10: Inactive / zero-heat-flux fire (HFLUX=0 -> 100% layer 0)
         dict(**p_unst, fire=True, ipvert=0, stkht=0.0, stkdm=0.0, stktk=0.0, stkve=0.0, hflux=0.0, acres=5.0),
+        # 11: Small-acreage prescribed fire (ACRES=0.0026 < 0.014 -> BESIZE<0, SFRACT>1, negative-floor renorm, as in 12SE1 PT_RXFIRES)
+        dict(**p_unst, fire=True, ipvert=0, stkht=0.0, stkdm=0.0, stktk=0.0, stkve=0.0, hflux=3.2e5, acres=0.0026),
     ]
 
-    fort_out = _run_fortran_pt3d(cases)
+    fort_r8 = _run_fortran_pt3d(cases, FORTRAN_PT3D_BIN_R8)
+    fort_r4 = _run_fortran_pt3d(cases, FORTRAN_PT3D_BIN_R4) if FORTRAN_PT3D_BIN_R4.exists() else None
 
-    for idx, (c, f) in enumerate(zip(cases, fort_out)):
+    for idx, (c, f) in enumerate(zip(cases, fort_r8)):
         zf = jnp.asarray(c["zf"])[None, :]
         zh = jnp.asarray(c["zh"])[None, :]
         ta = jnp.asarray(c["ta"])[None, :]
@@ -231,11 +263,24 @@ def test_pt3d_fortran_parity() -> None:
                 ("ztop", float(ztop[0]), f["ztop"]),
             ]:
                 rel = abs(val_j - val_f) / max(abs(val_f), 1.0e-30)
-                assert rel < 1.0e-11, f"case {idx} {name} rel_err={rel:.3e} (jax={val_j}, fort={val_f})"
+                assert rel < 1.0e-11, f"case {idx} {name} R8 rel_err={rel:.3e} (jax={val_j}, fort={val_f})"
 
         lf_err = np.max(np.abs(lf_j - f["lfrac"]))
-        assert lf_err < 1.0e-11, f"case {idx} LFRAC max_abs_err={lf_err:.3e}"
+        assert lf_err < 1.0e-11, f"case {idx} LFRAC R8 max_abs_err={lf_err:.3e}"
         np.testing.assert_allclose(np.sum(lf_j), 1.0, atol=1.0e-12)
+
+        if fort_r4 is not None:
+            f4 = fort_r4[idx]
+            if not (c["fire"] and c["hflux"] <= 0.0):
+                for name, val_j, val_f4 in [
+                    ("zplm", float(zplm[0]), f4["zplm"]),
+                    ("zbot", float(zbot[0]), f4["zbot"]),
+                    ("ztop", float(ztop[0]), f4["ztop"]),
+                ]:
+                    rel4 = abs(val_j - val_f4) / max(abs(val_f4), 1.0e-30)
+                    assert rel4 < 5.0e-4, f"case {idx} {name} R4 rel_err={rel4:.3e}"
+            lf_err4 = np.max(np.abs(lf_j - f4["lfrac"]))
+            assert lf_err4 < 5.0e-4, f"case {idx} LFRAC R4 max_abs_err={lf_err4:.3e}"
 
 
 def test_pt3d_grad_and_physics_invariants() -> None:
@@ -549,3 +594,131 @@ def test_pt3d_io_cmaq_multilayer_end_to_end(tmp_path: Path) -> None:
     assert out.aero_aconc is not None and np.all(np.isfinite(np.asarray(out.aero_aconc.mass)))
     # Elevated SO2 in layer > 0 at (row=0, col=1) increased noticeably above IC=0.001 ppmV
     assert float(jnp.max(out.state_end.conc[1:, :, :, gas_idx["SO2"]])) > 0.001
+
+
+def test_pt3d_batch_cstag_fortran_parity(tmp_path: Path) -> None:
+    """Verify ``compute_pt3d_lfrac_batch`` (with C-staggered winds) vs ``tools/emis_harness``."""
+    if not FORTRAN_PT3D_BIN_R8.exists():
+        pytest.skip(f"Fortran reference harness not present: {FORTRAN_PT3D_BIN_R8}")
+
+    p_unst = _standard_35layer_profile("unstable")
+    p_stab = _standard_35layer_profile("stable")
+    p_neut = _standard_35layer_profile("neutral")
+    profs = [p_unst, p_stab, p_neut]
+    nz, ny, nx = len(p_unst["zf"]), 2, 3
+
+    zf = np.zeros((nz, ny, nx), dtype=np.float64)
+    zh = np.zeros((nz, ny, nx), dtype=np.float64)
+    ta = np.zeros((nz, ny, nx), dtype=np.float64)
+    qv = np.zeros((nz, ny, nx), dtype=np.float64)
+    dens = np.zeros((nz, ny, nx), dtype=np.float64)
+    hfx = np.zeros((ny, nx), dtype=np.float64)
+    pbl = np.zeros((ny, nx), dtype=np.float64)
+    temp2 = np.zeros((ny, nx), dtype=np.float64)
+    ustar = np.zeros((ny, nx), dtype=np.float64)
+    prsfc = np.zeros((ny, nx), dtype=np.float64)
+    u_cstag = np.zeros((nz, ny, nx + 1), dtype=np.float64)
+    v_cstag = np.zeros((nz, ny + 1, nx), dtype=np.float64)
+
+    for r in range(ny):
+        for c in range(nx):
+            p = profs[(r * nx + c) % len(profs)]
+            zf[:, r, c] = p["zf"]
+            zh[:, r, c] = p["zh"]
+            ta[:, r, c] = p["ta"]
+            qv[:, r, c] = p["qv"]
+            dens[:, r, c] = p["dens0"]
+            hfx[r, c] = p["hfx_w"]
+            pbl[r, c] = p["hmix"]
+            temp2[r, c] = p["tsfc"]
+            ustar[r, c] = p["ustar"]
+            prsfc[r, c] = p["psfc_pa"]
+            u_cstag[:, r, c] = p["uw"] * (0.9 + 0.05 * c)
+            u_cstag[:, r, c + 1] = p["uw"] * (1.1 - 0.03 * c)
+            v_cstag[:, r, c] = p["vw"] * (0.85 + 0.1 * r)
+            v_cstag[:, r + 1, c] = p["vw"] * (1.15 - 0.05 * r)
+
+    x3face = p_unst["x3face"]
+    vgtop = float(p_unst["vgtop"])
+
+    # Test both point-stack batch and fire batch (including ACRES < 0.014 negative-floor renorm)
+    batches = [
+        dict(
+            fire=False,
+            col_0=np.array([0, 1, 2, 0, 2], dtype=np.int64),
+            row_0=np.array([0, 0, 0, 1, 1], dtype=np.int64),
+            stkht=np.array([150.0, 95.0, 120.0, 35.0, 8.0], dtype=np.float64),
+            stkdm=np.array([5.0, 3.5, 4.0, 2.0, 0.35], dtype=np.float64),
+            stktk=np.array([420.0, 390.0, 405.0, 290.0, 310.0], dtype=np.float64),
+            stkve=np.array([18.0, 14.0, 16.0, 10.0, 1.2], dtype=np.float64),
+            hflux=np.zeros(5, dtype=np.float64),
+            acres=np.zeros(5, dtype=np.float64),
+        ),
+        dict(
+            fire=True,
+            col_0=np.array([0, 1, 2, 1], dtype=np.int64),
+            row_0=np.array([0, 0, 1, 1], dtype=np.int64),
+            stkht=np.full(4, -9.999e36, dtype=np.float64),
+            stkdm=np.full(4, -9.999e36, dtype=np.float64),
+            stktk=np.full(4, -9.999e36, dtype=np.float64),
+            stkve=np.full(4, -9.999e36, dtype=np.float64),
+            hflux=np.array([8.5e5, 2.5e5, 3.2e5, 0.0], dtype=np.float64),
+            acres=np.array([120.0, 0.0, 0.0026, 5.0], dtype=np.float64),
+        ),
+    ]
+
+    for b in batches:
+        n_src = len(b["col_0"])
+        lf_j, zplm_j, ptlays_j = compute_pt3d_lfrac_batch(
+            col_0=b["col_0"],
+            row_0=b["row_0"],
+            stkht=b["stkht"],
+            stkdm=b["stkdm"],
+            stktk=b["stktk"],
+            stkve=b["stkve"],
+            zf=zf,
+            zh=zh,
+            ta=ta,
+            qv=qv,
+            dens=dens,
+            u_cstag=u_cstag,
+            v_cstag=v_cstag,
+            hfx=hfx,
+            pbl=pbl,
+            temp2=temp2,
+            ustar=ustar,
+            prsfc=prsfc,
+            x3face=x3face,
+            vgtop=vgtop,
+            fire_flag=b["fire"],
+            hflux=b["hflux"] if b["fire"] else None,
+            acres=b["acres"] if b["fire"] else None,
+            ipvert=0,
+        )
+
+        in_p = tmp_path / f"batch_{int(b['fire'])}.bin"
+        out_p = tmp_path / f"batch_{int(b['fire'])}_out.bin"
+        with open(in_p, "wb") as f:
+            np.array([nx, ny, nz, n_src, 1 if b["fire"] else 0, 0], dtype=np.int32).tofile(f)
+            np.array([vgtop], dtype=np.float64).tofile(f)
+            np.asarray(x3face[: nz + 1], dtype=np.float64).tofile(f)
+            for arr in (zf, zh, ta, qv, dens[0], u_cstag, v_cstag, hfx, pbl, temp2, ustar, prsfc):
+                np.ascontiguousarray(arr, dtype=np.float64).tofile(f)
+            np.ascontiguousarray(b["col_0"] + 1, dtype=np.int32).tofile(f)
+            np.ascontiguousarray(b["row_0"] + 1, dtype=np.int32).tofile(f)
+            for k in ("stkht", "stkdm", "stktk", "stkve", "hflux", "acres"):
+                np.ascontiguousarray(b[k], dtype=np.float64).tofile(f)
+
+        subprocess.run([str(FORTRAN_PT3D_BIN_R8), str(in_p), str(out_p)], check=True)
+        with open(out_p, "rb") as f:
+            ptlays_f = int(np.fromfile(f, dtype=np.int32, count=1)[0])
+            _ = np.fromfile(f, dtype=np.int32, count=4 * n_src)
+            _ = np.fromfile(f, dtype=np.float64, count=2 * n_src)
+            zplm_f = np.fromfile(f, dtype=np.float64, count=n_src)
+            _ = np.fromfile(f, dtype=np.float64, count=2 * n_src)
+            lf_f = np.fromfile(f, dtype=np.float64, count=n_src * nz).reshape(n_src, nz)
+
+        assert ptlays_j == ptlays_f
+        np.testing.assert_allclose(zplm_j, zplm_f, rtol=1.0e-11, atol=1.0e-11)
+        np.testing.assert_allclose(lf_j, lf_f, rtol=0.0, atol=1.0e-11)
+        np.testing.assert_allclose(np.sum(lf_j, axis=1), 1.0, atol=1.0e-12)
