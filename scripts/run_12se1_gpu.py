@@ -2148,10 +2148,12 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                     vram_str = f" | peak_vram={vram_gb:.2f} GB" if vram_gb is not None else ""
                     if is_ebi:
                         solver_str = (
-                            f" | WARNING: ebi_failed={ebi_failed_h}"
-                            if (ebi_failed_h or 0) > 0
-                            else ""
+                            f" | ebi iters={ebi_iter_h} max_cell={ebi_max_iter_h}"
+                            f" halvings_max={ebi_max_nbkups_h}"
+                            f" extra_min_cells={ebi_extra_cells_h}"
                         )
+                        if (ebi_failed_h or 0) > 0:
+                            solver_str += f" | WARNING: ebi_failed={ebi_failed_h}"
                     else:
                         solver_str = (
                             f" | WARNING: ros3_unfinished={ros3_unfin_h} (max_shortfall={ros3_short_h:.2f}s)"
