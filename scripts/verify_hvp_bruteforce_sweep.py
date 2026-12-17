@@ -139,6 +139,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "CMAQ v6.0 exactly. CALCM8 sequential sodium allocation is always used, as in CMAQ and GEOS-Chem."
         ),
     )
+    p.add_argument(
+        "--isorropia-sulfate-poor",
+        type=str,
+        choices=("cmaq", "exact"),
+        default="cmaq",
+        help=(
+            "Forward-mode ISORROPIA II solver in sulfate-poor subcase O7: "
+            "'cmaq' (default) reproduces CMAQ v6.0 CALCO7 (isofwd.f:7285-7520); "
+            "'exact' solves exact simultaneous equilibrium in O7 while keeping CALCM8 on."
+        ),
+    )
     _ros3_def = ROS3Config()
     p.add_argument("--rtol", type=float, default=_ros3_def.rtol, help="ROS3 relative tolerance.")
     p.add_argument("--atol", type=float, default=_ros3_def.atol, help="ROS3 absolute tolerance.")
@@ -360,7 +371,10 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             enable_aero=aero_enabled,
             aero_chunk_z=aero_chunk,
             aero_checkpoint_chunks=False,
-            isorropia_compat=isorropia_compat_from_config(isorropia_reverse_bugfix=args.isorropia_reverse_bugfix),
+            isorropia_compat=isorropia_compat_from_config(
+                isorropia_reverse_bugfix=args.isorropia_reverse_bugfix,
+                isorropia_sulfate_poor=args.isorropia_sulfate_poor,
+            ),
             enable_grav_setl=grav_setl_enabled,
             enable_pvo3=pvo3_enabled,
             enable_sfc_hono=sfc_hono_enabled,
@@ -479,6 +493,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
                 "receptor": receptor_meta,
                 "aqchem_smooth_ph": bool(args.aqchem_smooth_ph),
                 "isorropia_reverse_bugfix": bool(args.isorropia_reverse_bugfix),
+                "isorropia_sulfate_poor": str(args.isorropia_sulfate_poor),
                 "enable_sfc_hono": bool(sfc_hono_enabled),
                 "hadv_cfl": float(args.hadv_cfl),
                 "enable_pvo3": bool(pvo3_enabled),

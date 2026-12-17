@@ -660,6 +660,7 @@ def test_minimal_run_yaml_defaults_match_epa_run_script(tmp_path: Path) -> None:
         assert a.hadv_cfl == 0.95  # CTM_ADV_CFL 0.95
         assert a.disable_abflux is False and a.disable_grav_setl is False  # CTM_ABFLUX Y, CTM_GRAV_SETL Y
         assert a.isorropia_reverse_bugfix is False
+        assert a.isorropia_sulfate_poor == "cmaq"
     run_args = parse_args_with_config(
         run_mod.build_arg_parser(), ["--config", str(cfg)], section="run", required_fields=("bundle_dir", "output_dir")
     )
@@ -702,3 +703,47 @@ def test_section_aliases_do_not_shadow_parser_dests(script: str, section: str):
     dests = {a.dest for a in mod.build_arg_parser()._actions}
     clash = sorted(k for k in _SECTION_KEY_ALIASES.get(section, {}) if k in dests)
     assert clash == []
+
+
+def test_isorropia_sulfate_poor_yaml_config(tmp_path: Path):
+    """`isorropia_sulfate_poor` defaults to 'cmaq', accepts 'exact', rejects invalid values."""
+    run_mod = _load_script_module("scripts/run_12se1_gpu.py", "_test_run_iso_sp")
+    ver_mod = _load_script_module("scripts/verify_12se1_sensitivities.py", "_test_ver_iso_sp")
+    hvp_mod = _load_script_module("scripts/verify_hvp_bruteforce_sweep.py", "_test_hvp_iso_sp")
+
+    cfg_exact = tmp_path / "exact.yaml"
+    cfg_exact.write_text(
+        "bundle_dir: ./b\noutput_dir: ./o\nadvanced:\n  isorropia_sulfate_poor: exact\n",
+        encoding="utf-8",
+    )
+    for mod, section in ((run_mod, "run"), (ver_mod, "verify"), (hvp_mod, "run")):
+        args = parse_yaml_only_config(
+            mod.build_arg_parser(), [str(cfg_exact)], section=section, required_fields=("bundle_dir", "output_dir")
+        )
+        assert args.isorropia_sulfate_poor == "exact"
+
+    cfg_bad = tmp_path / "bad.yaml"
+    cfg_bad.write_text(
+        "bundle_dir: ./b\noutput_dir: ./o\nadvanced:\n  isorropia_sulfate_poor: bogus\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="isorropia_sulfate_poor"):
+        parse_yaml_only_config(
+            run_mod.build_arg_parser(), [str(cfg_bad)], section="run", required_fields=("bundle_dir", "output_dir")
+        )
+
+    # Shipped configs parse cleanly with isorropia_sulfate_poor == 'cmaq'
+    root = Path(__file__).resolve().parents[1]
+    for cfg_rel, section in (
+        ("configs/12se1_cmaq_v6.0_benchmark_parity.yaml", "run"),
+        ("configs/12se1_cmaq_v6.0_benchmark_parity.yaml", "verify"),
+        ("configs/run_12se1.yaml", "run"),
+        ("configs/12se1_atlanta_o3_adjoint.yaml", "run"),
+        ("configs/12se1_atlanta_o3_hvp.yaml", "run"),
+        ("configs/cracmm3_template.yaml", "run"),
+    ):
+        mod = ver_mod if section == "verify" else run_mod
+        a = parse_yaml_only_config(
+            mod.build_arg_parser(), [str(root / cfg_rel)], section=section, required_fields=("bundle_dir", "output_dir")
+        )
+        assert a.isorropia_sulfate_poor == "cmaq"

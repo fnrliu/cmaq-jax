@@ -1665,22 +1665,35 @@ def test_reuse_forward_dir_ignores_volinorg_stop_grad_coarse_rev_mismatch(tmp_pa
 
 
 def test_isorropia_compat_config_and_routing(aero_table, monkeypatch):
-    """CALCM8 always on; `isorropia_reverse_bugfix` sets the reverse (coarse) solver only."""
+    """CALCM8 always on; `isorropia_sulfate_poor` sets forward O7; `isorropia_reverse_bugfix` sets reverse only."""
     import cmaq_jax.volinorg as vo
     from cmaq_jax.isorropia import IsorropiaCompat, as_isorropia_compat, isorropia_compat_from_config
 
-    assert isorropia_compat_from_config() == IsorropiaCompat(calcm8=True, reverse_activity=True)
-    assert isorropia_compat_from_config(isorropia_reverse_bugfix=True) == IsorropiaCompat(calcm8=True, reverse_activity=False)
-    assert as_isorropia_compat(True) == IsorropiaCompat(True, True)
-    assert as_isorropia_compat(False) == IsorropiaCompat(False, False)
+    assert isorropia_compat_from_config() == IsorropiaCompat(
+        calcm8=True, reverse_activity=True, sulfate_poor="cmaq"
+    )
+    assert isorropia_compat_from_config(isorropia_reverse_bugfix=True) == IsorropiaCompat(
+        calcm8=True, reverse_activity=False, sulfate_poor="cmaq"
+    )
+    assert isorropia_compat_from_config(isorropia_sulfate_poor="exact") == IsorropiaCompat(
+        calcm8=True, reverse_activity=True, sulfate_poor="exact"
+    )
+    assert isorropia_compat_from_config(
+        isorropia_reverse_bugfix=True, isorropia_sulfate_poor="exact"
+    ) == IsorropiaCompat(calcm8=True, reverse_activity=False, sulfate_poor="exact")
+    with pytest.raises(ValueError, match="isorropia_sulfate_poor"):
+        isorropia_compat_from_config(isorropia_sulfate_poor="invalid")
 
-    # Routing: record the flag each ISORROPIA call receives while volinorg_step traces.
+    assert as_isorropia_compat(True) == IsorropiaCompat(True, True, "cmaq")
+    assert as_isorropia_compat(False) == IsorropiaCompat(False, False, "exact")
+
+    # Routing: record the flags each ISORROPIA call receives while volinorg_step traces.
     seen: dict[str, list] = {"fwd": [], "rev": []}
     orig_fwd, orig_rev = vo.isorropia_forward, vo._isorropia_reverse_with_x
 
-    def _fwd(*args, cmaq_iso_compat, **kwargs):
-        seen["fwd"].append(cmaq_iso_compat)
-        return orig_fwd(*args, cmaq_iso_compat=cmaq_iso_compat, **kwargs)
+    def _fwd(*args, cmaq_iso_compat, sulfate_poor=None, **kwargs):
+        seen["fwd"].append((cmaq_iso_compat, sulfate_poor))
+        return orig_fwd(*args, cmaq_iso_compat=cmaq_iso_compat, sulfate_poor=sulfate_poor, **kwargs)
 
     def _rev(*args, cmaq_iso_compat, **kwargs):
         seen["rev"].append(cmaq_iso_compat)
@@ -1698,10 +1711,14 @@ def test_isorropia_compat_config_and_routing(aero_table, monkeypatch):
             jnp.asarray(case.rh), case.dt, case.so4rate, minchk=True, isorropia_compat=flags,
         )
 
-    # Opposite pairings, so a forward/reverse mix-up fails.
-    for flags in (IsorropiaCompat(calcm8=True, reverse_activity=False), IsorropiaCompat(calcm8=False, reverse_activity=True)):
+    # Opposite pairings, so a forward/reverse or sulfate_poor mix-up fails.
+    for flags in (
+        IsorropiaCompat(calcm8=True, reverse_activity=False, sulfate_poor="cmaq"),
+        IsorropiaCompat(calcm8=True, reverse_activity=True, sulfate_poor="exact"),
+        IsorropiaCompat(calcm8=False, reverse_activity=True, sulfate_poor="exact"),
+    ):
         _run(flags)
-        assert seen["fwd"] and all(v is flags.calcm8 for v in seen["fwd"]), seen
+        assert seen["fwd"] and all(v == (flags.calcm8, flags.sulfate_poor) for v in seen["fwd"]), seen
         assert seen["rev"] and all(v is flags.reverse_activity for v in seen["rev"]), seen
 
     # The default equals the explicit CMAQ v6.0 settings.
@@ -1709,5 +1726,5 @@ def test_isorropia_compat_config_and_routing(aero_table, monkeypatch):
         aero_table, case.state, case.gas, jnp.asarray(case.temp), jnp.asarray(case.pres),
         jnp.asarray(case.rh), case.dt, case.so4rate, minchk=True,
     )
-    res_pair = _run(IsorropiaCompat(True, True))
+    res_pair = _run(IsorropiaCompat(True, True, "cmaq"))
     np.testing.assert_array_equal(np.asarray(res_default.aero.mass), np.asarray(res_pair.aero.mass))

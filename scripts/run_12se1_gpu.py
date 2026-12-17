@@ -1137,6 +1137,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--isorropia-sulfate-poor",
+        type=str,
+        choices=("cmaq", "exact"),
+        default="cmaq",
+        help=(
+            "Forward-mode ISORROPIA II solver in sulfate-poor subcase O7: "
+            "'cmaq' (default) reproduces CMAQ v6.0 Fortran CALCO7 (isofwd.f:7285-7520: PSI4>=0 clamp, "
+            "HSO4-=0 during iteration, single post-convergence CALCHS4); "
+            "'exact' solves exact simultaneous gas-aerosol equilibrium in O7 while keeping CALCM8 on."
+        ),
+    )
+    p.add_argument(
         "--enable-sfc-hono",
         type=parse_bool_or_auto,
         default="auto",
@@ -1681,7 +1693,10 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
     else:
         volinorg_stop_grad_coarse_rev = False
 
-    iso_compat = isorropia_compat_from_config(isorropia_reverse_bugfix=args.isorropia_reverse_bugfix)
+    iso_compat = isorropia_compat_from_config(
+        isorropia_reverse_bugfix=args.isorropia_reverse_bugfix,
+        isorropia_sulfate_poor=args.isorropia_sulfate_poor,
+    )
 
     if args.chem_solver == "ebi" and args.mode != "forward":
         raise ValueError(
@@ -1731,6 +1746,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "enable_pvo3": bool(pvo3_enabled),
         "enable_sfc_hono": bool(sfc_hono_enabled),
         "isorropia_reverse_bugfix": bool(args.isorropia_reverse_bugfix),
+        "isorropia_sulfate_poor": str(args.isorropia_sulfate_poor),
         "enable_phot_cloud_optics": bool(phot_cloud_optics_enabled),
         "phot_use_acm_cloud": bool(phot_use_acm_cloud),
         "enable_online_aero_depv": bool(online_aero_depv_enabled),
@@ -1875,6 +1891,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         f"phot_cld={phot_cloud_optics_enabled}[acm={phot_use_acm_cloud}], "
         f"online_aero_depv={online_aero_depv_enabled}, abflux={abflux_enabled}, "
         f"pvo3={pvo3_enabled}, sfc_hono={sfc_hono_enabled}, isorropia_reverse_bugfix={args.isorropia_reverse_bugfix}, "
+        f"isorropia_sulfate_poor={args.isorropia_sulfate_poor}, "
         f"aqchem_smooth_ph={aqchem_smooth_ph}, volinorg_stop_grad_coarse_rev={volinorg_stop_grad_coarse_rev})",
         flush=True,
     )
@@ -1934,6 +1951,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "pvo3_enabled": pvo3_enabled,
         "sfc_hono_enabled": sfc_hono_enabled,
         "isorropia_reverse_bugfix": bool(args.isorropia_reverse_bugfix),
+        "isorropia_sulfate_poor": str(args.isorropia_sulfate_poor),
         "aqchem_smooth_ph": bool(aqchem_smooth_ph),
         "volinorg_stop_grad_coarse_rev": bool(volinorg_stop_grad_coarse_rev),
         "chunking": {

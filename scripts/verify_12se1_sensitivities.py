@@ -247,6 +247,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--isorropia-sulfate-poor",
+        type=str,
+        choices=("cmaq", "exact"),
+        default="cmaq",
+        help=(
+            "Forward-mode ISORROPIA II solver in sulfate-poor subcase O7: "
+            "'cmaq' (default) reproduces CMAQ v6.0 CALCO7 (isofwd.f:7285-7520); "
+            "'exact' solves exact simultaneous equilibrium in O7 while keeping CALCM8 on."
+        ),
+    )
+    p.add_argument(
         "--volinorg-stop-grad-coarse-rev",
         type=str,
         choices=("auto", "true", "false"),
@@ -376,7 +387,10 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
 
     nz, ny, nx, _ = state0.conc.shape
     n_cells = nz * ny * nx
-    iso_compat = isorropia_compat_from_config(isorropia_reverse_bugfix=args.isorropia_reverse_bugfix)
+    iso_compat = isorropia_compat_from_config(
+        isorropia_reverse_bugfix=args.isorropia_reverse_bugfix,
+        isorropia_sulfate_poor=args.isorropia_sulfate_poor,
+    )
 
     chunk_profile = resolve_auto_chunk_profile(
         nz=nz,
@@ -935,6 +949,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "pvo3_enabled": pvo3_enabled,
         "sfc_hono_enabled": sfc_hono_enabled,
         "isorropia_reverse_bugfix": bool(args.isorropia_reverse_bugfix),
+        "isorropia_sulfate_poor": str(args.isorropia_sulfate_poor),
         "volinorg_stop_grad_coarse_rev": bool(volinorg_stop_grad_coarse_rev),
         "fd_eps": eps,
         "smooth_ph_check": smooth_ph_check,
