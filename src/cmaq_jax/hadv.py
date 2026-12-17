@@ -52,6 +52,7 @@ import jax
 import jax.numpy as jnp
 
 from cmaq_jax.ppm import hppm_1d
+from cmaq_jax.profiling import op_scope
 
 _ZFDBC_SMALL: float = 1.0e-3  # Minimum wind speed for ZFDBC extrapolation [m s^-1]
 _DEFAULT_CFL_MAX: float = 0.75  # CMAQ default horizontal advection CFL limit
@@ -499,6 +500,7 @@ def _pack_coupled_bcon(
     return bw, be, bs, bn
 
 
+@op_scope("hadv")
 def hadv_coupled_step(
     q: jax.Array,
     rhoj: jax.Array,

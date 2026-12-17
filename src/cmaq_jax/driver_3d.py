@@ -134,6 +134,7 @@ from .state import (
 from .vdiff import air_density_kg_m3, vdiff_step
 from .volinorg import AERO_DYN_TSTEP
 from .zadv import zadv_coupled_step
+from cmaq_jax.profiling import op_scope
 
 SplittingScheme = Literal["strang", "sequential"]
 PrecisionMode = Literal["fp64", "mixed"]
@@ -1119,6 +1120,7 @@ def _resolve_sfc_hono_inputs(
     return idx_tuple, lai_2d, purb_2d
 
 
+@op_scope("vdiff")
 def vdiff_3d_step(
     state: State3D,
     met: Met3D,
@@ -1722,6 +1724,7 @@ def _merge_opt_ebi_step_diagnostics(
     return _merge_ebi_step_diagnostics(acc, inc_norm)
 
 
+@op_scope("chem")
 def chem_3d_step(
     rtab: RateTable,
     ktab: KineticsTable,

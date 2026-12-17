@@ -78,6 +78,7 @@ from .volinorg import (
     VolInorgGas,
     volinorg_step,
 )
+from cmaq_jax.profiling import op_scope
 
 # Physical & CMAQ unit-conversion constants (const_mod.f90 / aero_driver.F / aerosol_inlets.F)
 MWAIR: float = 28.9628  # Mean molecular weight of dry air [g mol^-1]
@@ -779,6 +780,7 @@ def _extract_het_gas_conc(aero_map: AeroMechMap, conc: jax.Array) -> HetGasConc:
     )
 
 
+@op_scope("hetchem")
 def compute_khetero_3d(
     aero_map: AeroMechMap,
     aero: AeroState,
@@ -1047,6 +1049,7 @@ def hetchem_update_aero_srf(
 # ---------------------------------------------------------------------------
 # 3D AERO_DRIVER entry point with optional vertical-layer chunked scan
 # ---------------------------------------------------------------------------
+@op_scope("aero")
 def aero_3d_step(
     aero_map: AeroMechMap,
     conc: jax.Array,

@@ -37,6 +37,7 @@ from typing import Literal
 import equinox.internal as eqxi
 import jax
 import jax.numpy as jnp
+from cmaq_jax.profiling import op_scope
 
 # Exact CMAQ v6.0 hcdiff3d.F multiscale diffusivity & CFL parameters
 _KH: float = 2000.0  # Base eddy diffusivity at DXB = 4 km [m^2 s^-1]
@@ -408,6 +409,7 @@ def compute_hdiff_substeps(
     return nsteps, dt
 
 
+@op_scope("hdiff")
 def hdiff_coupled_step(
     q: jax.Array,
     rhoj: jax.Array,

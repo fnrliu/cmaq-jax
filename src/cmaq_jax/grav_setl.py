@@ -30,6 +30,7 @@ import jax.numpy as jnp
 
 from .aero_data import AeroState, AeroTable
 from .getpar import getpar
+from cmaq_jax.profiling import op_scope
 
 # Exact CMAQ v6.0 aero_sedv.F / sedimentation.F / const_mod.f90 constants
 _STDATMPA: float = 101325.0  # Standard atmospheric pressure [Pa]
@@ -196,6 +197,7 @@ def _apply_sedi_flux_1step(
     return x + (flux_in - flux_out) / dz_b
 
 
+@op_scope("grav_setl")
 def grav_setl_3d_step(
     table: AeroTable,
     aero: AeroState,

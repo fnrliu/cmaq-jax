@@ -57,6 +57,7 @@ from .phot_data import (
     PhotTable,
 )
 from .rates import COEF1
+from cmaq_jax.profiling import op_scope
 
 # Exact CMAQ physical constants from external/CMAQ/CCTM/src/util/util/const_mod.f90
 CMAQ_PI = 3.14159265
@@ -2119,6 +2120,7 @@ def _normalize_optional_arg(
     )
 
 
+@op_scope("phot")
 def phot_3d_step(
     phot_table: PhotTable,
     optics_table: OpticsTable,

@@ -35,6 +35,7 @@ import jax.numpy as jnp
 from .aero_data import AeroState
 from .aq_data import AqDataTable
 from .aqchem import aq_map_step, scavwdep
+from cmaq_jax.profiling import op_scope
 
 # ---------------------------------------------------------------------------
 # Exact CMAQ v6.0 const_mod.f90 / rescld.F / convcld_acm.F / cldproc_acm.F constants
@@ -2510,6 +2511,7 @@ def _convcld_packed_3d(
     return cgrd_fin, conv_dep, conv_hp, subtrans, conv_ok
 
 
+@op_scope("cldproc")
 def cldproc_3d_step(
     table: AqDataTable,
     conc: jax.Array,

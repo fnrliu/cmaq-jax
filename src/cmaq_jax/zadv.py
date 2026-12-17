@@ -44,6 +44,7 @@ from cmaq_jax.ppm import (
     ppm_cell_outfluxes,
     ppm_reconstruct_nonuniform,
 )
+from cmaq_jax.profiling import op_scope
 
 _VPPM_EPSF: float = 1.0e-3  # Relative mass-flux tolerance in vppm.F
 _VPPM_MAXCNT: int = 50  # Max velocity-adjustment iterations in vppm.F
@@ -423,6 +424,7 @@ def _zadv_column(
     return state_final, vel_final
 
 
+@op_scope("zadv")
 def zadv_coupled_step(
     q: jax.Array,
     rhoj: jax.Array,
