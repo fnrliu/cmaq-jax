@@ -1,0 +1,256 @@
+PROGRAM CLDPROC_DRIVER
+  USE RUNTIME_VARS
+  USE GRID_CONF
+  USE CGRID_SPCS
+  USE AERO_DATA
+  USE PRECURSOR_DATA
+  USE AQ_DATA
+  USE HLCONST_MOD, ONLY: HLCONST_INIT
+  USE ASX_DATA_MOD
+  USE PHOT_MOD
+  USE HARNESS_CAPTURE
+  USE CENTRALIZED_IO_MODULE
+  USE UTILIO_DEFN
+  IMPLICIT NONE
+
+  CHARACTER( 32 )  :: MODE
+  CHARACTER( 256 ) :: IN_PATH, OUT_PATH
+  INTEGER :: NARGS, IU_IN, IU_OUT, I, K, LAY, SPC
+  INTEGER :: N_COLS, N_LAYS_IN, DT_SEC, N_SPC_IN
+  REAL( 8 ) :: METSTEP_HR, DX1_M
+  REAL( 8 ), ALLOCATABLE :: BUF1D( : ), BUF2D( :, : )
+  REAL, POINTER :: CGRID_PTR( :, :, :, : )
+  REAL, TARGET, ALLOCATABLE :: CGRID_BUF( :, :, :, : )
+  INTEGER :: JDATE, JTIME, TSTEP( 3 )
+  LOGICAL :: OK
+
+  ! Direct AQCHEM mode variables
+  INTEGER :: N_CELLS, IC
+  REAL( 8 ) :: AQ_IN( 11 )
+  REAL( 8 ) :: GAS_D( N_AQ_GAS ), AER_D( N_AQ_AER, N_MODE )
+  REAL( 8 ) :: GWDEP_D( N_AQ_GAS ), AWDEP_D( N_AQ_AER, N_MODE )
+  REAL( 8 ) :: HPWDEP_D, BETASO4_D
+  REAL :: TEMP_R, PRES_R, TAUCLD_R, PRCRATE_R, WCAVG_R, WTAVG_R, AIRM_R
+  REAL :: ALFA0_R, ALFA2_R, ALFA3_R, COSZ_R, HPWDEP_R
+
+  INTERFACE
+    SUBROUTINE CLDPROC( CGRID, JDATE, JTIME, TSTEP )
+      REAL, POINTER :: CGRID( :, :, :, : )
+      INTEGER :: JDATE, JTIME, TSTEP( 3 )
+    END SUBROUTINE CLDPROC
+    SUBROUTINE AQCHEM( JDATE, JTIME, TEMP, PRES_PA, TAUCLD, PRCRATE, &
+                       WCAVG, WTAVG, AIRM, ALFA0, ALFA2, ALFA3, GAS, &
+                       AEROSOL, GASWDEP, AERWDEP, HPWDEP, BETASO4,   &
+                       COSZ )
+      INTEGER,   INTENT( IN )    :: JDATE, JTIME
+      REAL,      INTENT( IN )    :: TEMP, PRES_PA, TAUCLD, PRCRATE, WCAVG, WTAVG, AIRM
+      REAL,      INTENT( IN )    :: ALFA0, ALFA2, ALFA3, COSZ
+      REAL( 8 ), INTENT( INOUT ) :: GAS( : ), AEROSOL( :, : )
+      REAL( 8 ), INTENT( OUT )   :: GASWDEP( : ), AERWDEP( :, : ), BETASO4
+      REAL,      INTENT( OUT )   :: HPWDEP
+    END SUBROUTINE AQCHEM
+  END INTERFACE
+
+  NARGS = COMMAND_ARGUMENT_COUNT()
+  IF ( NARGS .LT. 5 ) THEN
+    WRITE( 0, * ) 'Usage: cldproc_driver <dump_species|cldproc|aqchem> <gc.nml> <ae.nml> <nr.nml> <tr.nml> [in.bin out.bin]'
+    STOP 2
+  END IF
+
+  CALL GET_COMMAND_ARGUMENT( 1, MODE )
+  CALL GET_COMMAND_ARGUMENT( 2, GC_NAMELIST )
+  CALL GET_COMMAND_ARGUMENT( 3, AE_NAMELIST )
+  CALL GET_COMMAND_ARGUMENT( 4, NR_NAMELIST )
+  CALL GET_COMMAND_ARGUMENT( 5, TR_NAMELIST )
+
+  OPEN( UNIT=LOGDEV, FILE='/dev/null', STATUS='OLD' )
+
+  OK = CGRID_SPCS_INIT()
+  IF ( .NOT. OK ) THEN
+    WRITE( 0, * ) 'ERROR: CGRID_SPCS_INIT failed'
+    STOP 1
+  END IF
+  CALL MAP_AERO()
+  CALL MAP_PRECURSOR()
+  CALL HLCONST_INIT()
+  CALL AQ_DATA_INIT()
+
+  IF ( TRIM( MODE ) .EQ. 'dump_species' ) THEN
+    WRITE( *, '(A,I6)' ) 'NSPCSD ', NSPCSD
+    WRITE( *, '(A,I6,I6,I6,I6)' ) 'COUNTS ', N_GC_SPC, N_AE_SPC, N_NR_SPC, N_TR_SPC
+    WRITE( *, '(A,I6,I6,I6,I6)' ) 'STARTS ', GC_STRT, AE_STRT, NR_STRT, TR_STRT
+    DO I = 1, NSPCSD
+      WRITE( *, '(A,I4,1X,A16,1X,ES16.8,1X,L1,L1,L1,L1,L1)' ) 'CGRID ', I, &
+        CGRID_NAME( I ), CGRID_MW( I ), CGRID_MASK_GAS( I ), CGRID_MASK_AERO( I ), &
+        CGRID_MASK_NUM( I ), CGRID_MASK_SRF( I ), CGRID_MASK_NR( I )
+    END DO
+    WRITE( *, '(A,I6)' ) 'N_SPC_WDEP ', N_SPC_WDEP
+    DO I = 1, N_GC_WDEP
+      WRITE( *, '(A,I4,1X,A16)' ) 'WDEP_GC ', I, GC_WDEP( I )
+    END DO
+    DO I = 1, N_AE_WDEP
+      WRITE( *, '(A,I4,1X,A16)' ) 'WDEP_AE ', I, AE_WDEP( I )
+    END DO
+    DO I = 1, N_NR_WDEP
+      WRITE( *, '(A,I4,1X,A16)' ) 'WDEP_NR ', I, NR_WDEP( I )
+    END DO
+    DO I = 1, N_TR_WDEP
+      WRITE( *, '(A,I4,1X,A16)' ) 'WDEP_TR ', I, TR_WDEP( I )
+    END DO
+    STOP 0
+  END IF
+
+  IF ( NARGS .LT. 7 ) THEN
+    WRITE( 0, * ) 'ERROR: in.bin and out.bin required for mode ', TRIM( MODE )
+    STOP 2
+  END IF
+  CALL GET_COMMAND_ARGUMENT( 6, IN_PATH )
+  CALL GET_COMMAND_ARGUMENT( 7, OUT_PATH )
+
+  IF ( TRIM( MODE ) .EQ. 'aqchem' ) THEN
+    IU_IN = 21
+    IU_OUT = 22
+    OPEN( UNIT=IU_IN,  FILE=TRIM( IN_PATH ),  ACCESS='STREAM', FORM='UNFORMATTED', STATUS='OLD' )
+    OPEN( UNIT=IU_OUT, FILE=TRIM( OUT_PATH ), ACCESS='STREAM', FORM='UNFORMATTED', STATUS='REPLACE' )
+    READ( IU_IN ) N_CELLS
+    WRITE( IU_OUT ) N_CELLS, N_AQ_GAS, N_AQ_AER, N_MODE
+    JDATE = 2022182
+    JTIME = 120000
+    DO IC = 1, N_CELLS
+      READ( IU_IN ) AQ_IN
+      READ( IU_IN ) GAS_D
+      READ( IU_IN ) AER_D
+      TEMP_R    = REAL( AQ_IN( 1 ) )
+      PRES_R    = REAL( AQ_IN( 2 ) )
+      TAUCLD_R  = REAL( AQ_IN( 3 ) )
+      PRCRATE_R = REAL( AQ_IN( 4 ) )
+      WCAVG_R   = REAL( AQ_IN( 5 ) )
+      WTAVG_R   = REAL( AQ_IN( 6 ) )
+      AIRM_R    = REAL( AQ_IN( 7 ) )
+      ALFA0_R   = REAL( AQ_IN( 8 ) )
+      ALFA2_R   = REAL( AQ_IN( 9 ) )
+      ALFA3_R   = REAL( AQ_IN( 10 ) )
+      COSZ_R    = REAL( AQ_IN( 11 ) )
+      GWDEP_D   = 0.0D0
+      AWDEP_D   = 0.0D0
+      HPWDEP_R  = 0.0
+      BETASO4_D = 0.0D0
+      CALL AQCHEM( JDATE, JTIME, TEMP_R, PRES_R, TAUCLD_R, PRCRATE_R, &
+                   WCAVG_R, WTAVG_R, AIRM_R, ALFA0_R, ALFA2_R, ALFA3_R, &
+                   GAS_D, AER_D, GWDEP_D, AWDEP_D, HPWDEP_R, BETASO4_D, &
+                   COSZ_R )
+      HPWDEP_D  = DBLE( HPWDEP_R )
+      WRITE( IU_OUT ) GAS_D
+      WRITE( IU_OUT ) AER_D
+      WRITE( IU_OUT ) GWDEP_D
+      WRITE( IU_OUT ) AWDEP_D
+      WRITE( IU_OUT ) HPWDEP_D, BETASO4_D
+      WRITE( IU_OUT ) DBLE( FRACAIT )
+    END DO
+    CLOSE( IU_IN )
+    CLOSE( IU_OUT )
+    STOP 0
+  END IF
+
+  ! Default mode: cldproc single-column replay
+  IU_IN = 21
+  IU_OUT = 22
+  OPEN( UNIT=IU_IN,  FILE=TRIM( IN_PATH ),  ACCESS='STREAM', FORM='UNFORMATTED', STATUS='OLD' )
+  OPEN( UNIT=IU_OUT, FILE=TRIM( OUT_PATH ), ACCESS='STREAM', FORM='UNFORMATTED', STATUS='REPLACE' )
+
+  READ( IU_IN ) N_COLS, N_LAYS_IN, DT_SEC, N_SPC_IN
+  READ( IU_IN ) METSTEP_HR, DX1_M
+
+  IF ( N_SPC_IN .NE. NSPCSD ) THEN
+    WRITE( 0, * ) 'ERROR: N_SPC_IN=', N_SPC_IN, ' != NSPCSD=', NSPCSD
+    STOP 1
+  END IF
+
+  NCOLS = 1
+  NROWS = 1
+  GL_NCOLS = 1
+  GL_NROWS = 1
+  NLAYS = N_LAYS_IN
+  XCELL_GD = DX1_M
+  YCELL_GD = DX1_M
+  file_tstep( f_met ) = SEC2TIME( NINT( METSTEP_HR * 3600.0D0 ) )
+
+  ALLOCATE( H_TA( 1, 1, NLAYS ), H_PRES( 1, 1, NLAYS ), H_QV( 1, 1, NLAYS ) )
+  ALLOCATE( H_ZF( 1, 1, NLAYS ), H_ZH( 1, 1, NLAYS ), H_DENS( 1, 1, NLAYS ) )
+  ALLOCATE( H_QC( 1, 1, NLAYS ), H_QI( 1, 1, NLAYS ), H_QR( 1, 1, NLAYS ) )
+  ALLOCATE( H_QS( 1, 1, NLAYS ), H_QG( 1, 1, NLAYS ) )
+  ALLOCATE( H_PBL( 1, 1 ), H_RN( 1, 1 ), H_RC( 1, 1 ) )
+  ALLOCATE( GRID_DATA%LWMASK( 1, 1 ), MET_DATA%COSZEN( 1, 1 ) )
+  ALLOCATE( CGRID_BUF( 1, 1, NLAYS, NSPCSD ) )
+  ALLOCATE( BUF1D( NLAYS ), BUF2D( NLAYS, NSPCSD ) )
+  IF ( ALLOCATED( RJ ) ) DEALLOCATE( RJ, RJ_RES, RJ_SUB )
+  ALLOCATE( RJ( 1, 1, NLAYS, 2 ), RJ_RES( 1, 1, NLAYS, 2 ), RJ_SUB( 1, 1, NLAYS, 2 ) )
+  RJ = 0.0
+  RJ_RES = 0.0
+  RJ_SUB = 0.0
+
+  CGRID_PTR => CGRID_BUF
+
+  JDATE = 2022182
+  JTIME = 0
+  TSTEP( 1 ) = SEC2TIME( DT_SEC )
+  TSTEP( 2 ) = SEC2TIME( DT_SEC )
+  TSTEP( 3 ) = SEC2TIME( DT_SEC )
+
+  ! Warm-up call to run CLDPROC FIRSTIME allocation block (which returns immediately)
+  H_RC = 0.0
+  H_RN = 0.0
+  CGRID_BUF = 0.0
+  CALL CLDPROC( CGRID_PTR, JDATE, JTIME, TSTEP )
+
+  WRITE( IU_OUT ) N_COLS, NLAYS, NSPCSD, N_SPC_WDEP
+
+  DO K = 1, N_COLS
+    READ( IU_IN ) BUF1D; H_TA( 1, 1, : )   = REAL( BUF1D )
+    READ( IU_IN ) BUF1D; H_PRES( 1, 1, : ) = REAL( BUF1D )
+    READ( IU_IN ) BUF1D; H_QV( 1, 1, : )   = REAL( BUF1D )
+    READ( IU_IN ) BUF1D; H_ZF( 1, 1, : )   = REAL( BUF1D )
+    READ( IU_IN ) BUF1D; H_ZH( 1, 1, : )   = REAL( BUF1D )
+    READ( IU_IN ) BUF1D; H_DENS( 1, 1, : ) = REAL( BUF1D )
+    READ( IU_IN ) BUF1D; H_QC( 1, 1, : )   = REAL( BUF1D )
+    READ( IU_IN ) BUF1D; H_QI( 1, 1, : )   = REAL( BUF1D )
+    READ( IU_IN ) BUF1D; H_QR( 1, 1, : )   = REAL( BUF1D )
+    READ( IU_IN ) BUF1D; H_QS( 1, 1, : )   = REAL( BUF1D )
+    READ( IU_IN ) BUF1D; H_QG( 1, 1, : )   = REAL( BUF1D )
+
+    READ( IU_IN ) AQ_IN( 1:5 )
+    H_PBL( 1, 1 )            = REAL( AQ_IN( 1 ) )
+    H_RN( 1, 1 )             = REAL( AQ_IN( 2 ) )
+    H_RC( 1, 1 )             = REAL( AQ_IN( 3 ) )
+    GRID_DATA%LWMASK( 1, 1 ) = REAL( AQ_IN( 4 ) )
+    MET_DATA%COSZEN( 1, 1 )  = REAL( AQ_IN( 5 ) )
+
+    READ( IU_IN ) BUF2D
+    DO SPC = 1, NSPCSD
+      DO LAY = 1, NLAYS
+        CGRID_BUF( 1, 1, LAY, SPC ) = REAL( BUF2D( LAY, SPC ) )
+      END DO
+    END DO
+
+    CAPTURED_WDEP1 = .FALSE.
+    CAPTURED_WDEP2 = .FALSE.
+    CALL CLDPROC( CGRID_PTR, JDATE, JTIME, TSTEP )
+
+    IF ( .NOT. CAPTURED_WDEP1 .OR. .NOT. CAPTURED_WDEP2 ) THEN
+      WRITE( 0, * ) 'ERROR: CLDPROC did not write WDEP1/WDEP2 on col ', K
+      STOP 1
+    END IF
+
+    DO SPC = 1, NSPCSD
+      DO LAY = 1, NLAYS
+        BUF2D( LAY, SPC ) = DBLE( CGRID_BUF( 1, 1, LAY, SPC ) )
+      END DO
+    END DO
+    WRITE( IU_OUT ) BUF2D
+    WRITE( IU_OUT ) DBLE( CAP_TOT_DEP( 1, 1, 1:N_SPC_WDEP+1 ) )
+    WRITE( IU_OUT ) DBLE( CAP_CONV_DEP( 1, 1, 1:N_SPC_WDEP+12 ) )
+  END DO
+
+  CLOSE( IU_IN )
+  CLOSE( IU_OUT )
+END PROGRAM CLDPROC_DRIVER
