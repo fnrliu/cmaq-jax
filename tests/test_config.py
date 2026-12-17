@@ -321,6 +321,7 @@ def test_positive_boolean_aliases_and_conflict_rejection(tmp_path: Path):
         "  soil_no: false\n"
         "  pt3d: true\n"
         "  ssemis: false\n"
+        "  mgemis: false\n"
         "  ltng: false\n"
         "  wbdust: true\n"
         "  brown_veg: false\n"
@@ -334,6 +335,7 @@ def test_positive_boolean_aliases_and_conflict_rejection(tmp_path: Path):
     assert pa.disable_soil_no is True
     assert pa.disable_pt3d is False
     assert pa.disable_ssemis is True
+    assert pa.disable_mgemis is True
     assert pa.disable_ltng is True
     assert pa.enable_wbdust is True
     assert pa.disable_brown_veg is True

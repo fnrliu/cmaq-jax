@@ -53,6 +53,7 @@ emissions:
   soil_no: true                    # BEIS4 soil NO (hrno.F)
   pt3d: true                       # CTM_PT3DEMIS=Y (elevated point/fire plumes)
   ssemis: true                     # Sea-spray aerosol emissions (SSEMIS.F)
+  mgemis: true                     # Marine DMS gas emissions (MGEMIS.F; CTM_OCEAN_CHEM=Y)
   ltng: true                       # CTM_LTNG_NO=Y (lightning NO)
   wbdust: true                     # CTM_WB_DUST=Y (windblown dust)
   brown_veg: true                  # CTM_BROWN_VEG=Y (PV/NPV scaling in WBDUST)

@@ -1033,6 +1033,7 @@ def _write_bundle_manifest(
         f"  Biogenics (BEIS4)    : {physics['beis4']} (soil_no={physics['soil_no']})",
         f"  Point sources (PT3D) : {physics['pt3d']} ({len(discovered['pt3d_streams'])} streams, ipvert={physics['pt3d_ipvert']})",
         f"  Sea spray (SSEMIS)   : {physics['ssemis']}",
+        f"  Marine DMS (MGEMIS)  : {physics['mgemis']}",
         f"  Windblown dust       : {physics['wbdust']} (brown_veg={physics['wbdust_brown_veg']})",
         f"  Lightning NO (LTNG)  : {physics['ltng']}",
         f"  Upper-trop PV O3     : {summary['has_pvo3']}",
@@ -1201,6 +1202,7 @@ def build_arg_parser(*, default_dates: str | None = None) -> argparse.ArgumentPa
     p.add_argument("--disable-soil-no", action="store_true", help="Skip BEIS4 soil NO (hrno.F) while keeping BVOCs.")
     p.add_argument("--disable-pt3d", action="store_true", help="Skip inline PT3D elevated point-source & fire plumes.")
     p.add_argument("--disable-ssemis", action="store_true", help="Skip inline sea-spray aerosol emissions (SSEMIS.F).")
+    p.add_argument("--disable-mgemis", action="store_true", help="Skip inline marine DMS gas emissions (MGEMIS.F).")
     p.add_argument("--disable-ltng", action="store_true", help="Skip inline lightning NO emissions (LTNG_DEFN.F).")
     p.add_argument("--disable-cldproc", action="store_true", help="Skip packing CloudMet3D fields for inline CLDPROC.")
     p.add_argument("--ltng-parms", type=Path, default=None, help="Optional override path for LTNG_AllParms NetCDF.")
@@ -1446,6 +1448,7 @@ def main(
     enable_soil_no = enable_beis4 and (not args.disable_soil_no)
     enable_pt3d = (not args.disable_pt3d) and bool(discovered["pt3d_streams"])
     enable_ssemis = (not args.disable_ssemis) and (discovered["ocean_path"] is not None)
+    enable_mgemis = (not args.disable_mgemis) and (discovered["ocean_path"] is not None)
     enable_ltng = (not args.disable_ltng) and (discovered["ltng_parms_path"] is not None)
     enable_cldproc = not args.disable_cldproc
     if not args.disable_beis4 and discovered["beis_norm_emis_path"] is None:
@@ -1593,6 +1596,7 @@ def main(
         beis_soilinp_path=eff_beis_soilinp_path,
         beis_soilout_path=args.beis_soilout,
         enable_ssemis=enable_ssemis,
+        enable_mgemis=enable_mgemis,
         enable_ltng=enable_ltng,
         ltng_data_path=discovered["ltng_data_path"],
         ltng_parms_path=discovered["ltng_parms_path"],
@@ -1657,6 +1661,7 @@ def main(
         "pt3d": enable_pt3d,
         "pt3d_ipvert": args.pt3d_ipvert,
         "ssemis": enable_ssemis,
+        "mgemis": enable_mgemis,
         "wbdust": enable_wbdust,
         "wbdust_brown_veg": wbdust_brown_veg,
         "ltng": enable_ltng,
@@ -1701,7 +1706,7 @@ def main(
     print(f"  Dry dep       : scheme={args.depv_scheme}, online_aero_depv={effective_online_aero_depv}, abflux={enable_abflux}")
     print(
         f"  Modules       : BEIS4={enable_beis4}(soil_no={enable_soil_no}), PT3D={enable_pt3d}({len(discovered['pt3d_streams'])}), "
-        f"SSEMIS={enable_ssemis}, WBDUST={enable_wbdust}, LTNG={enable_ltng}, "
+        f"SSEMIS={enable_ssemis}, MGEMIS={enable_mgemis}, WBDUST={enable_wbdust}, LTNG={enable_ltng}, "
         f"CLDPROC={summary['has_cloud_met']}, PVO3={summary['has_pvo3']}, inline_PHOT={summary['has_phot_met']}"
     )
     print("\n--- [Next Step] ---")
