@@ -19,6 +19,7 @@ VENV_DIR="${VENV_DIR:-${REPO_DIR}/.venv}"
 export BUNDLE_DIR REF_DIR OUT_ROOT VENV_DIR REPO_DIR
 export CACHE_DIR="${OUT_ROOT}/xla_cache"
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
+export MPLBACKEND=Agg   # plots are written to files; never inherit a notebook's inline backend
 export PYTHONUNBUFFERED=1
 
 for v in BUNDLE_DIR REF_DIR OUT_ROOT; do

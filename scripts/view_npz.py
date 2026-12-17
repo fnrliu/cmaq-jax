@@ -514,6 +514,10 @@ def _load_adjoint_frames(
 
 
 def _setup_matplotlib(show: bool):
+    import os
+
+    if not show:
+        os.environ["MPLBACKEND"] = "Agg"  # ignore an inherited notebook backend; read at import time
     import matplotlib
 
     if not show:

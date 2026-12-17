@@ -372,6 +372,11 @@ def _save_diagnostic_plots(
     cgrid_profiles: dict[str, tuple[np.ndarray, np.ndarray]],
 ) -> list[str]:
     """Write diurnal timeseries, spatial bias maps, and vertical profile PNGs."""
+    import os
+
+    # Override an inherited notebook backend (Colab/Jupyter export MPLBACKEND=module://matplotlib_inline...),
+    # which this environment cannot import; matplotlib reads MPLBACKEND at import time.
+    os.environ["MPLBACKEND"] = "Agg"
     import matplotlib
 
     matplotlib.use("Agg")
