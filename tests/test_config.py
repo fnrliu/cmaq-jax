@@ -334,6 +334,7 @@ def test_positive_boolean_aliases_and_conflict_rejection(tmp_path: Path):
     assert pa.disable_beis4 is True
     assert pa.disable_soil_no is True
     assert pa.disable_pt3d is False
+    assert pa.pt3d_overrides is None  # `pt3d: true` must not leak into the stream list
     assert pa.disable_ssemis is True
     assert pa.disable_mgemis is True
     assert pa.disable_ltng is True
@@ -674,3 +675,30 @@ def test_minimal_run_yaml_defaults_match_epa_run_script(tmp_path: Path) -> None:
         run_mod.build_arg_parser(), ["--config", str(minimal_template)], section="run", required_fields=("bundle_dir", "output_dir")
     )
     assert t.enable_sfc_hono == "auto" and t.disable_pvo3 is True and t.hadv_cfl == 0.95
+
+
+@pytest.mark.parametrize(
+    "template",
+    ["configs/preprocess_12se1.yaml", "configs/cracmm3_template.yaml", "configs/12se1_cmaq_v6.0_benchmark_parity.yaml"],
+)
+def test_shipped_preprocess_templates_parse_pt3d_toggle(template: str):
+    """Shipped templates set `pt3d: true`; it must enable PT3D, not become an explicit stream spec."""
+    root = Path(__file__).resolve().parents[1]
+    pre_mod = _load_script_module("scripts/preprocess_cmaq.py", "_test_pre_templates")
+    pa = parse_yaml_only_config(pre_mod.build_arg_parser(), [str(root / template)], section="preprocess")
+    assert pa.disable_pt3d is False
+    assert pa.pt3d_overrides is None
+
+
+@pytest.mark.parametrize(
+    "script,section",
+    [("scripts/preprocess_cmaq.py", "preprocess"), ("scripts/run_12se1_gpu.py", "run")],
+)
+def test_section_aliases_do_not_shadow_parser_dests(script: str, section: str):
+    """An alias key that is also a parser dest is ambiguous; keep the two name sets disjoint."""
+    from cmaq_jax.config import _SECTION_KEY_ALIASES
+
+    mod = _load_script_module(script, f"_test_alias_shadow_{section}")
+    dests = {a.dest for a in mod.build_arg_parser()._actions}
+    clash = sorted(k for k in _SECTION_KEY_ALIASES.get(section, {}) if k in dests)
+    assert clash == []

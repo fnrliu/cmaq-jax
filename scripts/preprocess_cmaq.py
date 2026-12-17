@@ -294,17 +294,17 @@ def _parse_emis_overrides(raw_specs: Sequence[str]) -> list[tuple[str, list[Path
 
 
 def _parse_pt3d_overrides(raw_specs: Sequence[str]) -> list[tuple[str, list[Path], list[Path]]]:
-    """Parse ``--pt3d LABEL:STACK_GROUPS_GLOB:INLN_GLOB`` specs."""
+    """Parse ``pt3d_overrides`` entries ``LABEL:STACK_GROUPS_GLOB:INLN_GLOB``."""
     streams: list[tuple[str, list[Path], list[Path]]] = []
     for spec in raw_specs:
         parts = spec.split(":", 2)
         if len(parts) != 3:
             raise ValueError(
-                f"Invalid --pt3d format {spec!r}; expected 'LABEL:STACK_GROUPS_PATH_OR_GLOB:INLN_PATH_OR_GLOB'."
+                f"Invalid pt3d_overrides entry {spec!r}; expected 'LABEL:STACK_GROUPS_PATH_OR_GLOB:INLN_PATH_OR_GLOB'."
             )
         label = parts[0].strip().upper()
-        sg_paths = _expand_path_specs([parts[1].strip()], f"--pt3d stack_groups ({label})")
-        inln_paths = _expand_path_specs([parts[2].strip()], f"--pt3d inln ({label})")
+        sg_paths = _expand_path_specs([parts[1].strip()], f"pt3d_overrides stack_groups ({label})")
+        inln_paths = _expand_path_specs([parts[2].strip()], f"pt3d_overrides inln ({label})")
         streams.append((label, sg_paths, inln_paths))
     return streams
 
@@ -1122,11 +1122,12 @@ def build_arg_parser(*, default_dates: str | None = None) -> argparse.ArgumentPa
         help="Explicit gridded emission stream '[STREAM=]PATH_OR_GLOB' (repeatable).",
     )
     p.add_argument(
-        "--pt3d",
+        "--pt3d-overrides",
         type=str,
         action="append",
         default=None,
-        help="Explicit PT3D stream 'LABEL:STACK_GROUPS_GLOB:INLN_GLOB' (repeatable).",
+        help="Explicit PT3D stream 'LABEL:STACK_GROUPS_GLOB:INLN_GLOB' (repeatable). "
+        "YAML key `pt3d_overrides`; the module toggle is `pt3d: true/false`.",
     )
     p.add_argument("--ltng-data", type=str, nargs="+", default=None, help="Explicit path(s) or glob(s) for lightning strike NetCDFs.")
     p.add_argument("--icon", type=Path, default=None, help="Optional override path for ICON NetCDF (new start).")
@@ -1409,7 +1410,7 @@ def main(
         beis_override=args.beis_norm_emis,
         lufrac_override=args.lufrac_cro,
         emis_overrides=args.emis,
-        pt3d_overrides=args.pt3d,
+        pt3d_overrides=args.pt3d_overrides,
         ltng_data_override=args.ltng_data,
         ltng_parms_override=args.ltng_parms,
         e2c_soil_override=args.e2c_soil,

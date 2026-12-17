@@ -129,10 +129,12 @@ def _resolve_section_aliases(
     origin_key: dict[str, str] = {}
 
     for k, v in raw_flat.items():
-        if k in actions_by_dest:
-            dest, invert = k, False
-        elif k in aliases and aliases[k][0] in actions_by_dest:
+        # Section aliases win over a same-named parser dest: `pt3d: true` is the
+        # module toggle (-> disable_pt3d), never the explicit PT3D stream list.
+        if k in aliases and aliases[k][0] in actions_by_dest:
             dest, invert = aliases[k]
+        elif k in actions_by_dest:
+            dest, invert = k, False
         else:
             if strict:
                 resolved[k] = v  # Keep so unknown-key validator reports it cleanly
