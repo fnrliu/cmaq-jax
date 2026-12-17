@@ -844,3 +844,239 @@ def test_io_cmaq_beis4_soil_no_injection(tmp_path: Path) -> None:
     # Warm-start pulse (1.8 cm -> PTYPE=3 -> FAC2 ~ 15x) strictly amplifies soil NO on land
     assert np.all(delta_warm[:, :2] > 5.0 * delta_cold[:, :2])
     np.testing.assert_allclose(delta_warm[:, 2], 0.0, atol=1.0e-15)
+
+
+def test_form_primary_and_sesq_emission_budget_per_stream(tmp_path):
+    """Verify per-stream FORM_PRIMARY, FORM, SESQ, and STAGE HCHO_Emis budgets in preprocessed bundles.
+
+    Covers every emission stream category:
+      - ``GRIDDED_EMIS`` (``emis_mole_all``)
+      - ``GR_RES_FIRES`` (``rwc``)
+      - inline ``PT3D`` elevated point sources (``PT_EGU``, ``PT_OILGAS``)
+      - inline ``PT3D`` fire plume stream (``PT_RXFIRES`` with ``HFLUX``)
+      - ``BEIS4`` biogenics (``FORM`` -> ``FORM`` & ``FORM_PRIMARY``, ``SESQT`` -> ``SESQ``)
+      - ``STAGE`` unconditional stomatal HCHO emission (``enable_hcho_bidi=True`` vs ``False``)
+
+    Inverts bundle ``emis [ppmV s^-1]`` back to ``[mol s^-1]`` via
+    ``rhoj * |dx3| * (1000 / MWAIR_G_MOL) * dx1 * dx2 * 1e-6`` and verifies exact
+    conservation per stream and in total.
+    """
+    from cmaq_jax.io_cmaq import MWAIR_G_MOL, load_grid_bundle
+
+    model = CB6r5Model.from_def()
+    aero_map = build_aero_mech_map(model.mech)
+    case = _build_synthetic_12se1_case(tmp_path, model)
+    ny, nx = 2, 3
+    emis_ts = [(2022182, 160000), (2022182, 170000), (2022183, 0), (2022183, 10000)]
+
+    # 1) Gridded streams with known exact domain-total FORM == FORM_PRIMARY [mol/s]
+    def _write_gridded_stream(name: str, val_per_cell: float) -> Path:
+        p = tmp_path / f"{name}.nc"
+        with _create_ioapi_nc(
+            p, timestamps=emis_ts, dims={"LAY": 1, "ROW": ny, "COL": nx}
+        ) as ds:
+            for spc in ("FORM", "FORM_PRIMARY"):
+                v = ds.createVariable(spc, "f4", ("TSTEP", "LAY", "ROW", "COL"))
+                v.units = "moles/s"
+                v[:] = np.full((len(emis_ts), 1, ny, nx), val_per_cell, dtype=np.float32)
+        return p
+
+    gr_all_val = 0.25   # 6 cells -> 1.50 mol/s
+    gr_rwc_val = 0.075  # 6 cells -> 0.45 mol/s
+    gr_all_p = _write_gridded_stream("emis_mole_all", gr_all_val)
+    gr_rwc_p = _write_gridded_stream("emis_mole_rwc", gr_rwc_val)
+
+    # 2) Inline PT3D point & fire streams (1 stack inside cell (row=0, col=0))
+    def _write_pt3d_stream(
+        tag: str, val_mol_s: float, *, is_fire: bool = False
+    ) -> tuple[Path, Path]:
+        sg_p = tmp_path / f"stack_groups_{tag}.nc"
+        in_p = tmp_path / f"inln_mole_{tag}.nc"
+        # Minimal IOAPI LCC grid matching GRIDCRO2D (LAT=34, LON=-84 at center of cell (0,0))
+        grid_attrs = dict(
+            GDTYP=2,
+            P_ALP=33.0,
+            P_BET=45.0,
+            P_GAM=-84.0,
+            XCENT=-84.0,
+            YCENT=34.0,
+            XORIG=-6000.0,
+            YORIG=-6000.0,
+            XCELL=12000.0,
+            YCELL=12000.0,
+        )
+        with _create_ioapi_nc(
+            sg_p,
+            timestamps=[(2022182, 0)],
+            dims={"LAY": 1, "ROW": 1, "COL": 1},
+            attrs=grid_attrs,
+        ) as ds:
+            for vname, val in [
+                ("XLOCA", 0.0),
+                ("YLOCA", 0.0),
+                ("LATITUDE", 34.0),
+                ("LONGITUDE", -84.0),
+                ("STKDM", 1.0),
+                ("STKHT", 1.0 if is_fire else 25.0),
+                ("STKTK", 305.0 if is_fire else 320.0),
+                ("STKVE", 1.0 if is_fire else 4.0),
+                ("ACRESBURNED", 5.0 if is_fire else 0.0),
+            ]:
+                if vname == "ACRESBURNED" and not is_fire:
+                    continue
+                v = ds.createVariable(vname, "f4", ("TSTEP", "LAY", "ROW", "COL"))
+                v[:] = np.full((1, 1, 1, 1), val, dtype=np.float32)
+        with _create_ioapi_nc(
+            in_p,
+            timestamps=emis_ts,
+            dims={"LAY": 1, "ROW": 1, "COL": 1},
+            attrs=grid_attrs,
+        ) as ds:
+            for spc in ("FORM", "FORM_PRIMARY"):
+                v = ds.createVariable(spc, "f4", ("TSTEP", "LAY", "ROW", "COL"))
+                v.units = "moles/s"
+                v[:] = np.full((len(emis_ts), 1, 1, 1), val_mol_s, dtype=np.float32)
+            if is_fire:
+                vh = ds.createVariable("HFLUX", "f4", ("TSTEP", "LAY", "ROW", "COL"))
+                vh.units = "BTU/hr"
+                vh[:] = np.full((len(emis_ts), 1, 1, 1), 1.0e5, dtype=np.float32)
+        return sg_p, in_p
+
+    # Also ensure GRIDCRO2D carries matching LCC projection attrs so map_stacks_to_grid maps (34,-84)->(0,0)
+    gcro_lcc = tmp_path / "GRIDCRO2D_lcc.nc"
+    with netCDF4.Dataset(case["gridcro2d_path"], "r") as src, netCDF4.Dataset(gcro_lcc, "w") as dst:
+        for dname, dim in src.dimensions.items():
+            dst.createDimension(dname, len(dim))
+        for k in src.ncattrs():
+            setattr(dst, k, getattr(src, k))
+        for k, v in dict(
+            GDTYP=2, P_ALP=33.0, P_BET=45.0, P_GAM=-84.0,
+            XCENT=-84.0, YCENT=34.0, XORIG=-6000.0, YORIG=-6000.0,
+            XCELL=12000.0, YCELL=12000.0,
+        ).items():
+            setattr(dst, k, v)
+        for vname, var in src.variables.items():
+            dv = dst.createVariable(vname, var.datatype, var.dimensions)
+            dv[:] = var[:]
+
+    sg_egu, in_egu = _write_pt3d_stream("ptegu", 0.80, is_fire=False)
+    sg_og, in_og = _write_pt3d_stream("pt_oilgas", 0.60, is_fire=False)
+    sg_rx, in_rx = _write_pt3d_stream("ptfire_rx", 2.30, is_fire=True)
+
+    # 3) BEIS_NORM_EMIS with known nonzero AVG_FORMS and AVG_SESQTS
+    beis_p = tmp_path / "BEIS_NORM_budget.nc"
+    with _create_ioapi_nc(
+        beis_p, timestamps=[(2022182, 0)], dims={"LAY": 1, "ROW": ny, "COL": nx}
+    ) as ds:
+        for bname, val in [
+            ("AVG_FORMS", 3000.0), ("AVG_FORMW", 3000.0),
+            ("AVG_SESQTS", 12000.0), ("AVG_SESQTW", 12000.0),
+        ]:
+            v = ds.createVariable(bname, "f4", ("TSTEP", "LAY", "ROW", "COL"))
+            arr = np.zeros((1, 1, ny, nx), dtype=np.float32)
+            arr[:, :, :, :2] = val  # land cells only
+            v[:] = arr
+
+    i_form = model.mech.species_index["FORM"]
+    i_fp = model.mech.species_index["FORM_PRIMARY"]
+    i_sesq = model.mech.species_index["SESQ"]
+
+    def _invert_bundle_mol_s(bundle_dir: Path, spc_idx: int) -> float:
+        grid, _ = load_grid_bundle(bundle_dir / "grid.npz")
+        met0 = HourlyBundleLoader(bundle_dir, n_spc=model.mech.n_species, prefetch=False).load_hour(0)
+        emis = np.asarray(met0.emis, dtype=np.float64)
+        if emis.ndim == 3:
+            emis = emis[None, ...]
+        rhoj = np.asarray(met0.rhoj, dtype=np.float64)[: emis.shape[0]]
+        dx3 = np.abs(np.diff(np.asarray(grid.x3face, dtype=np.float64)))[: emis.shape[0], None, None]
+        area = float(grid.dx1) * float(grid.dx2)
+        # Exact inverse of convert_emis_mol_s_to_ppmv_s:
+        # emis_ppmv_s = emis_mol_s * MWAIR * 1e3 / (rhoj * |dx3| * area)
+        mol_s = emis[..., spc_idx] * (rhoj * dx3 * area) / (MWAIR_G_MOL * 1.0e3)
+        return float(np.sum(mol_s))
+
+    base_kw = dict(
+        gridcro2d_path=gcro_lcc,
+        griddot2d_path=case["griddot2d_path"],
+        metcro3d_path=case["metcro3d_path"],
+        metdot3d_path=case["metdot3d_path"],
+        metcro2d_path=case["metcro2d_path"],
+        icon_path=case["icon_path"],
+        ocean_path=case["ocean_path"],
+        lufrac_cro_path=case["lufrac_cro_path"],
+        mech_species=model.mech.species,
+        aero_table=aero_map.aero_table,
+        nr_names=aero_map.nr_names,
+        enable_desid=True,
+        enable_m3dry=True,
+        depv_scheme="stage",
+        enable_hcho_bidi=False,
+        enable_soil_no=False,
+        pt3d_max_lays=2,
+        n_hours=1,
+    )
+
+    # A) Per-stream isolation checks: each stream's FORM_PRIMARY reaches FORM_PRIMARY exactly
+    expected_per_stream = [
+        ("GRIDDED_EMIS", dict(emis_paths=[("GRIDDED_EMIS", gr_all_p)]), gr_all_val * ny * nx),
+        ("GR_RES_FIRES", dict(emis_paths=[("GR_RES_FIRES", gr_rwc_p)]), gr_rwc_val * ny * nx),
+        ("PT_EGU", dict(pt3d_streams=[("PT_EGU", sg_egu, in_egu)]), 0.80),
+        ("PT_OILGAS", dict(pt3d_streams=[("PT_OILGAS", sg_og, in_og)]), 0.60),
+        ("PT_RXFIRES", dict(pt3d_streams=[("PT_RXFIRES", sg_rx, in_rx)]), 2.30),
+    ]
+    anthro_fire_total = 0.0
+    for label, extra_kw, exp_mol_s in expected_per_stream:
+        bdir = tmp_path / f"b_{label}"
+        preprocess_cmaq_netcdf_case(bdir, **base_kw, **extra_kw)
+        got_fp = _invert_bundle_mol_s(bdir, i_fp)
+        got_fm = _invert_bundle_mol_s(bdir, i_form)
+        got_sq = _invert_bundle_mol_s(bdir, i_sesq)
+        np.testing.assert_allclose(got_fp, exp_mol_s, rtol=1.0e-5, err_msg=f"{label} FORM_PRIMARY")
+        np.testing.assert_allclose(got_fm, exp_mol_s, rtol=1.0e-5, err_msg=f"{label} FORM")
+        assert got_sq == 0.0, f"{label} should not emit SESQ"
+        anthro_fire_total += exp_mol_s
+
+    # B) BEIS4-only stream: FORM == FORM_PRIMARY > 0 and SESQ > 0
+    b_beis = tmp_path / "b_BEIS4"
+    preprocess_cmaq_netcdf_case(
+        b_beis, **base_kw, enable_beis4=True, beis_norm_emis_path=beis_p
+    )
+    beis_fp = _invert_bundle_mol_s(b_beis, i_fp)
+    beis_fm = _invert_bundle_mol_s(b_beis, i_form)
+    beis_sq = _invert_bundle_mol_s(b_beis, i_sesq)
+    assert beis_fp > 0.0 and beis_sq > 0.0
+    np.testing.assert_allclose(beis_fp, beis_fm, rtol=1.0e-12)
+
+    # C) Combined all-streams bundle (enable_hcho_bidi=False) == exact sum of all streams + BEIS4
+    all_kw = dict(
+        emis_paths=[("GRIDDED_EMIS", gr_all_p), ("GR_RES_FIRES", gr_rwc_p)],
+        pt3d_streams=[
+            ("PT_EGU", sg_egu, in_egu),
+            ("PT_OILGAS", sg_og, in_og),
+            ("PT_RXFIRES", sg_rx, in_rx),
+        ],
+        enable_beis4=True,
+        beis_norm_emis_path=beis_p,
+    )
+    b_all_nobidi = tmp_path / "b_all_nobidi"
+    preprocess_cmaq_netcdf_case(b_all_nobidi, **base_kw, **all_kw)
+    tot_fp_nobidi = _invert_bundle_mol_s(b_all_nobidi, i_fp)
+    tot_fm_nobidi = _invert_bundle_mol_s(b_all_nobidi, i_form)
+    tot_sq_nobidi = _invert_bundle_mol_s(b_all_nobidi, i_sesq)
+    np.testing.assert_allclose(tot_fp_nobidi, anthro_fire_total + beis_fp, rtol=1.0e-5)
+    np.testing.assert_allclose(tot_fm_nobidi, anthro_fire_total + beis_fm, rtol=1.0e-5)
+    np.testing.assert_allclose(tot_sq_nobidi, beis_sq, rtol=1.0e-12)
+
+    # D) Combined bundle with STAGE stomatal HCHO bidi enabled (CMAQ v6.0 default):
+    #    both FORM and FORM_PRIMARY receive identical positive HCHO_Emis / ZF(1); SESQ unchanged.
+    b_all_bidi = tmp_path / "b_all_bidi"
+    bidi_kw = dict(base_kw, enable_hcho_bidi=True)
+    preprocess_cmaq_netcdf_case(b_all_bidi, **bidi_kw, **all_kw)
+    tot_fp_bidi = _invert_bundle_mol_s(b_all_bidi, i_fp)
+    tot_fm_bidi = _invert_bundle_mol_s(b_all_bidi, i_form)
+    tot_sq_bidi = _invert_bundle_mol_s(b_all_bidi, i_sesq)
+    delta_fp = tot_fp_bidi - tot_fp_nobidi
+    delta_fm = tot_fm_bidi - tot_fm_nobidi
+    assert delta_fp > 0.0
+    np.testing.assert_allclose(delta_fp, delta_fm, rtol=1.0e-12)
+    np.testing.assert_allclose(tot_sq_bidi, tot_sq_nobidi, rtol=1.0e-12)

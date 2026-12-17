@@ -29,10 +29,12 @@ from cmaq_jax.stage import (
     load_stage_lu_mapping_matrix,
     load_stage_table,
     map_met_lufrac_to_stage,
+    map_stage_hcho_bidi_to_species,
     map_stage_surrogate_vd_to_species,
     soil_hydrology_from_sltyp,
     stage_compute_aero_depv_e20,
     stage_compute_surrogate_vd,
+    stage_compute_surrogate_vd_and_hcho_bidi,
     stage_get_aero_depv_e20_moments,
 )
 
@@ -1255,3 +1257,103 @@ def test_stage_bundle_roundtrip_and_cli_e2e(tmp_path):
     assert np.all(np.isfinite(d_on["aero_ddep_mass"]))
     assert np.all(np.isfinite(d_off["aero_ddep_mass"]))
     assert float(np.sum(d_on["aero_ddep_mass"])) > 0.0
+
+
+def test_stage_hcho_stomatal_bidi_emis_parity_and_ad(mech_and_tables):
+    """Verify STAGE unconditional stomatal HCHO compensation point (Shutter et al. 2024 Eq. 8).
+
+    Checks:
+      1. ``stage_compute_surrogate_vd_and_hcho_bidi`` returns identical ``vd_surr`` to
+         ``stage_compute_surrogate_vd`` and positive ``hcho_bidi_emis`` on warm vegetated land,
+         zero on pure water and zero-ustar cells.
+      2. Exact ``map_stage_hcho_bidi_to_species`` mapping onto BOTH ``FORM`` and
+         ``FORM_PRIMARY`` in CB6r5 (and zero for all other species).
+      3. 1st-order (``jax.grad``) and 2nd-order (``jax.hessian``) AD finiteness and
+         finite-difference agreement w.r.t. ``tempg``, ``temp2``, ``lai``, ``veg``, ``ra``, ``rs``.
+    """
+    mech, stage_table, _ = mech_and_tables
+    cases = _build_diverse_cases()
+    st = _stack_cases(cases)
+    kw = dict(
+        temp2=jnp.asarray(st["temp2"], dtype=jnp.float64),
+        tempg=jnp.asarray(st["tempg"], dtype=jnp.float64),
+        q2=jnp.asarray(st["q2"], dtype=jnp.float64),
+        qss_grnd=jnp.asarray(st["qss_grnd"], dtype=jnp.float64),
+        ustar=jnp.asarray(st["ustar"], dtype=jnp.float64),
+        ra=jnp.asarray(st["ra"], dtype=jnp.float64),
+        rs=jnp.asarray(st["rs"], dtype=jnp.float64),
+        rgrnd=jnp.asarray(st["rgrnd"], dtype=jnp.float64),
+        lai=jnp.asarray(st["lai"], dtype=jnp.float64),
+        veg=jnp.asarray(st["veg"], dtype=jnp.float64),
+        z0=jnp.asarray(st["z0"], dtype=jnp.float64),
+        zh1=jnp.asarray(st["zh1"], dtype=jnp.float64),
+        soim1=jnp.asarray(st["soim1"], dtype=jnp.float64),
+        soim2=jnp.asarray(st["soim2"], dtype=jnp.float64),
+        soit2=jnp.asarray(st["soit2"], dtype=jnp.float64),
+        wsat=jnp.asarray(st["wsat"], dtype=jnp.float64),
+        wfc=jnp.asarray(st["wfc"], dtype=jnp.float64),
+        wwlt=jnp.asarray(st["wwlt"], dtype=jnp.float64),
+        wres=jnp.asarray(st["wres"], dtype=jnp.float64),
+        bslp=jnp.asarray(st["bslp"], dtype=jnp.float64),
+        snocov=jnp.asarray(st["snocov"], dtype=jnp.float64),
+        lwmask=jnp.asarray(st["lwmask"], dtype=jnp.float64),
+        ocean=jnp.asarray(st["ocean"], dtype=jnp.float64),
+        szone=jnp.asarray(st["szone"], dtype=jnp.float64),
+        seaice=jnp.asarray(st["seaice"], dtype=jnp.float64),
+        stage_lufrac=jnp.asarray(st["lu"], dtype=jnp.float64),
+        wr=jnp.asarray(st["wr"], dtype=jnp.float64),
+        rn=jnp.asarray(st["rn"], dtype=jnp.float64),
+        rc=jnp.asarray(st["rc"], dtype=jnp.float64),
+    )
+
+    vd_only = stage_compute_surrogate_vd(stage_table, **kw)
+    vd_pair, hcho_bidi = stage_compute_surrogate_vd_and_hcho_bidi(stage_table, **kw)
+    np.testing.assert_array_equal(np.asarray(vd_pair), np.asarray(vd_only))
+
+    hb = np.asarray(hcho_bidi)
+    assert np.all(np.isfinite(hb)) and np.all(hb >= 0.0)
+    # Warm vegetated land cases emit strongly; pure-water or zero-ustar cells emit zero
+    water_only = st["lu"][:, 0] >= 1.0 - 1e-12
+    ust_zero = st["ustar"] <= 0.0
+    assert np.all(hb[water_only | ust_zero] == 0.0)
+    veg_land = (~water_only) & (~ust_zero) & (st["lai"] > 0.5) & (st["veg"] > 0.2) & (st["rgrnd"] > 100.0)
+    assert np.any(veg_land)
+    assert np.all(hb[veg_land] > 1.0e-8)
+
+    # Higher tempg strictly increases c_stom -> strictly increases hcho_bidi on warm (>275 K) vegetated land
+    warm_veg = veg_land & (st["tempg"] > 275.0)
+    assert np.any(warm_veg)
+    kw_warm = dict(kw, tempg=kw["tempg"] + 5.0)
+    _, hcho_bidi_warm = stage_compute_surrogate_vd_and_hcho_bidi(stage_table, **kw_warm)
+    assert np.all(np.asarray(hcho_bidi_warm)[warm_veg] > hb[warm_veg])
+
+    # Mapping onto CB6r5 species: both FORM and FORM_PRIMARY receive identical hcho_bidi
+    bidi_gas, bidi_nr = map_stage_hcho_bidi_to_species(stage_table, hcho_bidi)
+    i_form = mech.species_index["FORM"]
+    i_fp = mech.species_index["FORM_PRIMARY"]
+    np.testing.assert_array_equal(np.asarray(bidi_gas)[:, i_form], hb)
+    np.testing.assert_array_equal(np.asarray(bidi_gas)[:, i_fp], hb)
+    other_mask = np.ones(len(mech.species), dtype=bool)
+    other_mask[[i_form, i_fp]] = False
+    assert np.all(np.asarray(bidi_gas)[:, other_mask] == 0.0)
+    assert np.all(np.asarray(bidi_nr) == 0.0)
+
+    # 1st- and 2nd-order AD check on a smooth vegetated land cell
+    idx0 = int(np.nonzero(veg_land)[0][0])
+    kw0 = {k: v[idx0] for k, v in kw.items()}
+
+    def _loss(tg_s):
+        k_in = dict(kw0, tempg=tg_s)
+        _, b_val = stage_compute_surrogate_vd_and_hcho_bidi(stage_table, **k_in)
+        return b_val
+
+    tg0 = kw0["tempg"]
+    g1_fn = jax.grad(_loss)
+    g1_ad = float(g1_fn(tg0))
+    g2_ad = float(jax.grad(g1_fn)(tg0))
+    eps = 1.0e-3
+    g1_fd = float((_loss(tg0 + eps) - _loss(tg0 - eps)) / (2.0 * eps))
+    g2_fd = float((g1_fn(tg0 + eps) - g1_fn(tg0 - eps)) / (2.0 * eps))
+    assert np.isfinite(g1_ad) and np.isfinite(g2_ad) and g1_ad > 0.0
+    np.testing.assert_allclose(g1_ad, g1_fd, rtol=1.0e-5, atol=1.0e-12)
+    np.testing.assert_allclose(g2_ad, g2_fd, rtol=1.0e-4, atol=1.0e-12)

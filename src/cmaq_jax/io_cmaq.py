@@ -82,10 +82,12 @@ from .stage import (
     init_nh3_bidi_epic_np,
     load_stage_table,
     map_met_lufrac_to_stage,
+    map_stage_hcho_bidi_to_species,
     map_stage_surrogate_vd_to_species,
     soil_hydrology_from_sltyp,
     stage_compute_aero_depv_e20,
     stage_compute_surrogate_vd,
+    stage_compute_surrogate_vd_and_hcho_bidi,
 )
 from ._cmaq_data import resolve_cmaq_file
 from .state import AeroBcon
@@ -3625,6 +3627,7 @@ def preprocess_cmaq_netcdf_case(
     enable_m3dry: bool = False,
     depv_scheme: str = "m3dry",
     stage_nml_path: str | Path = DEFAULT_STAGE_NML_PATH,
+    enable_hcho_bidi: bool = True,
     enable_aero_depv: bool = False,
     online_aero_depv: bool = False,
     aero_depv_ref_state: AeroState | None = None,
@@ -5134,7 +5137,7 @@ def preprocess_cmaq_netcdf_case(
                         if "RGRND" in mf_m2d.variables
                         else np.zeros((ny, nx), dtype=np.float64)
                     )
-                    vd_surr = stage_compute_surrogate_vd(
+                    vd_surr, hcho_bidi_surr = stage_compute_surrogate_vd_and_hcho_bidi(
                         stage_table,
                         temp2=jnp.asarray(temp2_2d, dtype=jnp.float64),
                         tempg=jnp.asarray(tempg_2d, dtype=jnp.float64),
@@ -5175,6 +5178,34 @@ def preprocess_cmaq_netcdf_case(
                     vd = np.asarray(vd_gas_j, dtype=np.float64)
                     if use_nr and len(nr_names_eff) > 0:
                         nr_vd = np.asarray(vd_nr_j, dtype=np.float64)
+                    if enable_hcho_bidi:
+                        # CMAQ v6.0 STAGE_MOD.F L578-581 & L626-648 / STAGE_vdiffacmx.F L652-661:
+                        # Unconditional stomatal HCHO compensation point (Shutter et al. 2024
+                        # Eq. 8) yields a purely meteorological upward flux Bidi_Emis [ppmV m s^-1]
+                        # applied to every species mapped to VD_HCHO (FORM and FORM_PRIMARY in
+                        # CB6r5; HCHO in CRACMM). Dividing by ZF(1) = RDEPVHT^-1 gives [ppmV s^-1].
+                        hcho_gas_j, hcho_nr_j = map_stage_hcho_bidi_to_species(
+                            stage_table, hcho_bidi_surr
+                        )
+                        zf0_pos = zf[0] > 0.0
+                        inv_zf0 = np.where(zf0_pos, 1.0 / np.where(zf0_pos, zf[0], 1.0), 0.0)[
+                            ..., None
+                        ]
+                        hcho_gas_rate = np.asarray(hcho_gas_j, dtype=np.float64) * inv_zf0
+                        if np.any(hcho_gas_rate != 0.0):
+                            if emis_ppmv_s.ndim == 3:
+                                emis_ppmv_s = emis_ppmv_s + hcho_gas_rate
+                            else:
+                                emis_ppmv_s = emis_ppmv_s.copy()
+                                emis_ppmv_s[0] += hcho_gas_rate
+                        if use_nr and nr_emis_ppmv_s is not None and len(nr_names_eff) > 0:
+                            hcho_nr_rate = np.asarray(hcho_nr_j, dtype=np.float64) * inv_zf0
+                            if np.any(hcho_nr_rate != 0.0):
+                                if nr_emis_ppmv_s.ndim == 3:
+                                    nr_emis_ppmv_s = nr_emis_ppmv_s + hcho_nr_rate
+                                else:
+                                    nr_emis_ppmv_s = nr_emis_ppmv_s.copy()
+                                    nr_emis_ppmv_s[0] += hcho_nr_rate
                 elif use_m3dry:
                     assert m3dry_table is not None and z0_2d is not None
                     assert soim1_2d is not None

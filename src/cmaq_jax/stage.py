@@ -942,7 +942,7 @@ def _calc_ldry(
 # ---------------------------------------------------------------------------
 # 1. Unidirectional STAGE Gas Dry Deposition (STAGE_MOD.F GAS_X)
 # ---------------------------------------------------------------------------
-def stage_compute_surrogate_vd(
+def stage_compute_surrogate_vd_and_hcho_bidi(
     table: StageTable,
     *,
     temp2: jax.Array,
@@ -978,39 +978,25 @@ def stage_compute_surrogate_vd(
     zsoil1: float = 0.01,
     zsoil2: float = 0.05,
     px_lsm: bool = True,
-) -> jax.Array:
-    """Compute unidirectional STAGE gas surrogate dry deposition velocities ``[m s^-1]``.
+) -> tuple[jax.Array, jax.Array]:
+    """Compute STAGE gas surrogate ``Vd`` ``[m s^-1]`` and stomatal ``HCHO`` bidi flux ``[ppmV m s^-1]``.
 
     Ports CMAQ v6.0 ``STAGE_MOD.F`` (``GAS_X`` lines 369-662) and ``STAGE_FUNCTIONS.F``
     verbatim in float64 JAX with 1st- and 2nd-order AD safety (``ABFLUX=False``,
-    ``HGBIDI=False``, ``SFC_HONO=False``).
+    ``HGBIDI=False``, ``SFC_HONO=False``), including the unconditional Shutter et al.
+    (2024) Eq. 8 stomatal ``HCHO`` compensation point (``STAGE_MOD.F`` L578-581 & L626-648):
+    ``c_stom = 3.32e-4 + 1.89e-4 * exp(0.194 * (tempg - STDTEMP - 30.0))`` ``[ppmV]``.
 
-    Args:
-        table: :class:`StageTable` from :func:`load_stage_table`.
-        temp2, tempg, soit2: 2-m air, ground skin, and layer-2 soil temperatures, shape ``(...,)`` ``[K]``.
-        q2, qss_grnd: 2-m and ground saturation water vapor mixing ratios, shape ``(...,)`` ``[kg kg^-1]``.
-        ustar: Grid friction velocity, shape ``(...,)`` ``[m s^-1]``.
-        ra, rs: Grid aerodynamic and bulk stomatal resistances, shape ``(...,)`` ``[s m^-1]``.
-        rgrnd: Downward shortwave radiation at ground, shape ``(...,)`` ``[W m^-2]``.
-        lai: Grid leaf area index, shape ``(...,)`` ``[m^2 m^-2]``.
-        veg: Grid vegetation fraction, shape ``(...,)`` ``[1]``.
-        z0, zh1: Grid roughness length and layer-1 midpoint height, shape ``(...,)`` ``[m]``.
-        soim1, soim2: Top- and deep-layer volumetric soil moisture, shape ``(...,)`` ``[m^3 m^-3]``.
-        wsat, wfc, wwlt, wres: Soil saturation, field capacity, wilting point, residual water,
-            shape ``(...,)`` ``[m^3 m^-3]``.
-        bslp: Campbell soil retention slope, shape ``(...,)`` ``[1]``.
-        snocov: Snow cover fraction, shape ``(...,)`` ``[1]``.
-        lwmask: Land-water mask, shape ``(...,)`` (``0`` = water, else land).
-        ocean, szone, seaice: Open-ocean, surf-zone, and sea-ice fractions, shape ``(...,)`` ``[1]``.
-        stage_lufrac: 11-tile STAGE land-use fractions, shape ``(..., 11)`` ``[1]``.
-        wr: Optional canopy water content, shape ``(...,)`` ``[m]``. If ``None``, uses
-            ``WR_AVAIL=False`` precipitation + Burkhardt RH wetness.
-        rn, rc: Optional non-convective and convective precipitation, shape ``(...,)`` ``[cm]``.
-        zsoil1, zsoil2: Soil layer depths ``[m]`` (PX-LSM defaults ``0.01``, ``0.05``).
-        px_lsm: Use PX-LSM soil moisture profile (default ``True``); else NOAH/CLM profile.
+    Because ``c_cut = c_grnd = c_ll = 0`` for ``HCHO``, the ambient concentration ``c_atm``
+    cancels identically from ``LU_Emis = max(vd * c_atm - LU_Flux, 0.0)``:
+    ``LU_Emis = veg * c_stom / (Ra * Rb_leaf * Rst * denom_leaf)`` ``[ppmV m s^-1]``.
 
     Returns:
-        Surrogate dry deposition velocities ``vd_surr``, shape ``(..., n_surr)`` ``[m s^-1]``.
+        Tuple ``(vd_surr, hcho_bidi_emis)``:
+        - ``vd_surr``: Surrogate dry deposition velocities, shape ``(..., n_surr)`` ``[m s^-1]``.
+        - ``hcho_bidi_emis``: Area-weighted stomatal ``HCHO`` upward flux ``Tile_Data%Bidi_Emis``
+          for surrogate ``HCHO``, shape ``(...,)`` ``[ppmV m s^-1]`` (zero when ``HCHO`` is not
+          in ``table.surr_names``).
     """
     t2 = jnp.asarray(temp2, dtype=jnp.float64)
     tg = jnp.asarray(tempg, dtype=jnp.float64)
@@ -1269,7 +1255,157 @@ def stage_compute_surrogate_vd(
     vd_tot = jnp.where((lu[..., 0:1] > 0.0), lu[..., 0:1] * vd_wat, 0.0) + jnp.sum(
         lu_land[..., None] * vd_land, axis=-2
     )
-    return jnp.where((ust > 0.0)[..., None], vd_tot, 0.0)
+    vd_out = jnp.where((ust > 0.0)[..., None], vd_tot, 0.0)
+
+    # Unconditional CMAQ v6.0 HCHO stomatal compensation point (STAGE_MOD.F L578-581 & L626-648;
+    # Shutter et al. 2024 Eq. 8, adjusted from ppb to ppm).
+    # With c_cut = c_grnd = c_ll = 0, c_atm cancels identically from vd*c_atm - LU_Flux:
+    #   LU_Emis = veg * c_stom / (Ra * Rb_leaf * Rst * denom_leaf)  [ppmV m s^-1]
+    if "HCHO" in table.surr_names:
+        i_hcho = table.surr_names.index("HCHO")
+        ra_h = ra_l[..., 0]
+        rbl_h = rb_leaf[..., i_hcho]
+        rst_h = rst[..., i_hcho]
+        rcut_h = rcut[..., i_hcho]
+        rgc_h = rgc[..., i_hcho]
+        veg_h = veg_l[..., 0]
+        ust_h = ust_l[..., 0]
+        c_stom_hcho = 3.32e-4 + 1.89e-4 * jnp.exp(0.194 * (tg_pos - STDTEMP - 30.0))
+        inv_ra_h = 1.0 / ra_h
+        inv_rbl_h = 1.0 / rbl_h
+        inv_rst_h = 1.0 / rst_h
+        inv_rcut_h = 1.0 / rcut_h
+        inv_rgc_h = 1.0 / rgc_h
+        denom_h = (
+            inv_ra_h * inv_rbl_h
+            + inv_ra_h * inv_rst_h
+            + inv_ra_h * inv_rcut_h
+            + inv_rbl_h * inv_rgc_h
+            + inv_rbl_h * inv_rcut_h
+            + inv_rbl_h * inv_rst_h
+            + inv_rgc_h * inv_rst_h
+            + inv_rgc_h * inv_rcut_h
+        )
+        lu_emis_h = veg_h * c_stom_hcho[..., None] / (ra_h * rbl_h * rst_h * denom_h)
+        lu_emis_h = jnp.where((ust_h > 0.0) & (lu_land > 0.0), lu_emis_h, 0.0)
+        hcho_bidi_emis = jnp.where(ust > 0.0, jnp.sum(lu_land * lu_emis_h, axis=-1), 0.0)
+    else:
+        hcho_bidi_emis = jnp.zeros_like(ust)
+
+    return vd_out, hcho_bidi_emis
+
+
+def stage_compute_surrogate_vd(
+    table: StageTable,
+    *,
+    temp2: jax.Array,
+    tempg: jax.Array,
+    q2: jax.Array,
+    qss_grnd: jax.Array,
+    ustar: jax.Array,
+    ra: jax.Array,
+    rs: jax.Array,
+    rgrnd: jax.Array,
+    lai: jax.Array,
+    veg: jax.Array,
+    z0: jax.Array,
+    zh1: jax.Array,
+    soim1: jax.Array,
+    soim2: jax.Array,
+    soit2: jax.Array,
+    wsat: jax.Array,
+    wfc: jax.Array,
+    wwlt: jax.Array,
+    wres: jax.Array,
+    bslp: jax.Array,
+    snocov: jax.Array,
+    lwmask: jax.Array,
+    ocean: jax.Array,
+    szone: jax.Array,
+    seaice: jax.Array,
+    stage_lufrac: jax.Array,
+    wr: jax.Array | None = None,
+    rn: jax.Array | None = None,
+    rc: jax.Array | None = None,
+    frac_ir: jax.Array | None = None,
+    zsoil1: float = 0.01,
+    zsoil2: float = 0.05,
+    px_lsm: bool = True,
+) -> jax.Array:
+    """Compute unidirectional STAGE gas surrogate dry deposition velocities ``[m s^-1]``.
+
+    Wrapper around :func:`stage_compute_surrogate_vd_and_hcho_bidi` returning only ``vd_surr``.
+    """
+    vd_surr, _ = stage_compute_surrogate_vd_and_hcho_bidi(
+        table,
+        temp2=temp2,
+        tempg=tempg,
+        q2=q2,
+        qss_grnd=qss_grnd,
+        ustar=ustar,
+        ra=ra,
+        rs=rs,
+        rgrnd=rgrnd,
+        lai=lai,
+        veg=veg,
+        z0=z0,
+        zh1=zh1,
+        soim1=soim1,
+        soim2=soim2,
+        soit2=soit2,
+        wsat=wsat,
+        wfc=wfc,
+        wwlt=wwlt,
+        wres=wres,
+        bslp=bslp,
+        snocov=snocov,
+        lwmask=lwmask,
+        ocean=ocean,
+        szone=szone,
+        seaice=seaice,
+        stage_lufrac=stage_lufrac,
+        wr=wr,
+        rn=rn,
+        rc=rc,
+        frac_ir=frac_ir,
+        zsoil1=zsoil1,
+        zsoil2=zsoil2,
+        px_lsm=px_lsm,
+    )
+    return vd_surr
+
+
+def map_stage_hcho_bidi_to_species(
+    table: StageTable,
+    hcho_bidi_emis: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Map STAGE stomatal ``HCHO`` upward flux ``(...,)`` to gas and NR species.
+
+    Matches CMAQ v6.0 ``STAGE_DEFN.F`` L334-350 and ``STAGE_vdiffacmx.F`` L652-661:
+    every model species mapped to the ``VD_HCHO`` / ``HCHO`` surrogate (both ``FORM``
+    and ``FORM_PRIMARY`` in ``cb6r5_ae7_aq``; ``HCHO`` in ``cracmm2``/``cracmm3``)
+    receives ``Tile_Data%Bidi_Emis(C, R, n_HCHO)`` unscaled by ``DEPV_FAC``.
+
+    Returns:
+        Tuple ``(bidi_gas, bidi_nr)`` with shapes ``(..., n_gas)`` and ``(..., n_nr)``
+        in ``[ppmV m s^-1]``.
+    """
+    if table.n_surr == 0:
+        lead = hcho_bidi_emis.shape
+        return (
+            jnp.zeros(lead + (len(table.gc_names),), dtype=jnp.float64),
+            jnp.zeros(lead + (len(table.nr_names),), dtype=jnp.float64),
+        )
+    gc_valid = table.gc_surr_idx >= 0
+    gc_idx_safe = jnp.where(gc_valid, table.gc_surr_idx, 0)
+    gc_is_hcho = gc_valid & table.is_hcho[gc_idx_safe]
+    bidi_gas = jnp.where(gc_is_hcho, hcho_bidi_emis[..., None], 0.0)
+
+    nr_valid = table.nr_surr_idx >= 0
+    nr_idx_safe = jnp.where(nr_valid, table.nr_surr_idx, 0)
+    nr_is_hcho = nr_valid & table.is_hcho[nr_idx_safe]
+    bidi_nr = jnp.where(nr_is_hcho, hcho_bidi_emis[..., None], 0.0)
+    return bidi_gas, bidi_nr
 
 
 def map_stage_surrogate_vd_to_species(
