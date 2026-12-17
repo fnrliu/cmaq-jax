@@ -214,6 +214,37 @@ def _check_ros3_unfinished_guard(
         )
 
 
+def _report_hour_sanity(
+    hour: int,
+    hr_out: HourlyStepOutput,
+    args: argparse.Namespace,
+    *,
+    grid_shape: tuple[int, int, int],
+    het_names: Sequence[str],
+    hour_rec: dict[str, object],
+) -> list[str]:
+    """Evaluate per-hour runtime sanity diagnostics at host sync and print any warnings."""
+    from cmaq_jax.sanity import SanityConfig, format_sanity_warnings
+
+    cfg = getattr(args, "sanity", None)
+    if not isinstance(cfg, SanityConfig) or not cfg.enabled:
+        return []
+    if hr_out.sanity_diag is None and hr_out.ebi_diag is None:
+        return []
+    warn_lines, sanity_rec = format_sanity_warnings(
+        hr_out.sanity_diag,
+        cfg,
+        grid_shape=grid_shape,
+        het_names=het_names,
+        ebi_diag=hr_out.ebi_diag,
+        hour=hour,
+    )
+    hour_rec["sanity"] = sanity_rec
+    for line in warn_lines:
+        print(line, flush=True)
+    return warn_lines
+
+
 def _fingerprint_arrays(arrays: Sequence[object]) -> str:
     """Return a deterministic SHA-256 hex digest over a sequence of array-like leaves."""
     h = hashlib.sha256()
@@ -1843,6 +1874,10 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             precision=args.precision,
             return_ros3_diagnostics=True,
             track_ros3_clamped_mass=track_ros3_clamped_mass,
+            return_sanity_diagnostics=(
+                args.mode == "forward"
+                and bool(getattr(getattr(args, "sanity", None), "enabled", True))
+            ),
         )
 
     init_state_source = (
@@ -2164,6 +2199,14 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                         f"[Hour {h:04d}] wall={elapsed:6.2f}s | sfc O3={o3_ppb:6.2f} ppb | "
                         f"sfc PM2.5={pm25_ug:6.2f} ug/m3{vram_str}{solver_str}",
                         flush=True,
+                    )
+                    _report_hour_sanity(
+                        h,
+                        hr_out,
+                        args,
+                        grid_shape=(nz, ny, nx),
+                        het_names=aero_map.het_names if aero_enabled else (),
+                        hour_rec=hour_rec,
                     )
 
                     # Fail fast BEFORE queuing restart or forward checkpoints for a truncated/failed hour

@@ -100,6 +100,19 @@ from .phot import COS85, apply_cfrac_2d_filter, compute_cfrac_3d, phot_3d_step
 from .phot_data import OpticsTable, PhotTable
 from .pvo3 import pvo3_step
 from .rates import RateTable
+from .sanity import (
+    SanityDiagnostics,
+    TransportNegStat,
+    assemble_step_sanity_diagnostics,
+    compute_aero_sanity_scalars,
+    compute_khetero_sanity,
+    compute_transport_neg_packed,
+    compute_transport_neg_unpacked,
+    empty_transport_neg_stat,
+    merge_sanity_diagnostics,
+    merge_transport_neg_stat,
+    zero_sanity_diagnostics,
+)
 from .solvers.ros3 import ROS3Config
 from .solvers.sparse_lu import SparseLUPattern
 from .stage import (
@@ -1126,7 +1139,8 @@ def vdiff_3d_step(
     hono_idx: int | None = None,
     hno3_idx: int | None = None,
     sfc_hono_purb: jax.Array | None = None,
-) -> State3D:
+    return_sanity: bool = False,
+) -> State3D | tuple[State3D, TransportNegStat, TransportNegStat]:
     """Advance ACM2 vertical diffusion, emissions, and dry deposition over all `(ny, nx)` columns.
 
     Vectorizes `vdiff_step` across horizontal dimensions `(ny, nx)` via nested
@@ -1207,7 +1221,7 @@ def vdiff_3d_step(
             sfc_hono_lai=sfc_hono_lai,
             sfc_hono_purb=sfc_hono_purb_2d,
         )
-        return State3D(
+        st_out = State3D(
             conc=conc_out,
             ddep=ddep_out,
             xy_first=state.xy_first,
@@ -1217,6 +1231,13 @@ def vdiff_3d_step(
             hp_wdep=state.hp_wdep,
             abflux_state=state.abflux_state,
         )
+        if return_sanity:
+            return (
+                st_out,
+                compute_transport_neg_unpacked(conc_out, None, None),
+                empty_transport_neg_stat(),
+            )
+        return st_out
 
     abflux_active = (
         has_nr
@@ -1234,6 +1255,7 @@ def vdiff_3d_step(
     # 1. GET_DEPV (uses pre-SEDI state.aero; evaluated below)
     # 2. SEDI (gravitational settling updates aero prior to VDIFFACMX)
     aero_for_vdiff = state.aero
+    grav_neg = empty_transport_neg_stat() if return_sanity else None
     if enable_grav_setl and has_aero:
         assert state.aero is not None
         eff_grav_table = aero_table if aero_table is not None else load_aero_table()
@@ -1249,6 +1271,8 @@ def vdiff_3d_step(
             n_substeps=grav_setl_n_substeps,
             minchk=aero_minchk,
         )
+        if return_sanity:
+            grav_neg = compute_transport_neg_unpacked(None, None, aero_for_vdiff)
 
     packed_in = pack_transport_state(conc, state.nr_conc, aero_for_vdiff, rho)
     n_tot = packed_in.shape[-1]
@@ -1500,7 +1524,7 @@ def vdiff_3d_step(
             srf=jnp.asarray(aero_ddep_prev.srf, dtype=jnp.float64) + aero_inc.srf,
         )
 
-    return State3D(
+    st_out = State3D(
         conc=conc_out,
         ddep=ddep_out,
         xy_first=state.xy_first,
@@ -1514,6 +1538,10 @@ def vdiff_3d_step(
         hp_wdep=state.hp_wdep,
         abflux_state=abflux_out,
     )
+    if return_sanity:
+        assert grav_neg is not None
+        return st_out, compute_transport_neg_unpacked(conc_out, nr_out, aero_out), grav_neg
+    return st_out
 
 
 class ROS3StepDiagnostics(NamedTuple):
@@ -1711,7 +1739,12 @@ def chem_3d_step(
     checkpoint_chunks: bool = False,
     return_diagnostics: bool = False,
     track_clamped_mass: bool | None = None,
-) -> jax.Array | tuple[jax.Array, ROS3StepDiagnostics | EBIStepDiagnostics]:
+    return_ebi_nbkups_idx: bool = False,
+) -> (
+    jax.Array
+    | tuple[jax.Array, ROS3StepDiagnostics | EBIStepDiagnostics]
+    | tuple[jax.Array, EBIStepDiagnostics, jax.Array]
+):
     """Advance gas-phase CB6r5 chemistry across all `(nz, ny, nx)` grid cells.
 
     Vectorizes `chem_step` over all `nz * ny * nx` cells via `jax.vmap` (or
@@ -1863,10 +1896,27 @@ def chem_3d_step(
         lsun_arr.reshape((n_cells,)),
     )
 
+    want_ebi_idx = bool(return_diagnostics and return_ebi_nbkups_idx and chem_solver == "ebi")
+
+    def _ebi_nbkups_argmax(diag_nbkups: jax.Array, valid_mask: jax.Array | None = None) -> tuple[jax.Array, jax.Array]:
+        nb = (
+            diag_nbkups.astype(jnp.int32)
+            if valid_mask is None
+            else jnp.where(valid_mask, diag_nbkups.astype(jnp.int32), jnp.int32(-1))
+        )
+        local_idx = jnp.argmax(nb).astype(jnp.int32)
+        max_nb = nb[local_idx]
+        return max_nb, local_idx
+
     if chunk_size is None:
         if return_diagnostics:
             out_flat, diag_flat = jax.vmap(_cell_chem)(*flat_inputs)
-            return out_flat.reshape((nz, ny, nx, n_spc)), _agg_diag(diag_flat)
+            agg = _agg_diag(diag_flat)
+            if want_ebi_idx:
+                max_nb, idx_nb = _ebi_nbkups_argmax(diag_flat.max_nbkups)
+                ebi_idx = jnp.where(max_nb > 0, idx_nb, jnp.int32(-1))
+                return out_flat.reshape((nz, ny, nx, n_spc)), agg, ebi_idx
+            return out_flat.reshape((nz, ny, nx, n_spc)), agg
         out_flat = jax.vmap(_cell_chem)(*flat_inputs)
         return out_flat.reshape((nz, ny, nx, n_spc))
 
@@ -1876,7 +1926,12 @@ def chem_3d_step(
     if cs >= n_cells:
         if return_diagnostics:
             out_flat, diag_flat = jax.vmap(_cell_chem)(*flat_inputs)
-            return out_flat.reshape((nz, ny, nx, n_spc)), _agg_diag(diag_flat)
+            agg = _agg_diag(diag_flat)
+            if want_ebi_idx:
+                max_nb, idx_nb = _ebi_nbkups_argmax(diag_flat.max_nbkups)
+                ebi_idx = jnp.where(max_nb > 0, idx_nb, jnp.int32(-1))
+                return out_flat.reshape((nz, ny, nx, n_spc)), agg, ebi_idx
+            return out_flat.reshape((nz, ny, nx, n_spc)), agg
         out_flat = jax.vmap(_cell_chem)(*flat_inputs)
         return out_flat.reshape((nz, ny, nx, n_spc))
 
@@ -1904,6 +1959,32 @@ def chem_3d_step(
             if chem_solver == "ebi"
             else _zero_ros3_step_diagnostics(n_spc)
         )
+
+        if want_ebi_idx:
+            chunk_offsets = jnp.arange(n_chunks, dtype=jnp.int32) * jnp.int32(cs)
+
+            def _scan_body_diag_ebi(carry, scan_in):
+                diag_acc, best_idx = carry
+                chunk_in, valid_mask, c_off = scan_in
+                y_chunk, d_chunk = jax.vmap(_cell_chem)(*chunk_in)
+                c_agg = _agg_diag(d_chunk, valid_mask)
+                c_max_nb, c_local_i = _ebi_nbkups_argmax(d_chunk.max_nbkups, valid_mask)
+                c_global_i = jnp.where(c_max_nb > 0, c_off + c_local_i, jnp.int32(-1))
+                take_c = (c_max_nb > diag_acc.max_nbkups) | ((best_idx < 0) & (c_global_i >= 0))
+                best_next = jnp.where(take_c, c_global_i, best_idx)
+                diag_next = merge_diag(diag_acc, c_agg)
+                return (diag_next, best_next), y_chunk
+
+            if checkpoint_chunks:
+                _scan_body_diag_ebi = jax.checkpoint(_scan_body_diag_ebi)
+
+            (diag_tot, best_ebi_idx), out_chunks = jax.lax.scan(
+                _scan_body_diag_ebi,
+                (zero_diag, jnp.asarray(-1, dtype=jnp.int32)),
+                (chunked_inputs, valid_chunks, chunk_offsets),
+            )
+            out_flat = out_chunks.reshape((n_pad, n_spc))[:n_cells]
+            return out_flat.reshape((nz, ny, nx, n_spc)), diag_tot, best_ebi_idx
 
         def _scan_body_diag(diag_acc, scan_in):
             chunk_in, valid_mask = scan_in
@@ -1980,7 +2061,20 @@ def _transport_forward_block(
     zadv_max_cfl_iter: int,
     zadv_zero_top_flux: bool,
     density_bounds: TransportDensityBounds | None = None,
-) -> tuple[jax.Array, jax.Array | None, AeroState | None, jax.Array, jax.Array]:
+    return_sanity: bool = False,
+) -> (
+    tuple[jax.Array, jax.Array | None, AeroState | None, jax.Array, jax.Array]
+    | tuple[
+        jax.Array,
+        jax.Array | None,
+        AeroState | None,
+        jax.Array,
+        jax.Array,
+        TransportNegStat,
+        TransportNegStat,
+        TransportNegStat,
+    ]
+):
     """Run ``COUPLE -> HADV -> ZADV -> HDIFF -> DECOUPLE`` on packed gas/NR/aerosol fields.
 
     ``rhoj0``/``rho`` are the sync-step (mid-step) met values used for the lateral boundary
@@ -2022,6 +2116,20 @@ def _transport_forward_block(
         cfl_max=hadv_cfl,
         n_substeps=hadv_n_substeps,
     )
+    hadv_neg = (
+        compute_transport_neg_packed(
+            q1,
+            rhoj1,
+            (rhoj_cpl / rho_cpl) if (has_aero and rho_cpl is not None) else None,
+            n_spc=n_spc,
+            n_nr=n_nr,
+            n_aerospc=n_aerospc,
+            has_nr=has_nr,
+            has_aero=has_aero,
+        )
+        if return_sanity
+        else None
+    )
     q2, rhoj_end, _ = zadv_coupled_step(
         q1,
         rhoj1,
@@ -2033,6 +2141,27 @@ def _transport_forward_block(
         max_cfl_iter=zadv_max_cfl_iter,
         zero_top_flux=zadv_zero_top_flux,
     )
+    if return_sanity:
+        if has_aero and density_bounds is not None:
+            jac_zadv = jnp.asarray(density_bounds.rhoj_end, dtype=rhoj_end.dtype) / jnp.asarray(
+                density_bounds.airdens_end, dtype=rhoj_end.dtype
+            )
+        elif has_aero and rho is not None:
+            jac_zadv = rhoj_end / rho
+        else:
+            jac_zadv = None
+        zadv_neg = compute_transport_neg_packed(
+            q2,
+            rhoj_end,
+            jac_zadv,
+            n_spc=n_spc,
+            n_nr=n_nr,
+            n_aerospc=n_aerospc,
+            has_nr=has_nr,
+            has_aero=has_aero,
+        )
+    else:
+        zadv_neg = None
     q3 = hdiff_coupled_step(
         q2,
         rhoj_end,
@@ -2066,6 +2195,10 @@ def _transport_forward_block(
         has_nr=has_nr,
         has_aero=has_aero,
     )
+    if return_sanity:
+        assert hadv_neg is not None and zadv_neg is not None
+        hdiff_neg = compute_transport_neg_unpacked(conc_out, nr_out, aero_out)
+        return conc_out, nr_out, aero_out, rhoj_end, xy1, hadv_neg, zadv_neg, hdiff_neg
     return conc_out, nr_out, aero_out, rhoj_end, xy1
 
 
@@ -2095,7 +2228,19 @@ def _transport_mirrored_block(
     zadv_max_vel_iter: int,
     zadv_max_cfl_iter: int,
     zadv_zero_top_flux: bool,
-) -> tuple[jax.Array, jax.Array | None, AeroState | None, jax.Array]:
+    return_sanity: bool = False,
+) -> (
+    tuple[jax.Array, jax.Array | None, AeroState | None, jax.Array]
+    | tuple[
+        jax.Array,
+        jax.Array | None,
+        AeroState | None,
+        jax.Array,
+        TransportNegStat,
+        TransportNegStat,
+        TransportNegStat,
+    ]
+):
     """Run mirrored ``COUPLE -> HDIFF -> HADV -> ZADV -> DECOUPLE`` for Strang post-step."""
     has_nr = nr_conc is not None
     has_aero = aero is not None
@@ -2107,6 +2252,7 @@ def _transport_mirrored_block(
     bcon_packed = _pack_bcon(met, conc, nr_conc, aero, rhoj_mid, rho)
 
     q4 = rhoj_mid[..., None] * c_packed
+    jac_mid = (rhoj_mid / rho) if (return_sanity and has_aero and rho is not None) else None
     q5 = hdiff_coupled_step(
         q4,
         rhoj_mid,
@@ -2119,6 +2265,20 @@ def _transport_mirrored_block(
         bc=hdiff_bc,
         max_substeps=hdiff_max_substeps,
         n_substeps=hdiff_n_substeps,
+    )
+    hdiff_neg = (
+        compute_transport_neg_packed(
+            q5,
+            rhoj_mid,
+            jac_mid,
+            n_spc=n_spc,
+            n_nr=n_nr,
+            n_aerospc=n_aerospc,
+            has_nr=has_nr,
+            has_aero=has_aero,
+        )
+        if return_sanity
+        else None
     )
     q6, rhoj6, xy2 = hadv_coupled_step(
         q5,
@@ -2133,6 +2293,20 @@ def _transport_mirrored_block(
         max_substeps=hadv_max_substeps,
         cfl_max=hadv_cfl,
         n_substeps=hadv_n_substeps,
+    )
+    hadv_neg = (
+        compute_transport_neg_packed(
+            q6,
+            rhoj6,
+            jac_mid,
+            n_spc=n_spc,
+            n_nr=n_nr,
+            n_aerospc=n_aerospc,
+            has_nr=has_nr,
+            has_aero=has_aero,
+        )
+        if return_sanity
+        else None
     )
     q7, rhoj_end, _ = zadv_coupled_step(
         q6,
@@ -2155,6 +2329,10 @@ def _transport_mirrored_block(
         has_nr=has_nr,
         has_aero=has_aero,
     )
+    if return_sanity:
+        assert hadv_neg is not None and hdiff_neg is not None
+        zadv_neg = compute_transport_neg_unpacked(conc_out, nr_out, aero_out)
+        return conc_out, nr_out, aero_out, xy2, hadv_neg, zadv_neg, hdiff_neg
     return conc_out, nr_out, aero_out, xy2
 
 
@@ -2209,16 +2387,8 @@ def _chem_and_aero_block(
     phot_use_acm_cloud: bool = True,
     return_ros3_diagnostics: bool = False,
     track_ros3_clamped_mass: bool | None = None,
-) -> tuple[
-    jax.Array,
-    jax.Array | None,
-    AeroState | None,
-    jax.Array | None,
-    jax.Array | None,
-    AeroState | None,
-    jax.Array | None,
-    ROS3StepDiagnostics | EBIStepDiagnostics | None,
-]:
+    return_sanity: bool = False,
+) -> tuple[Any, ...]:
     """Run exact CMAQ ``sciproc.F`` block: ``[PHOT ->] [CLDPROC ->] [KHETERO ->] CHEM [-> PVO3] [-> AERO]``.
 
     Note on inline ``PHOT`` cloud coupling:
@@ -2433,6 +2603,8 @@ def _chem_and_aero_block(
         aero_wdep_inc = cld_res.aero_wdep
         hp_wdep_inc = cld_res.hp_wdep
 
+    want_ebi_idx = bool(return_sanity and return_ros3_diagnostics and chem_solver == "ebi")
+
     def _run_chem(c_in, m_in, h_in, rj_in, lsun_in, dt_in):
         return chem_3d_step(
             rtab,
@@ -2450,14 +2622,18 @@ def _chem_and_aero_block(
             checkpoint_chunks=chem_checkpoint_chunks,
             return_diagnostics=return_ros3_diagnostics,
             track_clamped_mass=track_ros3_clamped_mass,
+            return_ebi_nbkups_idx=want_ebi_idx,
         )
 
     if checkpoint_operators:
         _run_chem = jax.checkpoint(_run_chem)
 
     ros3_diag: ROS3StepDiagnostics | EBIStepDiagnostics | None = None
+    ebi_nbkups_idx = jnp.asarray(-1, dtype=jnp.int32)
     if not aero_active:
-        if return_ros3_diagnostics:
+        if want_ebi_idx:
+            conc_chem, ros3_diag, ebi_nbkups_idx = _run_chem(conc, met, None, rj_eff, lsun_eff, dt_arr)
+        elif return_ros3_diagnostics:
             conc_chem, ros3_diag = _run_chem(conc, met, None, rj_eff, lsun_eff, dt_arr)
         else:
             conc_chem = _run_chem(conc, met, None, rj_eff, lsun_eff, dt_arr)
@@ -2478,6 +2654,33 @@ def _chem_and_aero_block(
                 pres_in_atm=True,
             )
         c_ret, nr_ret, a_ret = _cast_tier1_outputs(conc_chem, nr_conc, aero)
+        if return_sanity:
+            ninf64 = jax.lax.stop_gradient(jnp.asarray(-jnp.inf, dtype=jnp.float64))
+            z32 = jnp.asarray(0, dtype=jnp.int32)
+            chem_aero_sanity = (
+                ninf64,
+                z32,
+                ninf64,
+                z32,
+                jax.lax.stop_gradient(jnp.zeros((0,), dtype=jnp.float64)),
+                jnp.zeros((0,), dtype=jnp.int32),
+                ninf64,
+                z32,
+                ninf64,
+                z32,
+                ebi_nbkups_idx,
+            )
+            return (
+                c_ret,
+                nr_ret,
+                a_ret,
+                wdep_inc,
+                nr_wdep_inc,
+                aero_wdep_inc,
+                hp_wdep_inc,
+                ros3_diag,
+                chem_aero_sanity,
+            )
         return c_ret, nr_ret, a_ret, wdep_inc, nr_wdep_inc, aero_wdep_inc, hp_wdep_inc, ros3_diag
 
     assert aero_map is not None and aero is not None and rho is not None
@@ -2499,6 +2702,7 @@ def _chem_and_aero_block(
             chunk_z=aero_chunk_z,
             checkpoint_chunks=aero_checkpoint_chunks,
             minchk=aero_minchk,
+            return_wet_m2=return_sanity,
         )
 
     def _run_aero(c_in, nr_in, a_in, m_in, r_in, dt_in):
@@ -2528,13 +2732,18 @@ def _chem_and_aero_block(
             minchk=aero_minchk,
             isorropia_compat=isorropia_compat,
             volinorg_stop_grad_coarse_rev=volinorg_stop_grad_coarse_rev,
+            return_wet_m2=return_sanity,
         )
 
     if checkpoint_operators:
         _run_khetero = jax.checkpoint(_run_khetero)
         _run_aero = jax.checkpoint(_run_aero)
 
-    het_3d = _run_khetero(aero, conc, met, rj_eff, lsun_eff, rho)
+    wet_m2_khet: jax.Array | None = None
+    if return_sanity:
+        het_3d, wet_m2_khet = _run_khetero(aero, conc, met, rj_eff, lsun_eff, rho)
+    else:
+        het_3d = _run_khetero(aero, conc, met, rj_eff, lsun_eff, rho)
 
     # 2. Inject mechanism-embedded aerosol species [ug m^-3 -> ppmV] & zero counters
     conc_in_chem = inject_aero_into_chem_conc(
@@ -2542,7 +2751,11 @@ def _chem_and_aero_block(
     )
 
     # 3. Gas-phase + heterogeneous ROS3 chemistry
-    if return_ros3_diagnostics:
+    if want_ebi_idx:
+        conc_after_chem, ros3_diag, ebi_nbkups_idx = _run_chem(
+            conc_in_chem, met, het_3d, rj_eff, lsun_eff, dt_arr
+        )
+    elif return_ros3_diagnostics:
         conc_after_chem, ros3_diag = _run_chem(conc_in_chem, met, het_3d, rj_eff, lsun_eff, dt_arr)
     else:
         conc_after_chem = _run_chem(conc_in_chem, met, het_3d, rj_eff, lsun_eff, dt_arr)
@@ -2566,10 +2779,38 @@ def _chem_and_aero_block(
         )
 
     # 4-5. HETCHEM_UPDATE_AERO + Full AEROPROC (checkpointed as one block)
-    conc_fin, nr_fin, aero_fin = _run_aero(
-        conc_after_chem, nr_conc, aero, met, rho, dt_arr
-    )
+    wet_m2_aero: jax.Array | None = None
+    if return_sanity:
+        conc_fin, nr_fin, aero_fin, wet_m2_aero = _run_aero(
+            conc_after_chem, nr_conc, aero, met, rho, dt_arr
+        )
+    else:
+        conc_fin, nr_fin, aero_fin = _run_aero(
+            conc_after_chem, nr_conc, aero, met, rho, dt_arr
+        )
     c_ret, nr_ret, a_ret = _cast_tier1_outputs(conc_fin, nr_fin, aero_fin)
+    if return_sanity:
+        wet_m2_step = (
+            jnp.maximum(wet_m2_khet, wet_m2_aero)
+            if (wet_m2_khet is not None and wet_m2_aero is not None)
+            else (wet_m2_aero if wet_m2_aero is not None else wet_m2_khet)
+        )
+        mw, mwi, m2, m2i, na, nai, nt, nti = compute_aero_sanity_scalars(
+            aero_map.aero_table, aero_fin, wet_m2_j=wet_m2_step
+        )
+        kh, khi = compute_khetero_sanity(het_3d)
+        chem_aero_sanity = (mw, mwi, m2, m2i, kh, khi, na, nai, nt, nti, ebi_nbkups_idx)
+        return (
+            c_ret,
+            nr_ret,
+            a_ret,
+            wdep_inc,
+            nr_wdep_inc,
+            aero_wdep_inc,
+            hp_wdep_inc,
+            ros3_diag,
+            chem_aero_sanity,
+        )
     return c_ret, nr_ret, a_ret, wdep_inc, nr_wdep_inc, aero_wdep_inc, hp_wdep_inc, ros3_diag
 
 
@@ -2758,7 +2999,13 @@ def step_3d(
     return_ros3_diagnostics: bool = False,
     track_ros3_clamped_mass: bool | None = None,
     transport_density_bounds: TransportDensityBounds | None = None,
-) -> State3D | tuple[State3D, ROS3StepDiagnostics | EBIStepDiagnostics]:
+    return_sanity_diagnostics: bool = False,
+) -> (
+    State3D
+    | tuple[State3D, ROS3StepDiagnostics | EBIStepDiagnostics]
+    | tuple[State3D, SanityDiagnostics]
+    | tuple[State3D, ROS3StepDiagnostics | EBIStepDiagnostics, SanityDiagnostics]
+):
     """Advance the 3D CMAQ model (gas-only or coupled gas + aerosol) by one sync step `dt_sec`.
 
     Operator splitting modes:
@@ -2934,6 +3181,7 @@ def step_3d(
         phot_use_acm_cloud=bool(phot_use_acm_cloud),
         return_ros3_diagnostics=return_ros3_diagnostics,
         track_ros3_clamped_mass=track_ros3_clamped_mass,
+        return_sanity=return_sanity_diagnostics,
     )
 
     def _run_vdiff(st_in, m_in, dt_in):
@@ -2956,6 +3204,7 @@ def step_3d(
             hono_idx=hono_idx,
             hno3_idx=hno3_idx,
             sfc_hono_purb=grid.purb,
+            return_sanity=return_sanity_diagnostics,
         )
 
     def _run_trans_fwd(
@@ -2963,13 +3212,13 @@ def step_3d(
     ):
         return _transport_forward_block(
             c_in, nr_in, a_in, xy_in, rj_in, r_in, u_in, v_in, k11_in, k22_in, dtc_in,
-            m_in, g_in, dt_in, density_bounds=db_in, **trans_kwargs,
+            m_in, g_in, dt_in, density_bounds=db_in, return_sanity=return_sanity_diagnostics, **trans_kwargs,
         )
 
     def _run_trans_mir(c_in, nr_in, a_in, xy_in, rj_in, r_in, u_in, v_in, k11_in, k22_in, dtc_in, m_in, g_in, dt_in):
         return _transport_mirrored_block(
             c_in, nr_in, a_in, xy_in, rj_in, r_in, u_in, v_in, k11_in, k22_in, dtc_in,
-            m_in, g_in, dt_in, **trans_kwargs,
+            m_in, g_in, dt_in, return_sanity=return_sanity_diagnostics, **trans_kwargs,
         )
 
     if checkpoint_operators:
@@ -2981,37 +3230,49 @@ def step_3d(
         half_dt = jnp.asarray(0.5, dtype=state_dtype) * dt_arr
 
         # 1. Pre-chemistry VDIFF(dt/2)
-        state_v1 = _run_vdiff(state, met, half_dt)
+        if return_sanity_diagnostics:
+            state_v1, vdiff_neg1, grav_neg1 = _run_vdiff(state, met, half_dt)
+        else:
+            state_v1 = _run_vdiff(state, met, half_dt)
 
         # 2. Pre-chemistry coupled transport (dt/2)
-        conc_pre, nr_pre, aero_pre, rhoj_mid, xy1 = _run_trans_fwd(
-            state_v1.conc,
-            state_v1.nr_conc,
-            state_v1.aero,
-            state_v1.xy_first,
-            rhoj0,
-            rho,
-            u_arr,
-            v_arr,
-            k11bar,
-            k22bar,
-            dt_cfl,
-            met,
-            grid,
-            half_dt,
-        )
+        if return_sanity_diagnostics:
+            conc_pre, nr_pre, aero_pre, rhoj_mid, xy1, hadv_neg1, zadv_neg1, hdiff_neg1 = _run_trans_fwd(
+                state_v1.conc,
+                state_v1.nr_conc,
+                state_v1.aero,
+                state_v1.xy_first,
+                rhoj0,
+                rho,
+                u_arr,
+                v_arr,
+                k11bar,
+                k22bar,
+                dt_cfl,
+                met,
+                grid,
+                half_dt,
+            )
+        else:
+            conc_pre, nr_pre, aero_pre, rhoj_mid, xy1 = _run_trans_fwd(
+                state_v1.conc,
+                state_v1.nr_conc,
+                state_v1.aero,
+                state_v1.xy_first,
+                rhoj0,
+                rho,
+                u_arr,
+                v_arr,
+                k11bar,
+                k22bar,
+                dt_cfl,
+                met,
+                grid,
+                half_dt,
+            )
 
         # 3. Full-step [PHOT ->] [CLDPROC ->] [KHETERO ->] CHEM(dt) [-> HETCHEM_UPDATE_AERO -> AERO(dt)]
-        (
-            conc_chem,
-            nr_chem,
-            aero_chem,
-            wdep_inc,
-            nr_wdep_inc,
-            aero_wdep_inc,
-            hp_wdep_inc,
-            ros3_diag,
-        ) = _chem_and_aero_block(
+        chem_res = _chem_and_aero_block(
             rtab,
             ktab,
             conc_pre,
@@ -3023,17 +3284,125 @@ def step_3d(
             dt_f64,
             **chem_aero_kwargs,
         )
+        if return_sanity_diagnostics:
+            (
+                conc_chem,
+                nr_chem,
+                aero_chem,
+                wdep_inc,
+                nr_wdep_inc,
+                aero_wdep_inc,
+                hp_wdep_inc,
+                ros3_diag,
+                chem_aero_sanity,
+            ) = chem_res
+        else:
+            (
+                conc_chem,
+                nr_chem,
+                aero_chem,
+                wdep_inc,
+                nr_wdep_inc,
+                aero_wdep_inc,
+                hp_wdep_inc,
+                ros3_diag,
+            ) = chem_res
         wdep_fin, nr_wdep_fin, aero_wdep_fin, hp_wdep_fin = _accum_wdep(
             state_v1, wdep_inc, nr_wdep_inc, aero_wdep_inc, hp_wdep_inc
         )
 
         # 4. Post-chemistry mirrored transport (dt/2)
-        conc_post, nr_post, aero_post, xy2 = _run_trans_mir(
-            conc_chem,
-            nr_chem,
-            aero_chem,
-            xy1,
-            rhoj_mid,
+        if return_sanity_diagnostics:
+            conc_post, nr_post, aero_post, xy2, hadv_neg2, zadv_neg2, hdiff_neg2 = _run_trans_mir(
+                conc_chem,
+                nr_chem,
+                aero_chem,
+                xy1,
+                rhoj_mid,
+                rho,
+                u_arr,
+                v_arr,
+                k11bar,
+                k22bar,
+                dt_cfl,
+                met,
+                grid,
+                half_dt,
+            )
+        else:
+            conc_post, nr_post, aero_post, xy2 = _run_trans_mir(
+                conc_chem,
+                nr_chem,
+                aero_chem,
+                xy1,
+                rhoj_mid,
+                rho,
+                u_arr,
+                v_arr,
+                k11bar,
+                k22bar,
+                dt_cfl,
+                met,
+                grid,
+                half_dt,
+            )
+
+        # 5. Post-chemistry VDIFF(dt/2)
+        st_post_in = State3D(
+            conc=conc_post,
+            ddep=state_v1.ddep,
+            xy_first=xy2,
+            aero=aero_post,
+            nr_conc=nr_post,
+            aero_ddep=state_v1.aero_ddep,
+            nr_ddep=state_v1.nr_ddep,
+            wdep=wdep_fin,
+            nr_wdep=nr_wdep_fin,
+            aero_wdep=aero_wdep_fin,
+            hp_wdep=hp_wdep_fin,
+            abflux_state=state_v1.abflux_state,
+        )
+        if return_sanity_diagnostics:
+            state_out, vdiff_neg2, grav_neg2 = _run_vdiff(st_post_in, met, half_dt)
+            mw, mwi, m2, m2i, kh, khi, na, nai, nt, nti, ebi_idx = chem_aero_sanity
+            sanity_diag = assemble_step_sanity_diagnostics(
+                vdiff_neg=merge_transport_neg_stat(vdiff_neg1, vdiff_neg2),
+                grav_neg=merge_transport_neg_stat(grav_neg1, grav_neg2),
+                hadv_neg=merge_transport_neg_stat(hadv_neg1, hadv_neg2),
+                zadv_neg=merge_transport_neg_stat(zadv_neg1, zadv_neg2),
+                hdiff_neg=merge_transport_neg_stat(hdiff_neg1, hdiff_neg2),
+                max_aero_water=mw,
+                max_aero_water_idx=mwi,
+                max_j_m2=m2,
+                max_j_m2_idx=m2i,
+                max_khetero=kh,
+                max_khetero_idx=khi,
+                max_numacc=na,
+                max_numacc_idx=nai,
+                max_numatkn=nt,
+                max_numatkn_idx=nti,
+                ebi_max_nbkups_idx=ebi_idx,
+            )
+            if return_ros3_diagnostics:
+                assert ros3_diag is not None
+                return state_out, ros3_diag, sanity_diag
+            return state_out, sanity_diag
+        state_out = _run_vdiff(st_post_in, met, half_dt)
+        if return_ros3_diagnostics:
+            assert ros3_diag is not None
+            return state_out, ros3_diag
+        return state_out
+
+    # Sequential CMAQ v6.0 sciproc.F order:
+    # VDIFF(dt) -> COUPLE -> HADV(dt) -> ZADV(dt) -> HDIFF(dt) -> DECOUPLE -> [PHOT -> CLDPROC -> KHETERO] -> CHEM(dt) -> [AERO(dt)]
+    if return_sanity_diagnostics:
+        state_v, vdiff_neg, grav_neg = _run_vdiff(state, met, dt_arr)
+        conc_trans, nr_trans, aero_trans, _, xy1, hadv_neg, zadv_neg, hdiff_neg = _run_trans_fwd(
+            state_v.conc,
+            state_v.nr_conc,
+            state_v.aero,
+            state_v.xy_first,
+            rhoj0,
             rho,
             u_arr,
             v_arr,
@@ -3042,74 +3411,71 @@ def step_3d(
             dt_cfl,
             met,
             grid,
-            half_dt,
+            dt_arr,
+            transport_density_bounds,
         )
-
-        # 5. Post-chemistry VDIFF(dt/2)
-        state_out = _run_vdiff(
-            State3D(
-                conc=conc_post,
-                ddep=state_v1.ddep,
-                xy_first=xy2,
-                aero=aero_post,
-                nr_conc=nr_post,
-                aero_ddep=state_v1.aero_ddep,
-                nr_ddep=state_v1.nr_ddep,
-                wdep=wdep_fin,
-                nr_wdep=nr_wdep_fin,
-                aero_wdep=aero_wdep_fin,
-                hp_wdep=hp_wdep_fin,
-                abflux_state=state_v1.abflux_state,
-            ),
+        (
+            conc_fin,
+            nr_fin,
+            aero_fin,
+            wdep_inc,
+            nr_wdep_inc,
+            aero_wdep_inc,
+            hp_wdep_inc,
+            ros3_diag,
+            chem_aero_sanity,
+        ) = _chem_and_aero_block(
+            rtab,
+            ktab,
+            conc_trans,
+            nr_trans,
+            aero_trans,
             met,
-            half_dt,
+            grid,
+            rho_f64,
+            dt_f64,
+            **chem_aero_kwargs,
         )
-        if return_ros3_diagnostics:
-            assert ros3_diag is not None
-            return state_out, ros3_diag
-        return state_out
-
-    # Sequential CMAQ v6.0 sciproc.F order:
-    # VDIFF(dt) -> COUPLE -> HADV(dt) -> ZADV(dt) -> HDIFF(dt) -> DECOUPLE -> [PHOT -> CLDPROC -> KHETERO] -> CHEM(dt) -> [AERO(dt)]
-    state_v = _run_vdiff(state, met, dt_arr)
-    conc_trans, nr_trans, aero_trans, _, xy1 = _run_trans_fwd(
-        state_v.conc,
-        state_v.nr_conc,
-        state_v.aero,
-        state_v.xy_first,
-        rhoj0,
-        rho,
-        u_arr,
-        v_arr,
-        k11bar,
-        k22bar,
-        dt_cfl,
-        met,
-        grid,
-        dt_arr,
-        transport_density_bounds,
-    )
-    (
-        conc_fin,
-        nr_fin,
-        aero_fin,
-        wdep_inc,
-        nr_wdep_inc,
-        aero_wdep_inc,
-        hp_wdep_inc,
-        ros3_diag,
-    ) = _chem_and_aero_block(
-        rtab,
-        ktab,
-        conc_trans,
-        nr_trans,
-        aero_trans,
-        met,
-        grid,
-        rho_f64,
-        dt_f64,
-        **chem_aero_kwargs,
-    )
+    else:
+        state_v = _run_vdiff(state, met, dt_arr)
+        conc_trans, nr_trans, aero_trans, _, xy1 = _run_trans_fwd(
+            state_v.conc,
+            state_v.nr_conc,
+            state_v.aero,
+            state_v.xy_first,
+            rhoj0,
+            rho,
+            u_arr,
+            v_arr,
+            k11bar,
+            k22bar,
+            dt_cfl,
+            met,
+            grid,
+            dt_arr,
+            transport_density_bounds,
+        )
+        (
+            conc_fin,
+            nr_fin,
+            aero_fin,
+            wdep_inc,
+            nr_wdep_inc,
+            aero_wdep_inc,
+            hp_wdep_inc,
+            ros3_diag,
+        ) = _chem_and_aero_block(
+            rtab,
+            ktab,
+            conc_trans,
+            nr_trans,
+            aero_trans,
+            met,
+            grid,
+            rho_f64,
+            dt_f64,
+            **chem_aero_kwargs,
+        )
     wdep_fin, nr_wdep_fin, aero_wdep_fin, hp_wdep_fin = _accum_wdep(
         state_v, wdep_inc, nr_wdep_inc, aero_wdep_inc, hp_wdep_inc
     )
@@ -3127,6 +3493,30 @@ def step_3d(
         hp_wdep=hp_wdep_fin,
         abflux_state=state_v.abflux_state,
     )
+    if return_sanity_diagnostics:
+        mw, mwi, m2, m2i, kh, khi, na, nai, nt, nti, ebi_idx = chem_aero_sanity
+        sanity_diag = assemble_step_sanity_diagnostics(
+            vdiff_neg=vdiff_neg,
+            grav_neg=grav_neg,
+            hadv_neg=hadv_neg,
+            zadv_neg=zadv_neg,
+            hdiff_neg=hdiff_neg,
+            max_aero_water=mw,
+            max_aero_water_idx=mwi,
+            max_j_m2=m2,
+            max_j_m2_idx=m2i,
+            max_khetero=kh,
+            max_khetero_idx=khi,
+            max_numacc=na,
+            max_numacc_idx=nai,
+            max_numatkn=nt,
+            max_numatkn_idx=nti,
+            ebi_max_nbkups_idx=ebi_idx,
+        )
+        if return_ros3_diagnostics:
+            assert ros3_diag is not None
+            return state_out, ros3_diag, sanity_diag
+        return state_out, sanity_diag
     if return_ros3_diagnostics:
         assert ros3_diag is not None
         return state_out, ros3_diag
@@ -3416,6 +3806,7 @@ def run_3d_trajectory(
         "nh3_bidi_emis_bio_hour",
         "ros3_diag",
         "ebi_diag",
+        "sanity_diag",
     ],
     meta_fields=[],
 )
@@ -3468,6 +3859,7 @@ class HourlyStepOutput:
     nh3_bidi_emis_bio_hour: jax.Array | None = None
     ros3_diag: ROS3StepDiagnostics | None = None
     ebi_diag: EBIStepDiagnostics | None = None
+    sanity_diag: SanityDiagnostics | None = None
 
 
 @dataclass(frozen=True)
@@ -3865,6 +4257,7 @@ def run_3d_hour(
     return_ros3_diagnostics: bool = False,
     track_ros3_clamped_mass: bool | None = None,
     cmaq_transport_density_timing: bool = True,
+    return_sanity_diagnostics: bool = False,
 ) -> HourlyStepOutput:
     """Stream one hour (`n_steps` sync steps of `dt_sec`) without stacking history in VRAM.
 
@@ -4038,6 +4431,7 @@ def run_3d_hour(
         precision=precision,
         return_ros3_diagnostics=return_ros3_diagnostics,
         track_ros3_clamped_mass=track_ros3_clamped_mass,
+        return_sanity_diagnostics=return_sanity_diagnostics,
     )
 
     offset = 0.5 if interp_midpoint else 0.0
@@ -4084,14 +4478,35 @@ def run_3d_hour(
     merge_step_diag = (
         _merge_ebi_step_diagnostics if chem_solver == "ebi" else _merge_ros3_step_diagnostics
     )
+    n_het_sanity = len(aero_map.het_names) if (aero_active and aero_map is not None) else 0
+    sanity_diag0 = zero_sanity_diagnostics(n_het_sanity) if return_sanity_diagnostics else None
 
     @jax.checkpoint
     def _scan_step(carry, w_in):
         w_k, ws_k, we_k = w_in
-        st_cur, c_sum, nr_sum, a_sum, r_diag = carry
+        st_cur, c_sum, nr_sum, a_sum, r_diag, s_diag = carry
         met_k = _interp_met_3d(met_start, met_end, w_k)
         db_k = _density_bounds_at(ws_k, we_k)
-        if return_ros3_diagnostics:
+        if return_ros3_diagnostics and return_sanity_diagnostics:
+            st_next, step_diag, step_sanity = step_3d(
+                rtab,
+                ktab,
+                st_cur,
+                met_k,
+                grid,
+                dt_sec,
+                transport_density_bounds=db_k,
+                **step_kwargs,
+            )
+            assert r_diag is not None and s_diag is not None
+            r_diag_n = merge_step_diag(r_diag, step_diag)
+            s_diag_n = merge_sanity_diagnostics(
+                s_diag,
+                step_sanity,
+                ebi_nbkups_a=r_diag.max_nbkups if chem_solver == "ebi" else None,
+                ebi_nbkups_b=step_diag.max_nbkups if chem_solver == "ebi" else None,
+            )
+        elif return_ros3_diagnostics:
             st_next, step_diag = step_3d(
                 rtab,
                 ktab,
@@ -4104,6 +4519,21 @@ def run_3d_hour(
             )
             assert r_diag is not None
             r_diag_n = merge_step_diag(r_diag, step_diag)
+            s_diag_n = None
+        elif return_sanity_diagnostics:
+            st_next, step_sanity = step_3d(
+                rtab,
+                ktab,
+                st_cur,
+                met_k,
+                grid,
+                dt_sec,
+                transport_density_bounds=db_k,
+                **step_kwargs,
+            )
+            assert s_diag is not None
+            r_diag_n = None
+            s_diag_n = merge_sanity_diagnostics(s_diag, step_sanity)
         else:
             st_next = step_3d(
                 rtab,
@@ -4116,6 +4546,7 @@ def run_3d_hour(
                 **step_kwargs,
             )
             r_diag_n = None
+            s_diag_n = None
         c_sum_n = c_sum + st_next.conc
         nr_sum_n = nr_sum + st_next.nr_conc if (nr_sum is not None and st_next.nr_conc is not None) else None
         a_sum_n = (
@@ -4123,11 +4554,11 @@ def run_3d_hour(
             if (a_sum is not None and st_next.aero is not None)
             else None
         )
-        return (st_next, c_sum_n, nr_sum_n, a_sum_n, r_diag_n), None
+        return (st_next, c_sum_n, nr_sum_n, a_sum_n, r_diag_n, s_diag_n), None
 
-    (state_end, conc_sum, nr_sum, aero_sum, chem_diag_end), _ = jax.lax.scan(
+    (state_end, conc_sum, nr_sum, aero_sum, chem_diag_end, sanity_diag_end), _ = jax.lax.scan(
         _scan_step,
-        (state_init, conc_sum0, nr_sum0, aero_sum0, chem_diag0),
+        (state_init, conc_sum0, nr_sum0, aero_sum0, chem_diag0, sanity_diag0),
         (weights, w_start, w_end),
     )
 
@@ -4218,6 +4649,7 @@ def run_3d_hour(
         nh3_bidi_emis_bio_hour=nh3_bidi_emis_bio_hour,
         ros3_diag=None if chem_solver == "ebi" else chem_diag_end,
         ebi_diag=chem_diag_end if chem_solver == "ebi" else None,
+        sanity_diag=sanity_diag_end,
     )
 
 
