@@ -80,6 +80,12 @@ from .cldproc import (
     cldproc_3d_step,
     compute_acm_cloud_props_3d,
 )
+from .eddyx import (
+    CONVCT_EPS as _EDDY_CONVCT_EPS,
+    MWAIR as _EDDY_MWAIR,
+    MWWAT as _EDDY_MWWAT,
+    compute_thetav,
+)
 from .grav_setl import grav_setl_3d_step
 from .hadv import HadvBcon, hadv_coupled_step
 from .isorropia import IsorropiaCompat
@@ -3530,10 +3536,13 @@ def _interp_met_3d(
     """Interpolate two bounding hourly `Met3D` PyTrees at fractional `weight in [0, 1]`.
 
     Continuous floating-point leaves are linearly interpolated
-    `(1 - weight) * a + weight * b`; discrete integer/boolean leaves (`convct`,
-    `lcbl`, `lsunlight`) use nearest-hour selection `where(weight < 0.5, a, b)`.
-    Differing multi-layer emission depths (`emis`, `nr_emis`, `aero_emis`) are
-    cleanly zero-padded along axis 0 to `max(lays_start, lays_end)`.
+    `(1 - weight) * a + weight * b`; `lcbl` and `convct` are recomputed from the
+    interpolated `(pbl, zf, temp, pres, h2o, hol)` matching CMAQ `ASX_DATA_MOD.F`
+    (`GET_MET`, L1147-1174) so `zf[lcbl - 2] <= pbl < zf[lcbl - 1]` holds on every
+    substep; remaining discrete leaves (`lsunlight`) use nearest-hour selection
+    `where(weight < 0.5, a, b)`. Differing multi-layer emission depths (`emis`,
+    `nr_emis`, `aero_emis`) are cleanly zero-padded along axis 0 to
+    `max(lays_start, lays_end)`.
     """
     if met_end is None:
         return met_start
@@ -3567,6 +3576,45 @@ def _interp_met_3d(
         return jnp.where(w < 0.5, a_arr, b_arr)
 
     met_interp = jax.tree_util.tree_map(_interp_leaf, ms_aligned, me_aligned)
+
+    # Match CMAQ ASX_DATA_MOD.F L1147-1174 (GET_MET): recompute LPBL (lcbl) and
+    # CONVCT from the interpolated step-midpoint PBL, ZF, THETAV, and HOL instead
+    # of nearest-hour selection. Switching lcbl to met_end at w >= 0.5 while pbl
+    # is linearly interpolated can leave pbl < zf[lcbl - 2], making ACM2's
+    # mdwn[lcbl - 1] = mbar * (pbl - zf[lcbl - 2]) / dzh negative (anti-mixing).
+    nz_interp = met_interp.zf.shape[0]
+    above_pbl = met_interp.pbl[None, :, :] < met_interp.zf
+    any_above = jnp.any(above_pbl, axis=0)
+    first_idx_0 = jnp.argmax(above_pbl, axis=0)
+    max_lcbl = max(nz_interp - 1, 1)
+    lcbl_interp = jnp.clip(
+        jnp.where(any_above, first_idx_0 + 1, max_lcbl),
+        1,
+        max_lcbl,
+    ).astype(jnp.int32)
+    if nz_interp > 3:
+        qv_01 = met_interp.h2o[:2] * (1.0e-6 * _EDDY_MWWAT / _EDDY_MWAIR)
+        tv_01 = compute_thetav(
+            met_interp.temp[:2],
+            met_interp.pres[:2] * _CLD_STDATMPA,
+            qv_01,
+        )
+        convct_interp = (
+            ((tv_01[0] - tv_01[1]) > _EDDY_CONVCT_EPS)
+            & (met_interp.hol < -0.02)
+            & (lcbl_interp > 3)
+        )
+    elif nz_interp >= 2:
+        convct_interp = (
+            met_interp.convct
+            & (met_interp.hol < -0.02)
+            & (lcbl_interp >= 2)
+            & (met_interp.pbl > met_interp.zf[0])
+        )
+    else:
+        convct_interp = jnp.zeros_like(met_interp.convct, dtype=jnp.bool_)
+    met_interp = replace(met_interp, lcbl=lcbl_interp, convct=convct_interp)
+
     # Match CMAQ rescld.F L469 / convcld_acm.F L921: MCIP accumulated precipitation
     # (RN, RC) is NOT linearly interpolated — hold constant at end-of-hour met_end.
     if met_start.cloud_met is not None and met_end.cloud_met is not None and met_interp.cloud_met is not None:

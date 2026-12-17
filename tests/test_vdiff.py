@@ -724,3 +724,188 @@ def test_vdiff_well_mixed_uniform_preservation(regime: str):
 
     np.testing.assert_allclose(np.asarray(out.conc), conc_uniform, rtol=1e-14, atol=1e-14)
     np.testing.assert_array_equal(np.asarray(out.ddep), np.zeros((N_SPC,)))
+
+
+# ---------------------------------------------------------------------------
+# (e) Sub-hourly Met3D interpolation: LPBL & CONVCT consistency + aero budget
+# ---------------------------------------------------------------------------
+
+
+def test_interp_met_3d_recomputes_lcbl_and_convct_preventing_negative_aerosol():
+    """Verify `_interp_met_3d` recomputes `lcbl`/`convct` from interpolated met (CMAQ GET_MET).
+
+    Regresses the convective PBL-growth bug where holding `lcbl` at `met_end` for `w >= 0.5`
+    while linearly interpolating `pbl` left `pbl < zf[lcbl - 2]`, making ACM2's `mdwn[lcbl - 1]`
+    negative and subtracting nearly equal absolute amounts of surface-level mass from upper-CBL
+    aerosol species (driving low-concentration APOC negative).
+    """
+    from cmaq_jax.aero_data import AeroState, load_aero_table
+    from cmaq_jax.driver_3d import Met3D, State3D, _interp_met_3d, vdiff_3d_step
+
+    zf, zh, dzh = _make_35_layer_grid()
+    ny, nx, n_spc = 1, 1, 4
+    aero_table = load_aero_table()
+    n_aer = aero_table.n_aerospc
+    i_apoc = aero_table.species_index["APOC"]
+    i_apncom = aero_table.species_index["APNCOM"]
+    i_aso4 = aero_table.species_index["ASO4"]
+
+    def _make_hour_met(pbl_val: float, hol_val: float, superadiabatic: bool) -> Met3D:
+        lcbl_val = int(np.clip(int(np.searchsorted(zf, pbl_val)) + 1, 1, NZ - 1))
+        # Superadiabatic surface layer (thetav[0] > thetav[1]) vs stable inversion
+        t_1d = 296.0 - 0.0065 * zh
+        if superadiabatic:
+            t_1d[0] = t_1d[1] + 2.0
+        else:
+            t_1d[0] = t_1d[1] - 2.0
+        p_1d = np.exp(-zh / 8500.0)
+        h2o_1d = np.full((NZ,), 1.2e4, dtype=np.float64)
+        rho_1d = air_density_kg_m3(t_1d, p_1d, h2o_1d)
+        convct_val = bool(superadiabatic and (hol_val < -0.02) and (lcbl_val > 3))
+        z_norm = zf / max(pbl_val, 1.0)
+        kz_1d = np.where(
+            zf < pbl_val,
+            5.0 + 45.0 * z_norm * np.maximum(0.0, 1.0 - z_norm) ** 1.5,
+            0.2,
+        )
+        kz_1d[-1] = 0.0
+        ae_mass = np.zeros((19, ny, nx, n_aer, 3), dtype=np.float64)
+        ae_mass[0, :, :, i_apoc, 1] = 1.0e-4
+        ae_mass[0, :, :, i_apncom, 1] = 1.0e-4
+        ae_mass[0, :, :, i_aso4, 1] = 2.0e-4
+        ae_mass[5, :, :, i_aso4, 1] = 5.0e-5  # elevated plume emission
+        ae_num = np.full((19, ny, nx, 3), 1.0e3, dtype=np.float64)
+        ae_srf = np.full((19, ny, nx, 3), 1.0e-9, dtype=np.float64)
+        return Met3D(
+            rhoj=jnp.broadcast_to((rho_1d * zf[-1])[:, None, None], (NZ, ny, nx)),
+            u=jnp.zeros((NZ, ny, nx + 1), dtype=jnp.float64),
+            v=jnp.zeros((NZ, ny + 1, nx), dtype=jnp.float64),
+            bcon=None,
+            zf=jnp.broadcast_to(jnp.asarray(zf)[:, None, None], (NZ, ny, nx)),
+            zh=jnp.broadcast_to(jnp.asarray(zh)[:, None, None], (NZ, ny, nx)),
+            kz=jnp.broadcast_to(jnp.asarray(kz_1d)[:, None, None], (NZ, ny, nx)),
+            pbl=jnp.full((ny, nx), pbl_val, dtype=jnp.float64),
+            hol=jnp.full((ny, nx), hol_val, dtype=jnp.float64),
+            convct=jnp.full((ny, nx), convct_val, dtype=jnp.bool_),
+            lcbl=jnp.full((ny, nx), lcbl_val, dtype=jnp.int32),
+            temp=jnp.broadcast_to(jnp.asarray(t_1d)[:, None, None], (NZ, ny, nx)),
+            pres=jnp.broadcast_to(jnp.asarray(p_1d)[:, None, None], (NZ, ny, nx)),
+            h2o=jnp.broadcast_to(jnp.asarray(h2o_1d)[:, None, None], (NZ, ny, nx)),
+            rj=jnp.zeros((NZ, ny, nx, 1), dtype=jnp.float64),
+            het=jnp.zeros((NZ, ny, nx, 1), dtype=jnp.float64),
+            seawater=jnp.zeros((NZ, ny, nx), dtype=jnp.float64),
+            lsunlight=jnp.ones((NZ, ny, nx), dtype=jnp.bool_),
+            vd=jnp.full((ny, nx, n_spc), 0.005, dtype=jnp.float64),
+            emis=jnp.full((19, ny, nx, n_spc), 1.0e-7, dtype=jnp.float64),
+            airdens=jnp.broadcast_to(jnp.asarray(rho_1d)[:, None, None], (NZ, ny, nx)),
+            aero_vd=AeroState(
+                mass=jnp.full((ny, nx, n_aer, 3), 5.0e-4, dtype=jnp.float64),
+                num=jnp.full((ny, nx, 3), 5.0e-4, dtype=jnp.float64),
+                srf=jnp.full((ny, nx, 3), 5.0e-4, dtype=jnp.float64),
+            ),
+            aero_emis=AeroState(
+                mass=jnp.asarray(ae_mass),
+                num=jnp.asarray(ae_num),
+                srf=jnp.asarray(ae_srf),
+            ),
+        )
+
+    # Morning convective PBL growth: hour start PBL=250m (lcbl=5) -> hour end PBL=850m (lcbl=11)
+    met_start = _make_hour_met(pbl_val=250.0, hol_val=-2.0, superadiabatic=True)
+    met_end = _make_hour_met(pbl_val=850.0, hol_val=-15.0, superadiabatic=True)
+    assert int(met_start.lcbl[0, 0]) == 5
+    assert int(met_end.lcbl[0, 0]) == 11
+
+    # Build sharp surface-to-aloft aerosol profile matching step-7 symptom
+    conc0 = np.full((NZ, ny, nx, n_spc), 1.0e-4, dtype=np.float64)
+    conc0[:8, :, :, 0] = 2.0e-3  # SO2-like
+    mass0 = np.full((NZ, ny, nx, n_aer, 3), 1.0e-3, dtype=np.float64)
+    mass0[:, :, :, i_apoc, 1] = np.where(np.arange(NZ) < 8, 1.0, 0.00875)[:, None, None]
+    mass0[:, :, :, i_apncom, 1] = np.where(np.arange(NZ) < 8, 1.1, 0.0168)[:, None, None]
+    mass0[:, :, :, i_aso4, 1] = np.where(np.arange(NZ) < 8, 1.4, 0.387)[:, None, None]
+    num0 = np.full((NZ, ny, nx, 3), 1.0e8, dtype=np.float64)
+    srf0 = np.full((NZ, ny, nx, 3), 1.0e-4, dtype=np.float64)
+    state0 = State3D.from_conc(
+        jnp.asarray(conc0),
+        aero=AeroState(mass=jnp.asarray(mass0), num=jnp.asarray(num0), srf=jnp.asarray(srf0)),
+    )
+
+    # 1. Confirm stale nearest-hour lcbl=11 at step 7 (w=7.5/12) reproduces the negative APOC
+    w7 = jnp.asarray(7.5 / 12.0, dtype=jnp.float64)
+    met_7 = _interp_met_3d(met_start, met_end, w7)
+    met_7_stale = dataclasses.replace(met_7, lcbl=met_end.lcbl)
+    out_stale = vdiff_3d_step(state0, met_7_stale, 300.0, aero_table=aero_table)
+    assert float(out_stale.aero.mass[10, 0, 0, i_apoc, 1]) < 0.0
+
+    # 2. With fixed _interp_met_3d, all 12 substeps satisfy zf[lcbl-2] <= pbl < zf[lcbl-1]
+    #    and keep all aerosol mass/num/srf strictly non-negative
+    st = state0
+    for step_idx in range(12):
+        w_k = jnp.asarray((step_idx + 0.5) / 12.0, dtype=jnp.float64)
+        mk = _interp_met_3d(met_start, met_end, w_k)
+        lcbl_k = int(mk.lcbl[0, 0])
+        pbl_k = float(mk.pbl[0, 0])
+        assert zf[lcbl_k - 2] <= pbl_k < zf[lcbl_k - 1]
+        assert bool(mk.convct[0, 0]) is True
+        st = vdiff_3d_step(st, mk, 300.0, aero_table=aero_table)
+        assert float(jnp.min(st.aero.mass)) >= 0.0
+        assert float(jnp.min(st.aero.num)) >= 0.0
+        assert float(jnp.min(st.aero.srf)) >= 0.0
+
+    # 3. Evening PBL collapse (met_end -> met_start) and morning stable->convective transition
+    met_stable = _make_hour_met(pbl_val=20.0, hol_val=10.0, superadiabatic=False)
+    for m_a, m_b in [(met_end, met_start), (met_stable, met_end)]:
+        for step_idx in range(12):
+            w_k = jnp.asarray((step_idx + 0.5) / 12.0, dtype=jnp.float64)
+            mk = _interp_met_3d(m_a, m_b, w_k)
+            lcbl_k = int(mk.lcbl[0, 0])
+            pbl_k = float(mk.pbl[0, 0])
+            if lcbl_k >= 2:
+                assert zf[lcbl_k - 2] <= pbl_k < zf[lcbl_k - 1]
+            if bool(mk.convct[0, 0]):
+                assert lcbl_k > 3 and float(mk.hol[0, 0]) < -0.02
+            out_k = vdiff_3d_step(state0, mk, 300.0, aero_table=aero_table)
+            assert float(jnp.min(out_k.aero.mass)) >= 0.0
+
+    # 4. Exact Z-coordinate height-integrated mixing-ratio conservation over vdiff_3d_step
+    #    (zero vd so deposition truncation vanishes -> float64 machine precision)
+    met_7_novd = dataclasses.replace(
+        met_7,
+        vd=jnp.zeros_like(met_7.vd),
+        aero_vd=AeroState(
+            mass=jnp.zeros_like(met_7.aero_vd.mass),
+            num=jnp.zeros_like(met_7.aero_vd.num),
+            srf=jnp.zeros_like(met_7.aero_vd.srf),
+        ),
+    )
+    out_novd = vdiff_3d_step(state0, met_7_novd, 300.0, aero_table=aero_table)
+    rho_7 = np.asarray(met_7_novd.airdens[:, 0, 0])
+    # SO2 (gas channel 0)
+    so2_before = np.sum(dzh * np.asarray(state0.conc[:, 0, 0, 0]))
+    so2_emis = np.sum(dzh[:19] * np.asarray(met_7_novd.emis[:, 0, 0, 0])) * 300.0
+    so2_after = np.sum(dzh * np.asarray(out_novd.conc[:, 0, 0, 0]))
+    np.testing.assert_allclose(so2_after, so2_before + so2_emis, rtol=1e-13, atol=1e-15)
+    # All J-mode aerosol mass channels (density-normalized specific mixing ratio aero / rho)
+    ae_q_before = np.asarray(state0.aero.mass[:, 0, 0, :, 1]) / rho_7[:, None]
+    ae_q_emis = np.asarray(met_7_novd.aero_emis.mass[:, 0, 0, :, 1]) / rho_7[:19, None]
+    ae_q_after = np.asarray(out_novd.aero.mass[:, 0, 0, :, 1]) / rho_7[:, None]
+    np.testing.assert_allclose(
+        np.sum(dzh[:, None] * ae_q_after, axis=0),
+        np.sum(dzh[:, None] * ae_q_before, axis=0) + np.sum(dzh[:19, None] * ae_q_emis, axis=0) * 300.0,
+        rtol=1e-13,
+        atol=1e-15,
+    )
+
+    # 5. Reverse-mode AD through _interp_met_3d + vdiff_3d_step is finite and NaN-free
+    def _loss(pbl_e, m_in):
+        me = dataclasses.replace(met_end, pbl=pbl_e)
+        mk = _interp_met_3d(met_start, me, w7)
+        st_in = dataclasses.replace(
+            state0, aero=AeroState(mass=m_in, num=state0.aero.num, srf=state0.aero.srf)
+        )
+        return jnp.sum(vdiff_3d_step(st_in, mk, 300.0, aero_table=aero_table).aero.mass)
+
+    g_pbl, g_mass = jax.grad(_loss, argnums=(0, 1))(met_end.pbl, state0.aero.mass)
+    assert bool(jnp.all(jnp.isfinite(g_pbl)))
+    assert bool(jnp.all(jnp.isfinite(g_mass)))
+

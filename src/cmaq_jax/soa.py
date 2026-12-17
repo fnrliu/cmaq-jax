@@ -94,6 +94,10 @@ THRESHMIN: float = 1.0e-19  # [umol m^-3] partitioning threshold floor (ORG_DEFN
 MIN_GASCONC: float = 1.0e-30  # [ug m^-3] / [ppmV] floor (AEROMET_DATA.F L36)
 RH_ORG_MAX: float = 0.95  # [1] RH cap for organic water uptake (ORG_DEFN.F L1591)
 KAPPA_MIN: float = 1.0e-6  # [1] minimum aggregate kappa for AORGH2O (ORG_DEFN.F L1593)
+# Physical POA OM/OC bounds matching Simon & Bhave (2012) / CMAQ PNCOM_LOSS:
+# lower bound 1.0 (pure carbon, APNCOM = 0), upper bound 11/3 (fully functionalized POA).
+POA_OM_OC_MIN: float = 1.0
+POA_OM_OC_MAX: float = 11.0 / 3.0
 
 # Kelvin water activity constants (ORG_DEFN.F L2566-2568)
 SURFTENS_WATER: float = 0.072  # [J m^-2]
@@ -1321,13 +1325,26 @@ def _soa_single(
         # Nonvolatile POA (APOC + APNCOM) kappa term (ORG_DEFN.F L1579-1583).
         # Guard against mechanisms without APOC/APNCOM (e.g., CRACMM2/CRACMM3, where
         # apoc_idx == -1 / apncom_idx == -1 would silently index the last aerosol species).
+        # Documented safety net: clamp OM/OC = (APOC + APNCOM) / APOC to [1, 11/3]
+        # (Simon & Bhave 2012 / CMAQ PNCOM_LOSS bounds) so degenerate or CONMIN-floored
+        # APOC paired with nonzero APNCOM cannot produce unbounded kappa_poa and blow up
+        # AORGH2O. Bit-identical to CMAQ ORG_DEFN.F for all physical POA (1 <= OM/OC <= 11/3).
         if aero_table.apoc_idx >= 0 and aero_table.apncom_idx >= 0:
             apoc_j = mass_j[aero_table.apoc_idx]
             apncom_j = mass_j[aero_table.apncom_idx]
             poa = apoc_j + apncom_j
-            has_apoc = apoc_j > 1.0e-300
-            apoc_safe = jnp.where(has_apoc, apoc_j, 1.0)
-            kappa_poa = jnp.where(has_apoc, 0.11 * poa / apoc_safe - 0.10, 0.0)
+            has_apoc = apoc_j > 1.0e-100
+            has_poa = has_apoc | (apncom_j > 1.0e-100)
+            above_max = (~has_apoc) | (poa > POA_OM_OC_MAX * apoc_j)
+            below_min = has_apoc & (poa < POA_OM_OC_MIN * apoc_j)
+            in_range = has_apoc & (~above_max) & (~below_min)
+            apoc_safe = jnp.where(in_range, apoc_j, 1.0)
+            om_oc = jnp.where(
+                in_range,
+                poa / apoc_safe,
+                jnp.where(below_min, POA_OM_OC_MIN, POA_OM_OC_MAX),
+            )
+            kappa_poa = jnp.where(has_poa, 0.11 * om_oc - 0.10, 0.0)
             vol_poa = (
                 apncom_j * aero_table.vol_factor[aero_table.apncom_idx]
                 + apoc_j * aero_table.vol_factor[aero_table.apoc_idx]
