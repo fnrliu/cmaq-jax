@@ -702,3 +702,69 @@ def test_section_aliases_do_not_shadow_parser_dests(script: str, section: str):
     dests = {a.dest for a in mod.build_arg_parser()._actions}
     clash = sorted(k for k in _SECTION_KEY_ALIASES.get(section, {}) if k in dests)
     assert clash == []
+
+
+# Keys whose parser default intentionally differs from the EPA parity template.
+_PARITY_DEFAULT_EXCEPTIONS = {
+    "preprocess": {
+        "new_start": "None = auto (fresh start from ICON unless a restart source is given)",
+    },
+    "run": {
+        "chem_solver": "ROS3 is the default (adjoint-capable); the parity template selects EBI like EPA",
+        "enable_sfc_hono": "'auto' enables surface HONO whenever PURB/LAI are in the bundle (true for 12SE1)",
+        "restart_hours": "run control, not physics",
+        "start_hour": "run control, not physics",
+    },
+}
+
+
+@pytest.mark.parametrize(
+    "script,section,required",
+    [
+        ("scripts/preprocess_cmaq.py", "preprocess", ("output_dir",)),
+        ("scripts/run_12se1_gpu.py", "run", ("bundle_dir", "output_dir")),
+    ],
+)
+def test_parser_defaults_match_epa_parity_template(tmp_path: Path, script: str, section: str, required):
+    """Omitting a key must give EPA's run_cctm value: defaults follow configs/12se1_cmaq_v6.0_benchmark_parity.yaml."""
+    import yaml
+
+    from cmaq_jax.config import _resolve_section_aliases, extract_section_config
+
+    root = Path(__file__).resolve().parents[1]
+    template = root / "configs" / "12se1_cmaq_v6.0_benchmark_parity.yaml"
+    raw = yaml.safe_load(template.read_text())
+    mod = _load_script_module(script, f"_test_parity_defaults_{section}")
+    actions = {a.dest: a for a in mod.build_arg_parser()._actions}
+    flat = extract_section_config(raw, section)
+    template_keys = _resolve_section_aliases(flat, section=section, actions_by_dest=actions, strict=False)
+
+    full = parse_yaml_only_config(mod.build_arg_parser(), [str(template)], section=section, required_fields=required)
+    minimal = {k: flat[k] for k in ("input_dir", "output_dir", "bundle_dir", "dates", "mech") if k in flat}
+    min_cfg = tmp_path / "minimal.yaml"
+    min_cfg.write_text(yaml.safe_dump({section: minimal, "shared": raw.get("shared", {})}))
+    dflt = parse_yaml_only_config(mod.build_arg_parser(), [str(min_cfg)], section=section, required_fields=required)
+
+    allowed = _PARITY_DEFAULT_EXCEPTIONS[section]
+    mismatches = {
+        k: (getattr(full, k), getattr(dflt, k))
+        for k in sorted(template_keys)
+        if k not in allowed and getattr(full, k) != getattr(dflt, k)
+    }
+    assert mismatches == {}, f"{section} defaults differ from the EPA parity template (template, default): {mismatches}"
+    # The exception list must stay minimal: every listed key must still be a real, differing template key.
+    for k in allowed:
+        assert k in template_keys, f"stale exception {section}.{k}: not set in the parity template"
+
+
+def test_yaml12_config_loader_does_not_mutate_global_safeloader(tmp_path: Path):
+    """Loading a config must leave yaml.safe_load's YAML 1.1 booleans intact for other code."""
+    import yaml
+
+    from cmaq_jax.config import load_config_file
+
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("species: [NO, NO2]\nflag: true\n")
+    loaded = load_config_file(cfg)
+    assert loaded["species"] == ["NO", "NO2"] and loaded["flag"] is True
+    assert yaml.safe_load("a: true\nb: no\n") == {"a": True, "b": False}

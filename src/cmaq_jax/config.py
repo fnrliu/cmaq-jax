@@ -202,6 +202,12 @@ def load_config_file(path: str | Path) -> dict[str, Any]:
         class _YAML12BoolSafeLoader(yaml.SafeLoader):
             """SafeLoader using YAML 1.2 boolean rules so chemical species like `NO` stay strings."""
 
+        # Give the subclass its own resolver table: editing the inherited dict in place would
+        # strip boolean parsing from the global yaml.SafeLoader for the rest of the process.
+        _YAML12BoolSafeLoader.yaml_implicit_resolvers = {
+            ch: list(resolvers) for ch, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+        }
+
         # Replace YAML 1.1 implicit bool resolver (which turns bare `NO` into False!)
         # with YAML 1.2 booleans (true/false only).
         for ch, resolvers in list(_YAML12BoolSafeLoader.yaml_implicit_resolvers.items()):

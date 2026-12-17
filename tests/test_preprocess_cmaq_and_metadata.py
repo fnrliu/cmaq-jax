@@ -14,6 +14,10 @@ import numpy as np
 from cmaq_jax.driver_3d import Grid3D
 from cmaq_jax.io_cmaq import load_grid_bundle, load_grid_metadata, save_grid_bundle
 
+# These synthetic fixtures have no EPIC (E2C_*) or WBDUST vegetation inputs, so they pin the
+# pre-EPA-default physics explicitly; the EPA defaults are checked in test_config.py.
+LEGACY_PRE_PHYSICS = {"depv_scheme": "m3dry", "online_aero_depv": False, "abflux": False, "wbdust": False}
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -285,7 +289,7 @@ def test_preprocess_cmaq_auto_domain_12us1_and_manifest(tmp_path: Path) -> None:
     raw_dir = _build_synthetic_domain(tmp_path / "raw_12us1", domain="12US1", mcip_subdir="mcipv5.4")
     bundle_dir = tmp_path / "bundle_12us1"
     cfg_p = tmp_path / "prep_12us1.json"
-    cfg_p.write_text(json.dumps({"input_dir": str(raw_dir), "output_dir": str(bundle_dir)}), encoding="utf-8")
+    cfg_p.write_text(json.dumps({**LEGACY_PRE_PHYSICS, "input_dir": str(raw_dir), "output_dir": str(bundle_dir)}), encoding="utf-8")
 
     summary = prep_mod.main([str(cfg_p)])
     assert summary["all_finite"] is True
@@ -324,6 +328,7 @@ def test_preprocess_cmaq_flat_urban_glob_overrides(tmp_path: Path) -> None:
     cfg_p.write_text(
         json.dumps(
             {
+                **LEGACY_PRE_PHYSICS,
                 "output_dir": str(bundle_dir),
                 "domain": "4km_LA",
                 "gridcro2d": str(raw_dir / "GRIDCRO2D_220701.nc"),

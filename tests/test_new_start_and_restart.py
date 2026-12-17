@@ -51,6 +51,10 @@ from cmaq_jax.io_cmaq import (
 )
 from cmaq_jax.stage import AbfluxState, BELD4_E2C_NAMES, N_STAGE_LU, StageBidiMet2D, apply_daily_abflux_fert
 
+# These synthetic fixtures have no EPIC (E2C_*) or WBDUST vegetation inputs, so they pin the
+# pre-EPA-default physics explicitly; the EPA defaults are checked in test_config.py.
+LEGACY_PRE_PHYSICS = {"depv_scheme": "m3dry", "online_aero_depv": False, "abflux": False, "wbdust": False}
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -343,6 +347,7 @@ def test_preprocess_cmaq_with_cgrid_without_icon_and_mutual_exclusivity(tmp_path
                 _write_cfg(
                     tmp_path / "prep_new.json",
                     {
+                        **LEGACY_PRE_PHYSICS,
                         "input_dir": str(raw_root),
                         "output_dir": str(out_new),
                         "restart": {"new_start": True},
@@ -372,6 +377,7 @@ def test_preprocess_cmaq_with_cgrid_without_icon_and_mutual_exclusivity(tmp_path
                     _write_cfg(
                         tmp_path / "prep_both.json",
                         {
+                            **LEGACY_PRE_PHYSICS,
                             "input_dir": str(raw_root),
                             "output_dir": str(tmp_path / "bad_both"),
                             "restart": {"icon": str(icon_orig), "cgrid": str(cgrid_path)},
@@ -390,6 +396,7 @@ def test_preprocess_cmaq_with_cgrid_without_icon_and_mutual_exclusivity(tmp_path
                     _write_cfg(
                         tmp_path / "prep_bad_ns_t.json",
                         {
+                            **LEGACY_PRE_PHYSICS,
                             "input_dir": str(raw_root),
                             "output_dir": str(tmp_path / "bad_ns_t"),
                             "restart": {"new_start": True, "cgrid": str(cgrid_path)},
@@ -406,6 +413,7 @@ def test_preprocess_cmaq_with_cgrid_without_icon_and_mutual_exclusivity(tmp_path
                     _write_cfg(
                         tmp_path / "prep_bad_ns_f.json",
                         {
+                            **LEGACY_PRE_PHYSICS,
                             "input_dir": str(raw_root),
                             "output_dir": str(tmp_path / "bad_ns_f"),
                             "restart": {"new_start": False},
@@ -427,6 +435,7 @@ def test_preprocess_cmaq_with_cgrid_without_icon_and_mutual_exclusivity(tmp_path
                 _write_cfg(
                     tmp_path / "prep_cgrid.json",
                     {
+                        **LEGACY_PRE_PHYSICS,
                         "input_dir": str(raw_root),
                         "output_dir": str(out_cgrid),
                         "restart": {"new_start": False, "cgrid": str(cgrid_path)},
@@ -454,6 +463,7 @@ def test_preprocess_cmaq_with_cgrid_without_icon_and_mutual_exclusivity(tmp_path
                 _write_cfg(
                     tmp_path / "prep_cmaq_dir.json",
                     {
+                        **LEGACY_PRE_PHYSICS,
                         "input_dir": str(raw_root),
                         "output_dir": str(out_cmaq_dir),
                         "restart": {"cmaq_restart_dir": str(cgrid_dir)},
@@ -492,6 +502,7 @@ def test_preprocess_cmaq_with_cgrid_without_icon_and_mutual_exclusivity(tmp_path
                 _write_cfg(
                     tmp_path / "prep_cont.json",
                     {
+                        **LEGACY_PRE_PHYSICS,
                         "input_dir": str(raw_root),
                         "output_dir": str(out_cont),
                         "restart": {"continue_from": str(prev_run_dir)},

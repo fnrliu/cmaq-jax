@@ -1211,17 +1211,19 @@ def build_arg_parser(*, default_dates: str | None = None) -> argparse.ArgumentPa
         "--depv-scheme",
         type=str,
         choices=("m3dry", "stage"),
-        default="m3dry",
-        help="Dry deposition scheme: 'm3dry' (M3Dry + Pleim 2022 aerosol) or 'stage' (CMAQ v6.0 STAGE + Emerson 2020 aerosol; default: m3dry).",
+        default="stage",
+        help="Dry deposition scheme: 'stage' (CMAQ v6.0 STAGE + Emerson 2020 aerosol; default, as in EPA run_cctm) or 'm3dry' (M3Dry + Pleim 2022 aerosol).",
     )
     p.add_argument(
         "--online-aero-depv",
         action="store_true",
+        default=True,  # EPA run_cctm: CTM_STAGE_E20=Y
         help="Pack StageAeroDepMet2D fields so driver_3d.py computes Emerson (2020) aerosol Vd online from live layer-0 AeroState.",
     )
     p.add_argument(
         "--enable-abflux",
         action="store_true",
+        default=True,  # EPA run_cctm: CTM_ABFLUX=Y
         help="Enable CMAQ v6.0 STAGE EPIC NH3 bidirectional exchange (CTM_ABFLUX=Y; requires --depv-scheme stage).",
     )
     p.add_argument(
@@ -1235,6 +1237,7 @@ def build_arg_parser(*, default_dates: str | None = None) -> argparse.ArgumentPa
     p.add_argument(
         "--enable-wbdust",
         action="store_true",
+        default=True,  # EPA run_cctm: CTM_WB_DUST=Y
         help="Enable CMAQ v6.0 windblown dust emissions (CTM_WB_DUST=Y, offline CPU/NumPy into aero_emis).",
     )
     p.add_argument(
@@ -1439,21 +1442,21 @@ def main(
     enable_pvo3 = bool(args.enable_pvo3)
     if enable_abflux:
         if args.depv_scheme != "stage":
-            raise ValueError("--enable-abflux requires --depv-scheme stage.")
+            raise ValueError("`abflux: true` requires `depv_scheme: stage` (or set `abflux: false`).")
         if (
             discovered["e2c_soil_path"] is None
             or discovered["e2c_chem_path"] is None
             or discovered["e2c_lu_path"] is None
         ):
             raise FileNotFoundError(
-                "EPIC files (E2C_SOIL, E2C_CHEM, E2C_LU) not found under --input-dir. "
-                "Pass --e2c-soil, --e2c-chem, and --e2c-lu."
+                "EPIC files (E2C_SOIL, E2C_CHEM, E2C_LU) not found under `input_dir`. "
+                "Set `e2c_soil`, `e2c_chem` and `e2c_lu`, or set `abflux: false` (EPA default is true)."
             )
     if enable_wbdust and wbdust_brown_veg:
         if discovered["pv_avg_path"] is None or discovered["npv_avg_path"] is None:
             raise FileNotFoundError(
-                "WBDUST brown vegetation files (pv_avg.dat, npv_avg.dat) not found under --input-dir. "
-                "Pass --pv-avg and --npv-avg, or disable with --disable-brown-veg."
+                "WBDUST brown vegetation files (pv_avg.dat, npv_avg.dat) not found under `input_dir`. "
+                "Set `pv_avg` and `npv_avg`, or set `brown_veg: false` / `wbdust: false` (EPA default is true)."
             )
 
     enable_beis4 = (not args.disable_beis4) and (discovered["beis_norm_emis_path"] is not None)

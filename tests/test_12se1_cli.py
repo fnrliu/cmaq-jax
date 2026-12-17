@@ -25,6 +25,10 @@ from pathlib import Path
 import netCDF4
 import numpy as np
 
+# These synthetic fixtures have no EPIC (E2C_*) or WBDUST vegetation inputs, so they pin the
+# pre-EPA-default physics explicitly; the EPA defaults are checked in test_config.py.
+LEGACY_PRE_PHYSICS = {"depv_scheme": "m3dry", "online_aero_depv": False, "abflux": False, "wbdust": False}
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -253,6 +257,7 @@ def test_step5_cli_preprocess_and_gpu_runner_all_modes(tmp_path: Path) -> None:
             _wcfg(
                 "prep.json",
                 {
+                    **LEGACY_PRE_PHYSICS,
                     "input_dir": str(raw_dir),
                     "output_dir": str(bundle_dir),
                     "dates": "2022-07-01,2022-07-02",
@@ -402,7 +407,7 @@ def test_spatial_receptor_adjoint_and_objective_hours(tmp_path: Path) -> None:
     cache_dir = tmp_path / "xla_cache_spatial"
     prep_sp_cfg = tmp_path / "prep_spatial.json"
     prep_sp_cfg.write_text(
-        json.dumps({"input_dir": str(raw_dir), "output_dir": str(bundle_dir), "dates": "2022-07-01,2022-07-02"}),
+        json.dumps({**LEGACY_PRE_PHYSICS, "input_dir": str(raw_dir), "output_dir": str(bundle_dir), "dates": "2022-07-01,2022-07-02"}),
         encoding="utf-8",
     )
     preprocess_mod.main([str(prep_sp_cfg)])
@@ -563,7 +568,7 @@ def test_12se1_cli_ssemis_and_ltng_integration(tmp_path: Path) -> None:
     bundle_on = tmp_path / "bundle_on"
     cfg_on = tmp_path / "prep_on.json"
     cfg_on.write_text(
-        json.dumps({"input_dir": str(raw_dir), "output_dir": str(bundle_on), "dates": "2022-07-01,2022-07-02"}),
+        json.dumps({**LEGACY_PRE_PHYSICS, "input_dir": str(raw_dir), "output_dir": str(bundle_on), "dates": "2022-07-01,2022-07-02"}),
         encoding="utf-8",
     )
     summary_on = preprocess_mod.main([str(cfg_on)])
@@ -592,6 +597,7 @@ def test_12se1_cli_ssemis_and_ltng_integration(tmp_path: Path) -> None:
     cfg_off.write_text(
         json.dumps(
             {
+                **LEGACY_PRE_PHYSICS,
                 "input_dir": str(raw_dir),
                 "output_dir": str(bundle_off),
                 "dates": "2022-07-01,2022-07-02",
