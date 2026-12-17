@@ -305,34 +305,38 @@ def test_isorropia_forward_and_reverse_all_four_ad_modes():
     v2 = jnp.array([-0.5e-9, 3.0e-9, -6.0e-9, 7.0e-9, -0.5e-9, 0.0, 0.0, 0.0, -0.8e-2, 0.5], dtype=jnp.float64)
     x0 = jnp.concatenate([wi0, jnp.array([0.723, 296.0])])
 
-    # 1. Single-cell Forward
-    _assert_all_four_ad_modes(
-        lambda x: isorropia_forward(x[:8], x[8], x[9]).gas[1],
-        x0,
-        v1,
-        v2,
-        eps_1=1.0e-6,
-        eps_2=1.0e-5,
-        rtol_1=1.0e-5,
-        rtol_2=1.0e-4,
-        atol_2=1.0e-12,
-    )
+    # 1. Single-cell Forward (both cmaq default and exact O7 simultaneous equilibrium)
+    for sp_mode in ("cmaq", "exact"):
+        _assert_all_four_ad_modes(
+            lambda x, m=sp_mode: isorropia_forward(x[:8], x[8], x[9], sulfate_poor=m).gas[1],
+            x0,
+            v1,
+            v2,
+            eps_1=1.0e-6,
+            eps_2=1.0e-5,
+            rtol_1=1.0e-5,
+            rtol_2=1.0e-4,
+            atol_2=1.0e-12,
+        )
 
-    # 2. Batched Forward (exercises _solve_forward_batch_eq + packed rescue path)
+    # 2. Batched Forward (exercises _solve_forward_batch_eq_compat & _m8 + packed rescue path)
     x_batch = jnp.stack([x0, x0 * jnp.array([1.1, 0.9, 1.2, 0.8, 1.0, 1.0, 1.0, 1.0, 0.92, 0.99])])
     vb1 = jnp.stack([v1, 0.7 * v2])
     vb2 = jnp.stack([v2, -0.6 * v1])
-    _assert_all_four_ad_modes(
-        lambda xb: jnp.sum(isorropia_forward(xb[:, :8], xb[:, 8], xb[:, 9]).gas[:, 1]),
-        x_batch,
-        vb1,
-        vb2,
-        eps_1=1.0e-6,
-        eps_2=1.0e-5,
-        rtol_1=1.0e-5,
-        rtol_2=1.0e-4,
-        atol_2=1.0e-12,
-    )
+    for sp_mode in ("cmaq", "exact"):
+        _assert_all_four_ad_modes(
+            lambda xb, m=sp_mode: jnp.sum(
+                isorropia_forward(xb[:, :8], xb[:, 8], xb[:, 9], sulfate_poor=m).gas[:, 1]
+            ),
+            x_batch,
+            vb1,
+            vb2,
+            eps_1=1.0e-6,
+            eps_2=1.0e-5,
+            rtol_1=1.0e-5,
+            rtol_2=1.0e-4,
+            atol_2=1.0e-12,
+        )
 
     # 3. Single-cell & Batched Reverse (active VOLINORG include_undissociated_aq=False path)
     waer0 = jnp.array([4.0e-8, 2.0e-8, 3.0e-8, 2.5e-8, 2.0e-8, 2.0e-9, 1.0e-9, 3.0e-9], dtype=jnp.float64)

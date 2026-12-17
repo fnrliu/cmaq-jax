@@ -34,6 +34,7 @@ Tests cover:
 
 from __future__ import annotations
 
+import os
 import struct
 import subprocess
 import tempfile
@@ -100,6 +101,11 @@ class FortranIsoOutput:
 @pytest.fixture(scope="module")
 def fortran_iso_bin() -> Path:
     """Ensure the untouched CMAQ ISORROPIA II Fortran reference binary is built."""
+    env_bin = os.environ.get("CMAQ_FORTRAN_ISO_BIN")
+    if env_bin:
+        p = Path(env_bin)
+        assert p.exists(), f"CMAQ_FORTRAN_ISO_BIN does not exist: {p}"
+        return p
     if not EVAL_ISO_BIN.exists():
         if not FORTRAN_DIR.is_dir():
             pytest.skip("Fortran reference harness not present")
@@ -170,11 +176,17 @@ def run_fortran_isorropia(
             text=True,
         )
 
-        # Output per case: 8 + 3 + 15 + 19 + 9 + 1 + 23 + 23 + 23 = 124 float64 + 1 int32
-        rec_fmt = "<124di"
-        rec_size = struct.calcsize(rec_fmt)
+        # Output per case: 124 float64 + 1 int32 (+ optional 16-byte SCASI suffix)
         raw = out_path.read_bytes()
-        assert len(raw) == len(cases) * rec_size
+        rec_fmt_plain = "<124di"
+        rec_fmt_scasi = "<124di16s"
+        if len(raw) == len(cases) * struct.calcsize(rec_fmt_plain):
+            rec_fmt = rec_fmt_plain
+        elif len(raw) == len(cases) * struct.calcsize(rec_fmt_scasi):
+            rec_fmt = rec_fmt_scasi
+        else:
+            raise AssertionError(f"Unexpected Fortran output size {len(raw)} for {len(cases)} cases")
+        rec_size = struct.calcsize(rec_fmt)
 
         outputs: list[FortranIsoOutput] = []
         for idx in range(len(cases)):
@@ -1422,19 +1434,28 @@ def test_cmaq_iso_compat_fortran_parity_and_non_m8_invariance(fortran_iso_bin: P
         np.testing.assert_allclose(float(r_single.water), fo.water, rtol=1e-3, atol=1e-18)
         np.testing.assert_allclose(np.asarray(r_single.gas), fo.gas, rtol=1e-3, atol=1e-15)
 
-    # Non-M8 regimes (O7 sulfate-poor land, L9 sulfate-rich, K4 free-acid, P13 crustal-rich) must be bit-identical
-    non_m8 = [
-        (np.array([1.0e-9, 5.0e-8, 2.0e-7, 3.0e-8, 2.0e-9, 5.0e-10, 5.0e-10, 5.0e-10]), 0.75, 298.0),  # O7
+    # Non-M8/O7 regimes (L9 sulfate-rich, K4 free-acid, P13 crustal-rich) must be bit-identical
+    # between cmaq_iso_compat=True and False; O7 must be bit-identical under sulfate_poor="exact".
+    non_m8_o7 = [
         (np.array([1.0e-9, 5.0e-8, 7.0e-8, 2.0e-8, 2.0e-9, 5.0e-10, 5.0e-10, 5.0e-10]), 0.65, 295.0),  # L9
         (np.array([1.0e-9, 5.0e-8, 2.0e-8, 1.0e-8, 1.0e-9, 2.0e-10, 2.0e-10, 2.0e-10]), 0.60, 290.0),  # K4
         (np.array([2.0e-9, 5.0e-9, 2.0e-8, 2.0e-8, 1.0e-8, 8.0e-9, 4.0e-9, 4.0e-9]), 0.70, 298.0),     # P13
     ]
-    for wi, rh, temp in non_m8:
+    for wi, rh, temp in non_m8_o7:
         r_def = isorropia_forward(jnp.asarray(wi), jnp.asarray(rh), jnp.asarray(temp), cmaq_iso_compat=False)
-        r_m8 = isorropia_forward(jnp.asarray(wi), jnp.asarray(rh), jnp.asarray(temp), cmaq_iso_compat=True)
-        np.testing.assert_array_equal(np.asarray(r_def.aerliq), np.asarray(r_m8.aerliq))
-        np.testing.assert_array_equal(np.asarray(r_def.gas), np.asarray(r_m8.gas))
-        np.testing.assert_array_equal(np.asarray(r_def.water), np.asarray(r_m8.water))
+        r_cmaq = isorropia_forward(jnp.asarray(wi), jnp.asarray(rh), jnp.asarray(temp), cmaq_iso_compat=True)
+        np.testing.assert_array_equal(np.asarray(r_def.aerliq), np.asarray(r_cmaq.aerliq))
+        np.testing.assert_array_equal(np.asarray(r_def.gas), np.asarray(r_cmaq.gas))
+        np.testing.assert_array_equal(np.asarray(r_def.water), np.asarray(r_cmaq.water))
+
+    wi_o7 = np.array([1.0e-9, 5.0e-8, 2.0e-7, 3.0e-8, 2.0e-9, 5.0e-10, 5.0e-10, 5.0e-10])
+    r_o7_false = isorropia_forward(jnp.asarray(wi_o7), jnp.asarray(0.75), jnp.asarray(298.0), cmaq_iso_compat=False)
+    r_o7_exact = isorropia_forward(
+        jnp.asarray(wi_o7), jnp.asarray(0.75), jnp.asarray(298.0), cmaq_iso_compat=True, sulfate_poor="exact"
+    )
+    np.testing.assert_array_equal(np.asarray(r_o7_false.aerliq), np.asarray(r_o7_exact.aerliq))
+    np.testing.assert_array_equal(np.asarray(r_o7_false.gas), np.asarray(r_o7_exact.gas))
+    np.testing.assert_array_equal(np.asarray(r_o7_false.water), np.asarray(r_o7_exact.water))
 
     # Real 12SE1 marine M8 cells check if bundle is present locally
     bundle_dir = REPO_ROOT / "data" / "bundle_12se1_48h"
@@ -1711,6 +1732,7 @@ def test_cmaq_iso_compat_volinorg_and_aero_3d_wiring() -> None:
     from cmaq_jax.aero import aero_3d_step, build_aero_mech_map
     from cmaq_jax.aero_data import AeroState
     from cmaq_jax.box import CB6r5Model
+    from cmaq_jax.isorropia import IsorropiaCompat
 
     mech = CB6r5Model.from_def().mech
     amap = build_aero_mech_map(mech)
@@ -1765,18 +1787,253 @@ def test_cmaq_iso_compat_volinorg_and_aero_3d_wiring() -> None:
         amap, jnp.asarray(conc), jnp.asarray(nr_conc), aero0, temp, pres, h2o, 300.0,
         volinorg_n_substeps=4, isorropia_compat=True,
     )
+    c_ex, nr_ex, a_ex = aero_3d_step(
+        amap, jnp.asarray(conc), jnp.asarray(nr_conc), aero0, temp, pres, h2o, 300.0,
+        volinorg_n_substeps=4,
+        isorropia_compat=IsorropiaCompat(calcm8=True, reverse_activity=True, sulfate_poor="exact"),
+    )
     assert np.all(np.isfinite(np.asarray(a_m8.mass)))
+    assert np.all(np.isfinite(np.asarray(a_ex.mass)))
     i_no3 = atab.species_index["ANO3"]
     i_cl = atab.species_index["ACL"]
-    # Marine M8 cell 0: isorropia_compat=True yields higher fine NO3 and lower fine Cl
+    i_h3op = atab.species_index["AH3OP"]
+    i_nh4 = atab.species_index["ANH4"]
+    # Marine M8 cell 0: isorropia_compat=True yields higher fine NO3 and lower fine Cl,
+    # and sulfate_poor='exact' keeps M8 bit-identical to sulfate_poor='cmaq'.
     assert float(a_m8.mass[0, 0, 0, i_no3, 1]) > float(a_def.mass[0, 0, 0, i_no3, 1]) * 1.2
     assert float(a_m8.mass[0, 0, 0, i_cl, 1]) < float(a_def.mass[0, 0, 0, i_cl, 1]) * 0.6
-    # Continental O7 cell 1: identical
     np.testing.assert_allclose(
-        np.asarray(a_m8.mass[0, 0, 1]), np.asarray(a_def.mass[0, 0, 1]), rtol=1e-12, atol=1e-15
+        np.asarray(a_m8.mass[0, 0, 0]), np.asarray(a_ex.mass[0, 0, 0]), rtol=1e-12, atol=1e-15
+    )
+    # Continental O7 cell 1: default CALCO7 lowers H3O+ (raises pH) and retains more NH4+
+    # relative to exact equilibrium, while sulfate_poor='exact' matches isorropia_compat=False.
+    assert float(a_m8.mass[0, 0, 1, i_h3op, 1]) < float(a_def.mass[0, 0, 1, i_h3op, 1]) * 0.7
+    assert float(a_m8.mass[0, 0, 1, i_nh4, 1]) > float(a_def.mass[0, 0, 1, i_nh4, 1])
+    np.testing.assert_allclose(
+        np.asarray(a_ex.mass[0, 0, 1]), np.asarray(a_def.mass[0, 0, 1]), rtol=1e-12, atol=1e-15
     )
     # Coarse sea-salt cell 2: isorropia_compat=True suppresses coarse HCl/HNO3 vapor pressure (CALCACT1),
     # retaining more coarse ACL/ANO3 and leaving lower gas HCL than exact CALCACT4.
     i_hcl_gas = mech.species.index("HCL")
     assert float(a_m8.mass[0, 0, 2, i_cl, 2]) > float(a_def.mass[0, 0, 2, i_cl, 2])
     assert float(c_m8[0, 0, 2, i_hcl_gas]) < float(c_def[0, 0, 2, i_hcl_gas])
+
+
+def _o7_regression_cases() -> list[tuple[str, np.ndarray, float, float]]:
+    """Representative CMAQ v6.0 subcase O7 cells covering clamped, unclamped, and boundary states."""
+    return [
+        # 12SE1 Day 1 (20220701) surface reproducer (L=0, R=6, C=57): clamped PSI4=0, warm high-RH
+        (
+            "day1_0_6_57_reproducer",
+            np.array(
+                [1.6022e-10, 7.3670e-10, 7.0597e-09, 5.0590e-10, 9.7190e-11, 2.3683e-11, 7.8279e-11, 2.0849e-11],
+                dtype=np.float64,
+            ),
+            0.95,
+            298.08,
+        ),
+        # Warm continental O7 near SO4RAT = 2.08 (small CHI4, strongly clamped PSI4=0)
+        (
+            "o7_near_so4rat2_clamped",
+            np.array(
+                [5.0e-10, 4.0e-8, 8.2e-8, 2.5e-8, 1.5e-9, 2.0e-10, 3.0e-10, 1.0e-10],
+                dtype=np.float64,
+            ),
+            0.70,
+            299.0,
+        ),
+        # Low-RH warm continental O7 (clamped PSI4=0, high ionic strength)
+        (
+            "o7_low_rh_clamped",
+            np.array(
+                [1.0e-9, 5.0e-8, 1.8e-7, 3.0e-8, 2.0e-9, 5.0e-10, 5.0e-10, 5.0e-10],
+                dtype=np.float64,
+            ),
+            0.40,
+            298.0,
+        ),
+        # Cool high-NO3/NH3 O7 (unclamped PSI4 > 0, active NH4NO3 partitioning)
+        (
+            "o7_cool_unclamped_nh4no3",
+            np.array(
+                [1.0e-8, 5.0e-8, 2.5e-7, 1.5e-7, 1.0e-8, 5.0e-10, 5.0e-10, 5.0e-10],
+                dtype=np.float64,
+            ),
+            0.72,
+            285.0,
+        ),
+        # Moderate-T humid O7 with active HCl + HNO3 partitioning (unclamped PSI4 > 0)
+        (
+            "o7_humid_unclamped_hcl_hno3",
+            np.array(
+                [3.0e-9, 2.0e-8, 1.2e-7, 6.0e-8, 1.5e-8, 3.0e-10, 4.0e-10, 2.0e-10],
+                dtype=np.float64,
+            ),
+            0.85,
+            288.0,
+        ),
+    ]
+
+
+def test_cmaq_calco7_fortran_parity(fortran_iso_bin: Path) -> None:
+    """Verify default ``sulfate_poor='cmaq'`` matches CMAQ v6.0 Fortran ``CALCO7`` (``isofwd.f:7285-7520``)."""
+    cases = _o7_regression_cases()
+    f_outs = run_fortran_isorropia(
+        fortran_iso_bin,
+        [(wi, rh, t, 0.0) for _, wi, rh, t in cases],
+        iacalc=0,
+        nsweep=30,
+        maxit=200,
+        eps=1.0e-10,
+        epsact=1.0e-6,
+    )
+    wi_b = jnp.asarray([c[1] for c in cases], dtype=jnp.float64)
+    rh_b = jnp.asarray([c[2] for c in cases], dtype=jnp.float64)
+    t_b = jnp.asarray([c[3] for c in cases], dtype=jnp.float64)
+    res_batch = isorropia_forward(wi_b, rh_b, t_b, cmaq_iso_compat=True, sulfate_poor="cmaq")
+
+    for k, (name, wi, rh, temp) in enumerate(cases):
+        fo = f_outs[k]
+        r_single = isorropia_forward(
+            jnp.asarray(wi), jnp.asarray(rh), jnp.asarray(temp), cmaq_iso_compat=True, sulfate_poor="cmaq"
+        )
+        # Single-cell == batched parity
+        np.testing.assert_allclose(np.asarray(r_single.aerliq), np.asarray(res_batch.aerliq[k]), rtol=1e-12, atol=1e-20)
+        np.testing.assert_allclose(np.asarray(r_single.gas), np.asarray(res_batch.gas[k]), rtol=1e-12, atol=1e-20)
+
+        f_ph = float(-np.log10(max(fo.aerliq[0], 1e-300) / max(fo.water, 1e-300)))
+        # Allow small residual from Fortran KMFUL4's |T-298|<=1K deadband (at T=299K),
+        # MKBI I=6 cutoff (at RH=0.40), and ISRP4F:525 WI(5)>=1e-10 floor (on Day 1 (0,6,57)).
+        ph_tol = 0.02 if name == "o7_near_so4rat2_clamped" else 0.01
+        assert abs(float(r_single.ph) - f_ph) < ph_tol, f"{name}: pH JAX={float(r_single.ph):.4f} vs Ftn={f_ph:.4f}"
+        np.testing.assert_allclose(float(r_single.water), fo.water, rtol=1e-3, err_msg=f"{name} water")
+        np.testing.assert_allclose(float(r_single.aerliq[0]), float(fo.aerliq[0]), rtol=4e-2, atol=1e-16, err_msg=f"{name} H+")
+        np.testing.assert_allclose(float(r_single.aerliq[2]), float(fo.aerliq[2]), rtol=1e-3, atol=1e-16, err_msg=f"{name} NH4+")
+        np.testing.assert_allclose(float(r_single.aerliq[4]), float(fo.aerliq[4]), rtol=1e-3, atol=1e-16, err_msg=f"{name} SO4=")
+        np.testing.assert_allclose(float(r_single.aerliq[5]), float(fo.aerliq[5]), rtol=3e-2, atol=1e-16, err_msg=f"{name} HSO4-")
+        np.testing.assert_allclose(float(r_single.aerliq[6]), float(fo.aerliq[6]), rtol=4e-2, atol=1e-16, err_msg=f"{name} NO3-")
+        np.testing.assert_allclose(float(r_single.aerliq[3]), float(fo.aerliq[3]), rtol=4e-2, atol=1e-16, err_msg=f"{name} Cl-")
+        gas_rtol = 3.5e-2 if float(wi[IDX_CL]) < 1.0e-10 else 2e-3
+        np.testing.assert_allclose(np.asarray(r_single.gas), fo.gas, rtol=gas_rtol, atol=1e-15, err_msg=f"{name} gas")
+        if name.startswith("o7_cool") or name.startswith("o7_humid"):
+            # Away from Fortran deadbands/floors, CALCO7 parity is tight to ~1e-5
+            assert abs(float(r_single.ph) - f_ph) < 1e-5
+            np.testing.assert_allclose(float(r_single.aerliq[0]), float(fo.aerliq[0]), rtol=1e-5)
+            np.testing.assert_allclose(float(r_single.aerliq[2]), float(fo.aerliq[2]), rtol=1e-5)
+            np.testing.assert_allclose(np.asarray(r_single.gas), fo.gas, rtol=1e-5)
+
+
+def test_cmaq_calco7_regression_and_ad() -> None:
+    """Verify Day 1 (0,6,57) O7 reproducer, ``cmaq`` vs ``exact`` modes, and 1st/2nd-order AD."""
+    # 1. Surface reproducer Day 1 (0, 6, 57): Fortran CALCO7 gives W=4.680e-10, H+=1.589e-12, pH=2.469
+    _, wi_rep, rh_rep, t_rep = _o7_regression_cases()[0]
+    w_rep = jnp.asarray(wi_rep, dtype=jnp.float64)
+    r_cmaq = _FWD_JIT(w_rep, jnp.asarray(rh_rep), jnp.asarray(t_rep))
+    r_exact = jax.jit(
+        lambda w, r, t: isorropia_forward(w, r, t, cmaq_iso_compat=True, sulfate_poor="exact")
+    )(w_rep, jnp.asarray(rh_rep), jnp.asarray(t_rep))
+
+    assert float(r_cmaq.residual_norm) < 1e-12
+    assert float(r_exact.residual_norm) < 1e-12
+    np.testing.assert_allclose(float(r_cmaq.water), 4.680228e-10, rtol=1e-3)
+    np.testing.assert_allclose(float(r_cmaq.ph), 2.472, atol=0.01)
+    np.testing.assert_allclose(float(r_cmaq.h_plus), 1.578e-12, rtol=2e-2)
+    # Exact simultaneous equilibrium gives pH ~ 0.963 (~1.51 units lower) and higher HSO4-
+    np.testing.assert_allclose(float(r_exact.ph), 0.963, atol=0.01)
+    assert float(r_exact.aerliq[5]) > 20.0 * float(r_cmaq.aerliq[5])
+
+    # 2. 1st- and 2nd-order AD vs central FD on BOTH cmaq and exact for clamped (Day1) and unclamped O7
+    _, wi_unc, _, t_unc = _o7_regression_cases()[3]
+    ad_cases = [
+        ("day1_clamped", wi_rep, 0.9437, t_rep, True),
+        ("unclamped_nh4no3", wi_unc, 0.723, t_unc, False),
+    ]
+    for mode in ("cmaq", "exact"):
+        def _obj(wi, rh, temp):
+            res = isorropia_forward(wi, rh, temp, cmaq_iso_compat=True, sulfate_poor=mode)
+            return (
+                1.0e9 * (res.aerliq[0] + res.aerliq[2] + res.aerliq[5] + res.aerliq[6] + res.water + res.gas[0])
+                + 0.1 * res.ph
+            )
+
+        obj_j = jax.jit(_obj)
+        grad_j = jax.jit(jax.grad(_obj, argnums=(0, 1, 2)))
+        hvp_j = jax.jit(lambda w, r, t, dw, dr, dt: jax.jvp(jax.grad(_obj, argnums=(0, 1, 2)), (w, r, t), (dw, dr, dt))[1])
+        g_ph_j = jax.jit(
+            jax.grad(lambda w, r, t: isorropia_forward(w, r, t, cmaq_iso_compat=True, sulfate_poor=mode).ph)
+        )
+
+        for label, wi_np, rh_f, t_f, is_clamped in ad_cases:
+            wi0 = jnp.asarray(wi_np, dtype=jnp.float64)
+            rh0 = jnp.asarray(rh_f, dtype=jnp.float64)
+            t0 = jnp.asarray(t_f, dtype=jnp.float64)
+            g_wi, g_rh, g_t = grad_j(wi0, rh0, t0)
+            assert np.all(np.isfinite(np.asarray(g_wi)))
+            assert np.isfinite(float(g_rh)) and np.isfinite(float(g_t))
+
+            # Verify clamped O7 zeroes d(pH)/d(w_nh4) under cmaq while exact stays strictly positive
+            dph_dnh4 = float(g_ph_j(wi0, rh0, t0)[IDX_NH4])
+            if mode == "cmaq" and is_clamped:
+                assert dph_dnh4 == 0.0, f"{label}: expected zero d(pH)/d(NH4) at PSI4=0 clamp, got {dph_dnh4}"
+            else:
+                assert dph_dnh4 > 0.0, f"{label} ({mode}): expected positive d(pH)/d(NH4), got {dph_dnh4}"
+
+            # Central FD 1st-order check on RH, T, and major ions (SO4, NH4, NO3)
+            for idx_i in (IDX_SO4, IDX_NH4, IDX_NO3):
+                h = 1.0e-6 * wi_np[idx_i]
+                wp = wi_np.copy(); wp[idx_i] += h
+                wm = wi_np.copy(); wm[idx_i] -= h
+                fd_i = (float(obj_j(jnp.asarray(wp), rh0, t0)) - float(obj_j(jnp.asarray(wm), rh0, t0))) / (2.0 * h)
+                np.testing.assert_allclose(float(g_wi[idx_i]), fd_i, rtol=1e-4, atol=1e-5, err_msg=f"{label} {mode} wi[{idx_i}]")
+            h_rh = 1.0e-6
+            fd_rh = (float(obj_j(wi0, rh0 + h_rh, t0)) - float(obj_j(wi0, rh0 - h_rh, t0))) / (2.0 * h_rh)
+            np.testing.assert_allclose(float(g_rh), fd_rh, rtol=1e-4, atol=1e-5, err_msg=f"{label} {mode} rh")
+            h_t = 1.0e-4
+            fd_t = (float(obj_j(wi0, rh0, t0 + h_t)) - float(obj_j(wi0, rh0, t0 - h_t))) / (2.0 * h_t)
+            np.testing.assert_allclose(float(g_t), fd_t, rtol=1e-4, atol=1e-5, err_msg=f"{label} {mode} temp")
+
+            # 2nd-order HVP vs FD of grad
+            d_wi = 0.01 * wi0
+            d_rh = jnp.asarray(1.0e-3, dtype=jnp.float64)
+            d_t = jnp.asarray(0.1, dtype=jnp.float64)
+            h_wi, h_rh_ad, h_t_ad = hvp_j(wi0, rh0, t0, d_wi, d_rh, d_t)
+            assert np.all(np.isfinite(np.asarray(h_wi)))
+            assert np.isfinite(float(h_rh_ad)) and np.isfinite(float(h_t_ad))
+            eps = 1.0e-5
+            gp = grad_j(wi0 + eps * d_wi, rh0 + eps * d_rh, t0 + eps * d_t)
+            gm = grad_j(wi0 - eps * d_wi, rh0 - eps * d_rh, t0 - eps * d_t)
+            np.testing.assert_allclose(
+                np.asarray(h_wi), (np.asarray(gp[0]) - np.asarray(gm[0])) / (2.0 * eps), rtol=1e-3, atol=1e-4
+            )
+            np.testing.assert_allclose(
+                float(h_rh_ad), (float(gp[1]) - float(gm[1])) / (2.0 * eps), rtol=1e-3, atol=1e-4
+            )
+            np.testing.assert_allclose(
+                float(h_t_ad), (float(gp[2]) - float(gm[2])) / (2.0 * eps), rtol=1e-3, atol=1e-4
+            )
+
+    # 3. Edge-case finiteness guards in batched cmaq mode (SO4RAT==2.0, zero NO3/Cl, zero CHI4)
+    edge_wis = jnp.asarray(
+        [
+            [1.0e-9, 5.0e-8, 9.9e-8, 1.0e-8, 1.0e-9, 0.0, 0.0, 0.0],   # exact SO4RAT == 2.0 (CHI4 == 0)
+            [1.0e-9, 5.0e-8, 2.0e-7, 0.0, 0.0, 0.0, 0.0, 0.0],         # zero NO3 and Cl in O7
+            [0.0, 5.0e-8, 1.5e-7, 2.0e-8, 0.0, 0.0, 0.0, 0.0],         # pure NH4-SO4-NO3 O7
+        ],
+        dtype=jnp.float64,
+    )
+    edge_rh = jnp.full((3,), 0.723, dtype=jnp.float64)
+    edge_t = jnp.full((3,), 295.0, dtype=jnp.float64)
+
+    def _batch_o7_obj(wb, rb, tb):
+        out = isorropia_forward(wb, rb, tb, cmaq_iso_compat=True, sulfate_poor="cmaq")
+        return jnp.sum(out.aerliq) + jnp.sum(out.gas) + jnp.sum(out.water) + jnp.sum(out.ph)
+
+    b_grad = jax.jit(jax.grad(_batch_o7_obj, argnums=(0, 1, 2)))
+    bg1 = b_grad(edge_wis, edge_rh, edge_t)
+    _, bg2 = jax.jvp(
+        b_grad,
+        (edge_wis, edge_rh, edge_t),
+        (jnp.full_like(edge_wis, 1e-11), jnp.full_like(edge_rh, 1e-3), jnp.full_like(edge_t, 0.1)),
+    )
+    for arr in (*bg1, *bg2):
+        assert np.all(np.isfinite(np.asarray(arr)))

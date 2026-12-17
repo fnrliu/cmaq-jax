@@ -1109,41 +1109,112 @@ def _calc_log_gama_and_ionic_single(
     return log10_gama * LN10, ionic
 
 
+VALID_SULFATE_POOR_MODES: tuple[str, ...] = ("cmaq", "exact")
+
+
+def _normalize_sulfate_poor(mode: str) -> str:
+    """Validate and normalize the ``isorropia_sulfate_poor`` mode string."""
+    if not isinstance(mode, str):
+        raise ValueError(
+            f"isorropia_sulfate_poor must be one of {VALID_SULFATE_POOR_MODES}, got {mode!r}."
+        )
+    norm = mode.strip().lower()
+    if norm not in VALID_SULFATE_POOR_MODES:
+        raise ValueError(
+            f"isorropia_sulfate_poor must be one of {VALID_SULFATE_POOR_MODES}, got {mode!r}."
+        )
+    return norm
+
+
+def _resolve_fwd_compat(
+    cmaq_iso_compat: bool,
+    sulfate_poor: str | None = None,
+) -> tuple[bool, bool]:
+    """Resolve ``(use_m8, use_o7)`` forward-mode CMAQ compatibility switches."""
+    use_m8 = bool(cmaq_iso_compat)
+    if sulfate_poor is None:
+        return (use_m8, use_m8)
+    sp = _normalize_sulfate_poor(sulfate_poor)
+    use_o7 = sp == "cmaq"
+    if use_o7 and not use_m8:
+        raise ValueError(
+            "sulfate_poor='cmaq' requires cmaq_iso_compat=True (CALCM8 enabled)."
+        )
+    return (use_m8, use_o7)
+
+
+def _unpack_fwd_compat(flag: "bool | tuple[bool, bool]") -> tuple[bool, bool]:
+    """Normalize internal forward compat flag to ``(use_m8, use_o7)``."""
+    if isinstance(flag, tuple):
+        return (bool(flag[0]), bool(flag[1]))
+    b = bool(flag)
+    return (b, b)
+
+
 class IsorropiaCompat(NamedTuple):
     """ISORROPIA II behaviour switches passed down to the fine- and coarse-mode solvers.
 
     Attributes:
-        calcm8: Forward mode. ``True`` (always used in runs) applies ISORROPIA II's
-            sequential sodium allocation in ``CALCM8`` (NaNO3 first, then NaCl), the
-            design used by both CMAQ v6.0 and GEOS-Chem. ``False`` (simultaneous
-            equilibrium) exists only for solver tests.
+        calcm8: Forward mode ``M8`` (``isofwd.f:647-653, 9266-9493``). ``True``
+            (always used in runs) applies ISORROPIA II's sequential sodium
+            allocation in ``CALCM8`` (``NaNO3`` first, then ``NaCl``) and
+            post-convergence ``CALCHS4``, the design used by both CMAQ v6.0 and
+            GEOS-Chem. ``False`` (simultaneous equilibrium) exists only for
+            low-level solver tests.
         reverse_activity: Reverse mode (coarse particles). ``True`` reproduces CMAQ
             v6.0's ``ISRP4R`` bug: in the sulfate-poor branches (``CALCV7``/``CALCU8``/
             ``CALCW13``) ``W`` is never copied from ``WAER``, so ``CALCACT`` falls back to
             ``CALCACT1`` with ``GAMA(5,10,11) = 0.1``, lowering equilibrium HNO3 and HCl
             by about 100x. ``False`` applies the fix (``CALCACT4`` in all regimes).
+        sulfate_poor: Forward-mode sulfate-poor (``SO4RAT >= 2``, ``CRNARAT < 2``)
+            treatment in subcase ``O7``:
+            - ``'cmaq'`` (default): reproduces EPA CMAQ v6.0 Fortran ``CALCO7``
+              (``isofwd.f:608-613, 7285-7520``): ``PSI4 = max(min(PSI4, CHI4), 0)``
+              (line 7459), ``HSO4- = 0`` held throughout ``FUNCO7`` (line 7470),
+              and ``CALCHS4`` applied once after convergence adjusting ``H+``,
+              ``SO4=``, and ``HSO4-`` only with no re-equilibration of ``NH3``,
+              ``HNO3``, or ``HCl`` (lines 7391-7396).
+            - ``'exact'``: solves exact simultaneous gas-aerosol equilibrium
+              (coupled ``HSO4-/SO4=`` and unclamped ``NH4+/NH3``) in ``O7``
+              while keeping ``CALCM8`` on.
     """
 
     calcm8: bool = True
     reverse_activity: bool = True
+    sulfate_poor: str = "cmaq"
 
 
 def as_isorropia_compat(flag: "bool | IsorropiaCompat") -> IsorropiaCompat:
-    """Return an :class:`IsorropiaCompat`; a plain ``bool`` sets both fields."""
+    """Return an :class:`IsorropiaCompat`; a plain ``bool`` sets all fields."""
     if isinstance(flag, IsorropiaCompat):
         return flag
     b = bool(flag)
-    return IsorropiaCompat(calcm8=b, reverse_activity=b)
+    return IsorropiaCompat(
+        calcm8=b,
+        reverse_activity=b,
+        sulfate_poor="cmaq" if b else "exact",
+    )
 
 
-def isorropia_compat_from_config(*, isorropia_reverse_bugfix: bool = False) -> IsorropiaCompat:
-    """Build run settings from the ``isorropia_reverse_bugfix`` config key.
+def isorropia_compat_from_config(
+    *,
+    isorropia_reverse_bugfix: bool = False,
+    isorropia_sulfate_poor: str = "cmaq",
+) -> IsorropiaCompat:
+    """Build run settings from ``isorropia_reverse_bugfix`` and ``isorropia_sulfate_poor``.
 
-    ``CALCM8`` sequential allocation is always used. ``isorropia_reverse_bugfix=False``
-    (default) reproduces CMAQ v6.0 exactly, including its reverse-mode bug;
-    ``True`` applies the fix.
+    ``CALCM8`` sequential allocation is always used. ``isorropia_sulfate_poor='cmaq'``
+    (default) also reproduces CMAQ v6.0 ``CALCO7`` (``isofwd.f:7285-7520``);
+    ``'exact'`` uses exact simultaneous equilibrium in ``O7``.
+    ``isorropia_reverse_bugfix=False`` (default) reproduces CMAQ v6.0's coarse-mode
+    reverse-activity bug; ``True`` applies the fix.
     """
-    return IsorropiaCompat(calcm8=True, reverse_activity=not bool(isorropia_reverse_bugfix))
+    sp = _normalize_sulfate_poor(isorropia_sulfate_poor)
+    return IsorropiaCompat(
+        calcm8=True,
+        reverse_activity=not bool(isorropia_reverse_bugfix),
+        sulfate_poor=sp,
+    )
 
 
 def _rev_is_so4_poor(waer: jax.Array) -> jax.Array:
@@ -1393,6 +1464,58 @@ def _cmaq_m8_prealloc(
     return is_m8, na_m8, k_m8, mg_m8, so4_m8, chi8, chi5, chi7, chi6
 
 
+def _cmaq_o7_prealloc(
+    wi: jax.Array,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+    """Compute CMAQ v6.0 ``CALCO7`` (``isofwd.f:608-613, 7297-7313, 7466-7474``) pre-allocations.
+
+    Active strictly in the metastable sulfate-poor, crustal+sodium-poor regime ``O7``:
+    ``SO4RAT >= 2.0``, ``CRNARAT < 2.0``, and ``w_so4 > 0``.
+
+    Args:
+        wi: Non-negative total component concentrations ``(Na, SO4, NH4, NO3, Cl,
+            Ca, K, Mg)``, shape ``(8,)`` ``[mol m^-3]``.
+
+    Returns:
+        Tuple ``(is_o7, na_o7, k_o7, mg_o7, so4_o7, chi9, chi2, chi4)``,
+        each scalar ``()`` (``is_o7`` bool, others ``[mol m^-3]``).
+    """
+    w_na, w_so4, w_nh4, _, _, w_ca, w_k, w_mg = (
+        wi[IDX_NA], wi[IDX_SO4], wi[IDX_NH4], wi[IDX_NO3],
+        wi[IDX_CL], wi[IDX_CA], wi[IDX_K], wi[IDX_MG],
+    )
+    sum_cr = w_ca + w_k + w_mg
+    sum_crna = w_na + sum_cr
+    sum_cat = w_nh4 + sum_crna
+    is_o7 = (w_so4 > 0.0) & (sum_cat >= 2.0 * w_so4) & (sum_crna < 2.0 * w_so4)
+
+    chi9 = _safe_min_nonneg(w_ca, w_so4)         # CCASO4 (isofwd.f:7297)
+    so4fr = _clip_nonneg(w_so4 - chi9)
+    chi7 = _safe_min_nonneg(0.5 * w_k, so4fr)    # CK2SO4 (isofwd.f:7300)
+    so4fr = _clip_nonneg(so4fr - chi7)
+    chi1 = _safe_min_nonneg(0.5 * w_na, so4fr)   # NA2SO4 (isofwd.f:7303)
+    so4fr = _clip_nonneg(so4fr - chi1)
+    chi8 = _safe_min_nonneg(w_mg, so4fr)         # CMGSO4 (isofwd.f:7306)
+    so4fr = _clip_nonneg(so4fr - chi8)
+    chi2 = so4fr                                 # (NH4)2SO4 (isofwd.f:7312)
+    chi4 = _clip_nonneg(w_nh4 - 2.0 * chi2)      # free NH3 (isofwd.f:7313)
+
+    na_o7 = 2.0 * chi1
+    k_o7 = 2.0 * chi7
+    mg_o7 = chi8
+    so4_o7 = chi1 + chi2 + chi7 + chi8
+    return is_o7, na_o7, k_o7, mg_o7, so4_o7, chi9, chi2, chi4
+
+
 def _fwd_charge_and_deriv(
     y: jax.Array,
     wi: jax.Array,
@@ -1467,28 +1590,55 @@ def _fwd_charge_and_deriv(
         + w_no3 * ds_no3
         + w_cl * ds_cl
     )
-    if not cmaq_iso_compat:
+    use_m8, use_o7 = _unpack_fwd_compat(cmaq_iso_compat)
+    if not (use_m8 or use_o7):
         return f_val, df_dy
 
-    # Opt-in CMAQ v6.0 CALCM8 compatibility (isofwd.f L9279-9493):
-    # enforces NO3- >= chi8 (NaNO3 floor) and Cl- >= chi7 (NaCl floor) with
-    # zero net fixed charge and post-convergence HSO4- splitting (CALCHS4).
-    is_m8, _, _, _, _, chi8, chi5, chi7, chi6 = _cmaq_m8_prealloc(wi)
-    psi5_raw = jnp.where(s_no3m > 0.5, chi5 - w_no3 * s_hno3g, w_no3 * s_no3m - chi8)
-    psi6_raw = jnp.where(s_clm > 0.5, chi6 - w_cl * s_hclg, w_cl * s_clm - chi7)
-    psi5_pos = psi5_raw > 0.0
-    psi6_pos = psi6_raw > 0.0
-    psi5 = jnp.where(psi5_pos, psi5_raw, 0.0)
-    psi6 = jnp.where(psi6_pos, psi6_raw, 0.0)
-    f_m8 = h - oh + w_nh4 * s_nh4 - psi5 - psi6
-    df_m8 = (
-        h
-        + oh
-        + w_nh4 * ds_nh4
-        + jnp.where(psi5_pos, w_no3 * ds_no3, 0.0)
-        + jnp.where(psi6_pos, w_cl * ds_cl, 0.0)
-    )
-    return jnp.where(is_m8, f_m8, f_val), jnp.where(is_m8, df_m8, df_dy)
+    f_out = f_val
+    df_out = df_dy
+
+    if use_m8:
+        # CMAQ v6.0 CALCM8 compatibility (isofwd.f:9279-9493):
+        # enforces NO3- >= chi8 (NaNO3 floor) and Cl- >= chi7 (NaCl floor) with
+        # zero net fixed charge and post-convergence HSO4- splitting (CALCHS4).
+        is_m8, _, _, _, _, chi8, chi5, chi7, chi6 = _cmaq_m8_prealloc(wi)
+        psi5_raw = jnp.where(s_no3m > 0.5, chi5 - w_no3 * s_hno3g, w_no3 * s_no3m - chi8)
+        psi6_raw = jnp.where(s_clm > 0.5, chi6 - w_cl * s_hclg, w_cl * s_clm - chi7)
+        psi5_pos = psi5_raw > 0.0
+        psi6_pos = psi6_raw > 0.0
+        psi5 = jnp.where(psi5_pos, psi5_raw, 0.0)
+        psi6 = jnp.where(psi6_pos, psi6_raw, 0.0)
+        f_m8 = h - oh + w_nh4 * s_nh4 - psi5 - psi6
+        df_m8 = (
+            h
+            + oh
+            + w_nh4 * ds_nh4
+            + jnp.where(psi5_pos, w_no3 * ds_no3, 0.0)
+            + jnp.where(psi6_pos, w_cl * ds_cl, 0.0)
+        )
+        f_out = jnp.where(is_m8, f_m8, f_out)
+        df_out = jnp.where(is_m8, df_m8, df_out)
+
+    if use_o7:
+        # CMAQ v6.0 CALCO7 compatibility (isofwd.f:7285-7520):
+        # PSI4 = max(min(PSI4, CHI4), 0) (L7459), HSO4- = 0 during iteration (L7470),
+        # and post-convergence CALCHS4 applied once in _fwd_postprocess_single (L7391-7396).
+        is_o7, _, _, _, _, _, chi2_o7, chi4_o7 = _cmaq_o7_prealloc(wi)
+        psi4_raw = chi4_o7 * s_nh4 - (2.0 * chi2_o7) * s_nh3g
+        psi4_pos = psi4_raw > 0.0
+        psi4 = jnp.where(psi4_pos, psi4_raw, 0.0)
+        f_o7 = h - oh + psi4 - w_no3 * s_no3m - w_cl * s_clm
+        df_o7 = (
+            h
+            + oh
+            + jnp.where(psi4_pos, (chi4_o7 + 2.0 * chi2_o7) * ds_nh4, 0.0)
+            + w_no3 * ds_no3
+            + w_cl * ds_cl
+        )
+        f_out = jnp.where(is_o7, f_o7, f_out)
+        df_out = jnp.where(is_o7, df_o7, df_out)
+
+    return f_out, df_out
 
 
 def _solve_1d_y_bracketed(
@@ -1660,30 +1810,48 @@ def _fwd_speciate_from_x(
     molal = jnp.stack([h, w_na, nh4_m, cl_m, so4_m, hso4_m, no3_m, ca_aq, w_k, w_mg])
     gas = jnp.stack([g_nh3, g_hno3, g_hcl])
     m_comp_zsr = jnp.stack([w_na, w_so4, nh4_m, no3_m, cl_m, w_ca, w_k, w_mg])
-    if not cmaq_iso_compat:
+    use_m8, use_o7 = _unpack_fwd_compat(cmaq_iso_compat)
+    if not (use_m8 or use_o7):
         return molal, gas, oh, caso4, m_comp_zsr, water
 
-    is_m8, na_m8, k_m8, mg_m8, so4_m8, chi8, chi5, chi7, chi6 = _cmaq_m8_prealloc(wi)
-    psi5_raw = jnp.where(s_no3m > 0.5, chi5 - w_no3 * s_hno3g, w_no3 * s_no3m - chi8)
-    psi6_raw = jnp.where(s_clm > 0.5, chi6 - w_cl * s_hclg, w_cl * s_clm - chi7)
-    psi5 = _clip_nonneg(psi5_raw)
-    psi6 = _clip_nonneg(psi6_raw)
-    no3_m8 = chi8 + psi5
-    cl_m8 = chi7 + psi6
-    g_hno3_m8 = _clip_nonneg(chi5 - psi5)
-    g_hcl_m8 = _clip_nonneg(chi6 - psi6)
     zero = jnp.zeros_like(h)
-    molal_m8 = jnp.stack([h, na_m8, nh4_m, cl_m8, so4_m8, zero, no3_m8, zero, k_m8, mg_m8])
-    gas_m8 = jnp.stack([g_nh3, g_hno3_m8, g_hcl_m8])
-    m_zsr_m8 = jnp.stack([na_m8, w_so4, nh4_m, no3_m8, cl_m8, w_ca, k_m8, mg_m8])
-    return (
-        jnp.where(is_m8, molal_m8, molal),
-        jnp.where(is_m8, gas_m8, gas),
-        oh,
-        caso4,
-        jnp.where(is_m8, m_zsr_m8, m_comp_zsr),
-        water,
-    )
+    molal_out = molal
+    gas_out = gas
+    m_zsr_out = m_comp_zsr
+
+    if use_m8:
+        is_m8, na_m8, k_m8, mg_m8, so4_m8, chi8, chi5, chi7, chi6 = _cmaq_m8_prealloc(wi)
+        psi5_raw = jnp.where(s_no3m > 0.5, chi5 - w_no3 * s_hno3g, w_no3 * s_no3m - chi8)
+        psi6_raw = jnp.where(s_clm > 0.5, chi6 - w_cl * s_hclg, w_cl * s_clm - chi7)
+        psi5 = _clip_nonneg(psi5_raw)
+        psi6 = _clip_nonneg(psi6_raw)
+        no3_m8 = chi8 + psi5
+        cl_m8 = chi7 + psi6
+        g_hno3_m8 = _clip_nonneg(chi5 - psi5)
+        g_hcl_m8 = _clip_nonneg(chi6 - psi6)
+        molal_m8 = jnp.stack([h, na_m8, nh4_m, cl_m8, so4_m8, zero, no3_m8, zero, k_m8, mg_m8])
+        gas_m8 = jnp.stack([g_nh3, g_hno3_m8, g_hcl_m8])
+        m_zsr_m8 = jnp.stack([na_m8, w_so4, nh4_m, no3_m8, cl_m8, w_ca, k_m8, mg_m8])
+        molal_out = jnp.where(is_m8, molal_m8, molal_out)
+        gas_out = jnp.where(is_m8, gas_m8, gas_out)
+        m_zsr_out = jnp.where(is_m8, m_zsr_m8, m_zsr_out)
+
+    if use_o7:
+        # CALCO7 (isofwd.f:7459-7488): MOLAL(3) = 2*chi2 + psi4, HSO4- = 0, GNH3 = chi4 - psi4
+        is_o7, na_o7, k_o7, mg_o7, so4_o7, chi9_o7, chi2_o7, chi4_o7 = _cmaq_o7_prealloc(wi)
+        psi4_raw = chi4_o7 * s_nh4 - (2.0 * chi2_o7) * s_nh3g
+        psi4_pos = psi4_raw > 0.0
+        psi4 = jnp.where(psi4_pos, psi4_raw, 0.0)
+        nh4_o7 = 2.0 * chi2_o7 + psi4
+        g_nh3_o7 = jnp.where(psi4_pos, (chi4_o7 + 2.0 * chi2_o7) * s_nh3g, chi4_o7)
+        molal_o7 = jnp.stack([h, na_o7, nh4_o7, cl_m, so4_o7, zero, no3_m, zero, k_o7, mg_o7])
+        gas_o7 = jnp.stack([g_nh3_o7, g_hno3, g_hcl])
+        m_zsr_o7 = jnp.stack([na_o7, w_so4, nh4_o7, no3_m, cl_m, chi9_o7, k_o7, mg_o7])
+        molal_out = jnp.where(is_o7, molal_o7, molal_out)
+        gas_out = jnp.where(is_o7, gas_o7, gas_out)
+        m_zsr_out = jnp.where(is_o7, m_zsr_o7, m_zsr_out)
+
+    return molal_out, gas_out, oh, caso4, m_zsr_out, water
 
 
 def _fwd_residual(
@@ -2525,24 +2693,32 @@ def _solve_forward_raw_core(
 def _solve_forward_raw(
     theta: jax.Array,
     *,
-    cmaq_iso_compat: bool = False,
+    cmaq_iso_compat: "bool | tuple[bool, bool]" = False,
 ) -> jax.Array:
     """Single-cell metastable Forward equilibrium solver (Pass 1 + conditional rescue).
 
     Args:
         theta: Non-negative parameter vector ``(wi[0..7], rh, temp)``, shape ``(10,)``.
-        cmaq_iso_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
+        cmaq_iso_compat: Forward CMAQ compatibility switches ``(use_m8, use_o7_p13)``
+            or bool (``True`` -> ``(True, True)``, ``False`` -> ``(False, False)``).
 
     Returns:
         Converged forward state ``x_star = (y, omega, ln_g[0..4])``, shape ``(7,)`` ``[1]``.
     """
-    if not cmaq_iso_compat:
-        return _solve_forward_raw_core(theta, cmaq_iso_compat=False)
-    is_m8 = _cmaq_m8_prealloc(theta[0:8])[0]
+    use_m8, use_o7 = _unpack_fwd_compat(cmaq_iso_compat)
+    if not (use_m8 or use_o7):
+        return _solve_forward_raw_core(theta, cmaq_iso_compat=(False, False))
+    wi = theta[0:8]
+    use_compat = jnp.asarray(False)
+    if use_m8:
+        use_compat = use_compat | _cmaq_m8_prealloc(wi)[0]
+    if use_o7:
+        use_compat = use_compat | _cmaq_o7_prealloc(wi)[0]
+    mode = (use_m8, use_o7)
     return jax.lax.cond(
-        is_m8,
-        lambda _: _solve_forward_raw_core(theta, cmaq_iso_compat=True),
-        lambda _: _solve_forward_raw_core(theta, cmaq_iso_compat=False),
+        use_compat,
+        lambda _: _solve_forward_raw_core(theta, cmaq_iso_compat=mode),
+        lambda _: _solve_forward_raw_core(theta, cmaq_iso_compat=(False, False)),
         None,
     )
 
@@ -2672,9 +2848,47 @@ def _solve_forward_batch_eq_jvp(
 
 
 @jax.custom_jvp
+def _solve_forward_eq_m8(theta: jax.Array) -> jax.Array:
+    """Implicitly-differentiable 7D Forward solver with CMAQ ``CALCM8`` only (``O7`` exact)."""
+    return _solve_forward_raw(theta, cmaq_iso_compat=(True, False))
+
+
+@_solve_forward_eq_m8.defjvp
+def _solve_forward_eq_m8_jvp(
+    primals: tuple[jax.Array],
+    tangents: tuple[jax.Array],
+) -> tuple[jax.Array, jax.Array]:
+    """Recursive IFT JVP for single-cell ``CALCM8``-only Forward solver."""
+    (theta,) = primals
+    (theta_dot,) = tangents
+    x_star = _solve_forward_eq_m8(theta)
+    return x_star, _fwd_ift_jvp_single(x_star, theta, theta_dot, cmaq_iso_compat=(True, False))
+
+
+@jax.custom_jvp
+def _solve_forward_batch_eq_m8(theta_flat: jax.Array) -> jax.Array:
+    """Implicitly-differentiable batched Forward solver with CMAQ ``CALCM8`` only (``O7`` exact)."""
+    return _solve_forward_batch_raw(theta_flat, cmaq_iso_compat=(True, False))
+
+
+@_solve_forward_batch_eq_m8.defjvp
+def _solve_forward_batch_eq_m8_jvp(
+    primals: tuple[jax.Array],
+    tangents: tuple[jax.Array],
+) -> tuple[jax.Array, jax.Array]:
+    """Recursive batched IFT JVP for ``CALCM8``-only Forward solver."""
+    (theta_flat,) = primals
+    (theta_dot,) = tangents
+    x_star = _solve_forward_batch_eq_m8(theta_flat)
+    return x_star, jax.vmap(
+        lambda xs, th, td: _fwd_ift_jvp_single(xs, th, td, cmaq_iso_compat=(True, False))
+    )(x_star, theta_flat, theta_dot)
+
+
+@jax.custom_jvp
 def _solve_forward_eq_compat(theta: jax.Array) -> jax.Array:
-    """Implicitly-differentiable 7D Forward solver with CMAQ ``CALCM8`` compatibility."""
-    return _solve_forward_raw(theta, cmaq_iso_compat=True)
+    """Implicitly-differentiable 7D Forward solver with CMAQ ``CALCM8`` and ``CALCO7``."""
+    return _solve_forward_raw(theta, cmaq_iso_compat=(True, True))
 
 
 @_solve_forward_eq_compat.defjvp
@@ -2682,17 +2896,17 @@ def _solve_forward_eq_compat_jvp(
     primals: tuple[jax.Array],
     tangents: tuple[jax.Array],
 ) -> tuple[jax.Array, jax.Array]:
-    """Recursive IFT JVP for single-cell ``cmaq_iso_compat=True`` Forward solver."""
+    """Recursive IFT JVP for single-cell CMAQ ``CALCM8`` + ``CALCO7`` Forward solver."""
     (theta,) = primals
     (theta_dot,) = tangents
     x_star = _solve_forward_eq_compat(theta)
-    return x_star, _fwd_ift_jvp_single(x_star, theta, theta_dot, cmaq_iso_compat=True)
+    return x_star, _fwd_ift_jvp_single(x_star, theta, theta_dot, cmaq_iso_compat=(True, True))
 
 
 @jax.custom_jvp
 def _solve_forward_batch_eq_compat(theta_flat: jax.Array) -> jax.Array:
-    """Implicitly-differentiable batched Forward solver with CMAQ ``CALCM8`` compatibility."""
-    return _solve_forward_batch_raw(theta_flat, cmaq_iso_compat=True)
+    """Implicitly-differentiable batched Forward solver with CMAQ ``CALCM8`` and ``CALCO7``."""
+    return _solve_forward_batch_raw(theta_flat, cmaq_iso_compat=(True, True))
 
 
 @_solve_forward_batch_eq_compat.defjvp
@@ -2700,12 +2914,12 @@ def _solve_forward_batch_eq_compat_jvp(
     primals: tuple[jax.Array],
     tangents: tuple[jax.Array],
 ) -> tuple[jax.Array, jax.Array]:
-    """Recursive batched IFT JVP for ``cmaq_iso_compat=True`` Forward solver."""
+    """Recursive batched IFT JVP for CMAQ ``CALCM8`` + ``CALCO7`` Forward solver."""
     (theta_flat,) = primals
     (theta_dot,) = tangents
     x_star = _solve_forward_batch_eq_compat(theta_flat)
     return x_star, jax.vmap(
-        lambda xs, th, td: _fwd_ift_jvp_single(xs, th, td, cmaq_iso_compat=True)
+        lambda xs, th, td: _fwd_ift_jvp_single(xs, th, td, cmaq_iso_compat=(True, True))
     )(x_star, theta_flat, theta_dot)
 
 
@@ -2713,22 +2927,31 @@ def _fwd_postprocess_single(
     x_star: jax.Array,
     theta: jax.Array,
     *,
-    cmaq_iso_compat: bool = False,
+    cmaq_iso_compat: "bool | tuple[bool, bool]" = False,
 ) -> IsorropiaResult:
     """Explicit Forward speciation post-processing outside ``custom_vjp``."""
     wi = theta[0:8]
     rh = theta[8]
     temp = theta[9]
+    fwd_mode = _unpack_fwd_compat(cmaq_iso_compat)
+    use_m8, use_o7 = fwd_mode
     molal, gas, oh, caso4, _, water = _fwd_speciate_from_x(
-        x_star, theta, cmaq_iso_compat=cmaq_iso_compat
+        x_star, theta, cmaq_iso_compat=fwd_mode
     )
     ln_g_all, ionic = _calc_log_gama_and_ionic_single(molal, water, temp)
     gama = jnp.exp(ln_g_all)
-    res_norm = jnp.max(jnp.abs(_fwd_residual(x_star, theta, cmaq_iso_compat=cmaq_iso_compat)))
+    res_norm = jnp.max(jnp.abs(_fwd_residual(x_star, theta, cmaq_iso_compat=fwd_mode)))
 
-    if cmaq_iso_compat:
-        # Match CMAQ v6.0 CALCM8 post-convergence CALCHS4 bisulfate split (isofwd.f L9362-9367)
-        is_m8, _, _, _, _, _, _, _, _ = _cmaq_m8_prealloc(wi)
+    if use_m8 or use_o7:
+        # Match CMAQ v6.0 post-convergence CALCHS4 bisulfate split without re-equilibrating
+        # NH3, HNO3, or HCl:
+        #   - CALCM8 (isofwd.f:9362-9367)
+        #   - CALCO7 (isofwd.f:7391-7396)
+        use_post_hs4 = jnp.asarray(False)
+        if use_m8:
+            use_post_hs4 = use_post_hs4 | _cmaq_m8_prealloc(wi)[0]
+        if use_o7:
+            use_post_hs4 = use_post_hs4 | _cmaq_o7_prealloc(wi)[0]
         ln_a1, _, _, _, _ = _fwd_effective_log_k(x_star[1], x_star[2:7], rh, temp)
         a1 = _safe_exp(ln_a1)
         h_in = molal[0]
@@ -2738,21 +2961,26 @@ def _fwd_postprocess_single(
         disc_hs4 = (h_in - so4_in) ** 2 + 2.0 * a1 * (h_in + so4_in) + a1 * a1
         sq_hs4 = jnp.sqrt(jnp.maximum(disc_hs4, 1.0e-300))
         denom_hs4 = b_hs4 + sq_hs4
-        active_hs4 = is_m8 & (water > 1.0e-19) & (h_in > 1.0e-20) & (so4_in > 1.0e-20)
+        active_hs4 = use_post_hs4 & (water > 1.0e-19) & (h_in > 1.0e-20) & (so4_in > 1.0e-20)
         delta_hs4 = jnp.where(
             active_hs4,
             (2.0 * h_in * so4_in) / jnp.where(denom_hs4 > 1.0e-300, denom_hs4, 1.0),
             0.0,
         )
-        h_post = _clip_nonneg(h_in - delta_hs4)
+        # Cancellation-free h_post = h_in - delta_hs4 (avoids loss of precision when so4_in >> a1)
+        h_ge_so4 = h_in >= so4_in
+        h_post_hi = h_in * (h_in - so4_in + a1 + sq_hs4) / jnp.where(denom_hs4 > 1.0e-300, denom_hs4, 1.0)
+        denom_lo = sq_hs4 + a1 + so4_in - h_in
+        h_post_lo = (2.0 * a1 * h_in) / jnp.where(denom_lo > 1.0e-300, denom_lo, 1.0)
+        h_post = jnp.where(active_hs4, jnp.where(h_ge_so4, h_post_hi, h_post_lo), h_in)
         so4_post = _clip_nonneg(so4_in - delta_hs4)
         molal = jnp.where(
-            is_m8,
+            use_post_hs4,
             molal.at[0].set(h_post).at[4].set(so4_post).at[5].set(delta_hs4),
             molal,
         )
         ph = jnp.where(
-            is_m8,
+            use_post_hs4,
             -(_safe_log(h_post, 1.0e-120) - x_star[1]) / LN10,
             -(x_star[0] - x_star[1]) / LN10,
         )
@@ -2801,12 +3029,19 @@ def _isorropia_forward_single(
     temp: jax.Array,
     *,
     cmaq_iso_compat: bool = True,
+    sulfate_poor: str | None = None,
 ) -> IsorropiaResult:
     """Single-cell metastable Forward ISORROPIA II equilibrium."""
     wi_pos = _clip_nonneg(wi)
     theta = jnp.concatenate([wi_pos, jnp.array([rh, temp])])
-    x_star = _solve_forward_eq_compat(theta) if cmaq_iso_compat else _solve_forward_eq(theta)
-    return _fwd_postprocess_single(x_star, theta, cmaq_iso_compat=cmaq_iso_compat)
+    fwd_mode = _resolve_fwd_compat(cmaq_iso_compat, sulfate_poor)
+    if fwd_mode == (True, True):
+        x_star = _solve_forward_eq_compat(theta)
+    elif fwd_mode == (True, False):
+        x_star = _solve_forward_eq_m8(theta)
+    else:
+        x_star = _solve_forward_eq(theta)
+    return _fwd_postprocess_single(x_star, theta, cmaq_iso_compat=fwd_mode)
 
 
 def isorropia_forward(
@@ -2815,6 +3050,7 @@ def isorropia_forward(
     temp: jax.Array,
     *,
     cmaq_iso_compat: bool = True,
+    sulfate_poor: str | None = None,
 ) -> IsorropiaResult:
     """Differentiable metastable Forward ISORROPIA II (``CNTRL = [0, 1]``).
 
@@ -2834,10 +3070,18 @@ def isorropia_forward(
             shape ``(...,)`` ``[1]``.
         temp: Ambient temperature, shape ``(...,)`` ``[K]``.
         cmaq_iso_compat: If ``True`` (default), reproduces EPA CMAQ v6.0
-            ISORROPIA II behavior (in forward mode: ``CALCM8`` marine
-            ``NaNO3``/``NaCl`` clamping and post-convergence ``CALCHS4``
-            splitting in regime ``M8``). If ``False``, solves exact simultaneous
+            ISORROPIA II forward sulfate-poor behavior (``CALCM8`` sequential
+            ``NaNO3``/``NaCl`` allocation, plus ``CALCO7`` unless
+            ``sulfate_poor='exact'``). If ``False``, solves exact simultaneous
             gas-aerosol equilibrium in all regimes.
+        sulfate_poor: Optional override for sulfate-poor subcase ``O7``
+            (``'cmaq'`` or ``'exact'``; ``None`` follows ``cmaq_iso_compat``).
+            - ``'cmaq'``: CMAQ v6.0 ``CALCO7`` (``isofwd.f:7285-7520``:
+              ``PSI4 = max(min(PSI4, CHI4), 0)`` at line 7459, ``HSO4- = 0``
+              during iteration at line 7470, single post-convergence ``CALCHS4``
+              at lines 7391-7396).
+            - ``'exact'``: exact simultaneous equilibrium in ``O7``
+              (keeping ``CALCM8`` active when ``cmaq_iso_compat=True``).
 
     Returns:
         ``IsorropiaResult`` with matching leading batch shape ``(...,)``.
@@ -2845,9 +3089,12 @@ def isorropia_forward(
     wi = jnp.asarray(wi, dtype=jnp.float64)
     rh = jnp.asarray(rh, dtype=jnp.float64)
     temp = jnp.asarray(temp, dtype=jnp.float64)
+    fwd_mode = _resolve_fwd_compat(cmaq_iso_compat, sulfate_poor)
 
     if wi.ndim == 1 and rh.ndim == 0 and temp.ndim == 0:
-        return _isorropia_forward_single(wi, rh, temp, cmaq_iso_compat=cmaq_iso_compat)
+        return _isorropia_forward_single(
+            wi, rh, temp, cmaq_iso_compat=cmaq_iso_compat, sulfate_poor=sulfate_poor
+        )
 
     batch_shape = jnp.broadcast_shapes(wi.shape[:-1], rh.shape, temp.shape)
     wi_b = jnp.broadcast_to(wi, batch_shape + (N_COMP,)).reshape(-1, N_COMP)
@@ -2855,13 +3102,14 @@ def isorropia_forward(
     t_b = jnp.broadcast_to(temp, batch_shape).reshape(-1)
     wi_pos = _clip_nonneg(wi_b)
     theta_flat = jnp.concatenate([wi_pos, rh_b[:, None], t_b[:, None]], axis=-1)
-    x_star_flat = (
-        _solve_forward_batch_eq_compat(theta_flat)
-        if cmaq_iso_compat
-        else _solve_forward_batch_eq(theta_flat)
-    )
+    if fwd_mode == (True, True):
+        x_star_flat = _solve_forward_batch_eq_compat(theta_flat)
+    elif fwd_mode == (True, False):
+        x_star_flat = _solve_forward_batch_eq_m8(theta_flat)
+    else:
+        x_star_flat = _solve_forward_batch_eq(theta_flat)
     out_flat = jax.vmap(
-        lambda xs, th: _fwd_postprocess_single(xs, th, cmaq_iso_compat=cmaq_iso_compat)
+        lambda xs, th: _fwd_postprocess_single(xs, th, cmaq_iso_compat=fwd_mode)
     )(x_star_flat, theta_flat)
     return jax.tree_util.tree_map(
         lambda leaf: leaf.reshape(batch_shape + leaf.shape[1:]), out_flat

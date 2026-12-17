@@ -596,12 +596,20 @@ def main() -> int:
         ftn_tight = run_fortran_isorropia(
             ftn_bin, wi_arr, rhi_arr, t_arr, iacalc=0, nsweep=30, maxit=200, eps=1.0e-10, epsact=1.0e-6, nadj=1
         )
-        # Run CMAQ-JAX forward metastable ISORROPIA II (float64, production calcm8=True)
+        # Run CMAQ-JAX forward metastable ISORROPIA II (float64) under both sulfate_poor modes
         jax_out = isorropia_forward(
             jnp.asarray(wi_arr, dtype=jnp.float64),
             jnp.asarray(rhi_arr, dtype=jnp.float64),
             jnp.asarray(t_arr, dtype=jnp.float64),
             cmaq_iso_compat=True,
+            sulfate_poor="cmaq",
+        )
+        jax_exact = isorropia_forward(
+            jnp.asarray(wi_arr, dtype=jnp.float64),
+            jnp.asarray(rhi_arr, dtype=jnp.float64),
+            jnp.asarray(t_arr, dtype=jnp.float64),
+            cmaq_iso_compat=True,
+            sulfate_poor="exact",
         )
 
         f_al = np.array([o["aerliq"] for o in ftn_prod])
@@ -618,6 +626,11 @@ def main() -> int:
         j_w = np.asarray(jax_out.water, dtype=np.float64)
         j_ph = -np.log10(np.maximum(j_al[:, 0], 1.0e-300) / np.maximum(j_w, 1.0e-300))
         j_res = np.asarray(jax_out.residual_norm, dtype=np.float64)
+
+        je_al = np.asarray(jax_exact.aerliq, dtype=np.float64)
+        je_w = np.asarray(jax_exact.water, dtype=np.float64)
+        je_ph = -np.log10(np.maximum(je_al[:, 0], 1.0e-300) / np.maximum(je_w, 1.0e-300))
+        je_res = np.asarray(jax_exact.residual_norm, dtype=np.float64)
 
         scasis = np.array([o["scasi"] for o in ftn_prod])
         wet = f_w > ELMO_H2O_THRESH_KG
@@ -649,7 +662,10 @@ def main() -> int:
         d_hno3_tot_pct = 100.0 * (j_gas[:, 1] - f_gas[:, 1]) / np.maximum(wi_arr[:, 3], 1.0e-30)
         d_hcl_tot_pct = 100.0 * (j_gas[:, 2] - f_gas[:, 2]) / np.maximum(wi_arr[:, 4], 1.0e-30)
 
-        print(f"\nMax JAX residual_norm across all {n} cells: {j_res.max():.3e}")
+        print(
+            f"\nMax JAX residual_norm across all {n} cells: "
+            f"cmaq={j_res.max():.3e}, exact={je_res.max():.3e}"
+        )
         print(f"Wet cells (W_ftn > 0.01 ug/m3): {wet.sum()} / {n}")
         u_sc, c_sc = np.unique(scasis, return_counts=True)
         print("Fortran SCASI distribution:", dict(zip(u_sc.tolist(), c_sc.tolist())))
@@ -718,8 +734,8 @@ def main() -> int:
         ]
         print_bin_table("Per-bin Summary", all_groups)
 
-        # Also compare JAX vs Fortran_tight and Fortran_tight vs Fortran_prod on pH
-        print("\n=== pH sensitivity to Fortran IACALC=0/NSWEEP=30 (tight) vs IACALC=1/NSWEEP=4 (prod) ===")
+        # Also compare JAX (cmaq & exact) vs Fortran_tight and Fortran_prod on pH
+        print("\n=== pH Comparison: cmaq vs exact, and Fortran tight (IACALC=0) vs prod (IACALC=1) ===")
         for label, mask in [
             ("ALL", np.ones(n, dtype=bool)),
             ("wet", wet),
@@ -735,9 +751,43 @@ def main() -> int:
             if mask.sum() == 0:
                 continue
             print(
-                f"  {label:14s} (n={int(mask.sum()):3d}) | J-Fp: {summ_str(d_ph[mask])} | "
-                f"J-Ft: {summ_str(d_ph_tight[mask])} | Ft-Fp: {summ_str((ft_ph - f_ph)[mask])}"
+                f"  {label:14s} (n={int(mask.sum()):3d}) | cmaq-Fp: {summ_str(d_ph[mask])} | "
+                f"cmaq-Ft: {summ_str(d_ph_tight[mask])} | exact-Fp: {summ_str((je_ph - f_ph)[mask])} | "
+                f"Ft-Fp: {summ_str((ft_ph - f_ph)[mask])}"
             )
+
+        # List exempt cold upper-layer O7 cells where Fortran root-finding fails
+        ftn_fail_idx = []
+        for idx in range(n):
+            if scasis[idx] != "O7" or layer_bins[idx] != "upper":
+                continue
+            qk_fp = compute_qk_ratios(f_al[idx], f_gas[idx], f_w[idx], ftn_prod[idx]["gama"], t_arr[idx])
+            qk_ft = compute_qk_ratios(
+                ft_al[idx], ftn_tight[idx]["gas"], ft_w[idx], ftn_tight[idx]["gama"], t_arr[idx]
+            )
+            bad_fp = (
+                (abs(ft_ph[idx] - f_ph[idx]) > 0.5)
+                or (np.isfinite(qk_fp["HNO3"]) and (qk_fp["HNO3"] < 0.2 or qk_fp["HNO3"] > 5.0))
+                or (np.isfinite(qk_fp["HCl"]) and (qk_fp["HCl"] < 0.2 or qk_fp["HCl"] > 5.0))
+                or (np.isfinite(qk_ft["HNO3"]) and (qk_ft["HNO3"] < 0.2 or qk_ft["HNO3"] > 5.0))
+            )
+            if bad_fp and abs(d_ph[idx]) > 0.25:
+                ftn_fail_idx.append((idx, qk_fp, qk_ft))
+        print(f"\n=== Exempt Cold Upper-Layer O7 Cells with Fortran Root-Finding Failure (n={len(ftn_fail_idx)}) ===")
+        for idx, qk_fp, qk_ft in sorted(ftn_fail_idx, key=lambda x: -abs(d_ph[x[0]])):
+            s = selected[idx]
+            print(
+                f"  {s['day']} (L={s['lay']:2d},R={s['row']:2d},C={s['col']:2d}) T={t_arr[idx]:.2f}K RHI={rhi_arr[idx]:.4f} "
+                f"Fp={f_ph[idx]:+.3f} Ft={ft_ph[idx]:+.3f} J_cmaq={j_ph[idx]:+.3f} d(J-Fp)={d_ph[idx]:+.3f} "
+                f"Q/K_Fp(HNO3={qk_fp['HNO3']:.2g},HCl={qk_fp['HCl']:.2g}) "
+                f"Q/K_Ft(HNO3={qk_ft['HNO3']:.2g},HCl={qk_ft['HCl']:.2g})"
+            )
+        o7_non_exempt = (scasis == "O7") & (~np.isin(np.arange(n), [x[0] for x in ftn_fail_idx]))
+        print(
+            f"  O7 excluding {len(ftn_fail_idx)} exempt cold upper-layer Fortran failures (n={int(o7_non_exempt.sum())}):\n"
+            f"    cmaq - Fp: {summ_str(d_ph[o7_non_exempt])} | med|d|={np.median(np.abs(d_ph[o7_non_exempt])):.4f}\n"
+            f"    cmaq - Ft: {summ_str(d_ph_tight[o7_non_exempt])} | med|d|={np.median(np.abs(d_ph_tight[o7_non_exempt])):.4f}"
+        )
 
         # 10 worst cells by |d_ph|
         order = np.argsort(-np.abs(d_ph))
@@ -801,8 +851,8 @@ def main() -> int:
             )
 
         # Domain-representative surface (L=0, stride-2 = 2000 cells/day) check
-        # to connect per-SCASI shifts to the unweighted surface median fine-mode pH bias.
-        print("\n=== Domain-Representative Surface (L=0, stride-2) Median Fine-Mode pH Shift ===")
+        # comparing cmaq (default) and exact against Fortran prod (IACALC=1) and tight (IACALC=0).
+        print("\n=== Domain-Representative Surface (L=0, stride-2) Fine-Mode pH & NH4/NH3 Shift ===")
         for d in days:
             wi_s = d["wi"][0, ::2, ::2].reshape(-1, 8)
             rh_s = d["rhi"][0, ::2, ::2].reshape(-1)
@@ -810,32 +860,81 @@ def main() -> int:
             fo_s = run_fortran_isorropia(
                 ftn_bin, wi_s, rh_s, ta_s, iacalc=1, nsweep=4, maxit=100, eps=1.0e-6, epsact=5.0e-2, nadj=1
             )
-            jo_s = isorropia_forward(
+            ft_s = run_fortran_isorropia(
+                ftn_bin, wi_s, rh_s, ta_s, iacalc=0, nsweep=30, maxit=200, eps=1.0e-10, epsact=1.0e-6, nadj=1
+            )
+            jo_c = isorropia_forward(
                 jnp.asarray(wi_s, dtype=jnp.float64),
                 jnp.asarray(rh_s, dtype=jnp.float64),
                 jnp.asarray(ta_s, dtype=jnp.float64),
                 cmaq_iso_compat=True,
+                sulfate_poor="cmaq",
+            )
+            jo_e = isorropia_forward(
+                jnp.asarray(wi_s, dtype=jnp.float64),
+                jnp.asarray(rh_s, dtype=jnp.float64),
+                jnp.asarray(ta_s, dtype=jnp.float64),
+                cmaq_iso_compat=True,
+                sulfate_poor="exact",
             )
             fh_s = np.array([o["aerliq"][0] for o in fo_s])
             fw_s = np.array([o["water"] for o in fo_s])
+            fnh4_s = np.array([o["aerliq"][2] for o in fo_s])
+            fgnh3_s = np.array([o["gas"][0] for o in fo_s])
             fph_s = -np.log10(np.maximum(fh_s, 1.0e-300) / np.maximum(fw_s, 1.0e-300))
-            jph_s = np.asarray(jo_s.ph, dtype=np.float64)
+
+            fth_s = np.array([o["aerliq"][0] for o in ft_s])
+            ftw_s = np.array([o["water"] for o in ft_s])
+            ftph_s = -np.log10(np.maximum(fth_s, 1.0e-300) / np.maximum(ftw_s, 1.0e-300))
+
+            jph_c = np.asarray(jo_c.ph, dtype=np.float64)
+            jnh4_c = np.asarray(jo_c.aerliq[:, 2], dtype=np.float64)
+            jgnh3_c = np.asarray(jo_c.gas[:, 0], dtype=np.float64)
+
+            jph_e = np.asarray(jo_e.ph, dtype=np.float64)
+            jnh4_e = np.asarray(jo_e.aerliq[:, 2], dtype=np.float64)
+            jgnh3_e = np.asarray(jo_e.gas[:, 0], dtype=np.float64)
+
             sc_s = np.array([o["scasi"] for o in fo_s])
             wet_s = fw_s > ELMO_H2O_THRESH_KG
-            dph_s = jph_s - fph_s
+            dph_c_fp = jph_c - fph_s
+            dph_c_ft = jph_c - ftph_s
+            dph_e_fp = jph_e - fph_s
+
+            # NH4/NH3 partitioning shift (domain sum & per-cell fraction of total NHx = WI[2])
+            sum_nh4_f = np.sum(fnh4_s[wet_s])
+            sum_nh4_c = np.sum(jnh4_c[wet_s])
+            sum_nh4_e = np.sum(jnh4_e[wet_s])
+            sum_nh3_f = np.sum(fgnh3_s[wet_s])
+            sum_nh3_c = np.sum(jgnh3_c[wet_s])
+            sum_nh3_e = np.sum(jgnh3_e[wet_s])
+            df_nh4_c_e = 100.0 * (jnh4_c - jnh4_e) / np.maximum(wi_s[:, 2], 1.0e-30)
+
             print(
-                f"  Day {d['day']} L=0 (n={int(wet_s.sum())} wet/{len(fw_s)}): "
-                f"med pH_F={np.median(fph_s[wet_s]):.3f}, med pH_J={np.median(jph_s[wet_s]):.3f}, "
-                f"med(pH_J)-med(pH_F)={np.median(jph_s[wet_s])-np.median(fph_s[wet_s]):+.3f}, "
-                f"med(pH_J-pH_F)={np.median(dph_s[wet_s]):+.3f}"
+                f"  Day {d['day']} L=0 (n={int(wet_s.sum())} wet/{len(fw_s)}):\n"
+                f"    pH med: Fp={np.median(fph_s[wet_s]):.3f}, Ft={np.median(ftph_s[wet_s]):.3f}, "
+                f"J_cmaq={np.median(jph_c[wet_s]):.3f}, J_exact={np.median(jph_e[wet_s]):.3f}\n"
+                f"    cmaq  vs Fp: med(J)-med(Fp)={np.median(jph_c[wet_s])-np.median(fph_s[wet_s]):+.3f}, "
+                f"med(J-Fp)={np.median(dph_c_fp[wet_s]):+.3f} | vs Ft: med(J-Ft)={np.median(dph_c_ft[wet_s]):+.4f}\n"
+                f"    exact vs Fp: med(J)-med(Fp)={np.median(jph_e[wet_s])-np.median(fph_s[wet_s]):+.3f}, "
+                f"med(J-Fp)={np.median(dph_e_fp[wet_s]):+.3f} | cmaq-exact med shift={np.median((jph_c-jph_e)[wet_s]):+.3f} "
+                f"(med pH shift={np.median(jph_c[wet_s])-np.median(jph_e[wet_s]):+.3f})\n"
+                f"    Domain NH4+/NH3 totals vs Fp: cmaq NH4 {100*(sum_nh4_c-sum_nh4_f)/sum_nh4_f:+.2f}% / "
+                f"NH3 {100*(sum_nh3_c-sum_nh3_f)/sum_nh3_f:+.2f}% | "
+                f"exact NH4 {100*(sum_nh4_e-sum_nh4_f)/sum_nh4_f:+.2f}% / "
+                f"NH3 {100*(sum_nh3_e-sum_nh3_f)/sum_nh3_f:+.2f}% | "
+                f"cmaq vs exact NH4 {100*(sum_nh4_c-sum_nh4_e)/sum_nh4_e:+.2f}% / "
+                f"NH3 {100*(sum_nh3_c-sum_nh3_e)/sum_nh3_e:+.2f}%"
             )
             for u in np.unique(sc_s):
                 ms = wet_s & (sc_s == u)
                 if ms.sum() > 0:
                     print(
                         f"    SCASI={u:4s} n={int(ms.sum()):4d} ({100.0*ms.sum()/wet_s.sum():5.1f}%): "
-                        f"med pH_F={np.median(fph_s[ms]):.3f}, med pH_J={np.median(jph_s[ms]):.3f}, "
-                        f"med(J-F)={np.median(dph_s[ms]):+.3f}, p95|d|={np.quantile(np.abs(dph_s[ms]), 0.95):.3f}"
+                        f"cmaq-Fp med={np.median(dph_c_fp[ms]):+.4f} med|d|={np.median(np.abs(dph_c_fp[ms])):.4f} p95={np.quantile(np.abs(dph_c_fp[ms]), 0.95):.4f} | "
+                        f"cmaq-Ft med={np.median(dph_c_ft[ms]):+.4f} med|d|={np.median(np.abs(dph_c_ft[ms])):.4f} p95={np.quantile(np.abs(dph_c_ft[ms]), 0.95):.4f} | "
+                        f"exact-Fp med={np.median(dph_e_fp[ms]):+.4f} | "
+                        f"d(NH4/W3 cmaq-exact) med={np.median(df_nh4_c_e[ms]):+.2f}% p95={np.quantile(np.abs(df_nh4_c_e[ms]), 0.95):.2f}%"
                     )
 
         # Save outputs if requested

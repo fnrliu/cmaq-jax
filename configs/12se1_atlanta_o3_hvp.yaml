@@ -59,6 +59,7 @@ run:
     atol: 1.0e-7
     ros3_max_steps: 128
     hadv_cfl: 0.95                   # CMAQ CTM_ADV_CFL as set in the EPA 12SE1 run script (CMAQ code default 0.75)
+    isorropia_sulfate_poor: cmaq     # cmaq (default: CALCO7 isofwd.f:7285-7520) | exact (simultaneous O7 equilibrium; CALCM8 stays on)
 
   # Guardrails & diagnostics
   guardrails:

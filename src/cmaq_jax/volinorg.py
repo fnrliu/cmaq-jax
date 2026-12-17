@@ -1568,8 +1568,13 @@ def _volinorg_single(
 
             carry_fin, _ = jax.lax.fori_loop(1, n_substeps, _coarse_warm_body, (carry_1, x_rev_0))
     wi_fine, rhi, t_safe = _volinorg_fine_prep_single(table, carry_fin, ctx, gas_mw=gas_mw)
+    compat = as_isorropia_compat(isorropia_compat)
     iso_fwd = isorropia_forward(
-        wi_fine, rhi, t_safe, cmaq_iso_compat=as_isorropia_compat(isorropia_compat).calcm8
+        wi_fine,
+        rhi,
+        t_safe,
+        cmaq_iso_compat=compat.calcm8,
+        sulfate_poor=compat.sulfate_poor,
     )
     return _volinorg_fine_post_single(
         table,
@@ -1891,8 +1896,13 @@ def _volinorg_batch(
     wi_fine_b, rhi_b, t_safe_b = jax.vmap(fine_prep_fn)(carry_fin_b, ctx_b)
 
     # Hoisted batched Forward ISORROPIA II (dispatches to _packed_rescue_batch)
+    compat = as_isorropia_compat(isorropia_compat)
     iso_fwd_b = isorropia_forward(
-        wi_fine_b, rhi_b, t_safe_b, cmaq_iso_compat=as_isorropia_compat(isorropia_compat).calcm8
+        wi_fine_b,
+        rhi_b,
+        t_safe_b,
+        cmaq_iso_compat=compat.calcm8,
+        sulfate_poor=compat.sulfate_poor,
     )
 
     fine_post_fn = partial(_volinorg_fine_post_single, table, minchk=minchk, gas_mw=gas_mw)

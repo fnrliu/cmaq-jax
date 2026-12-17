@@ -104,9 +104,10 @@ def parse_bool_or_auto(val: Any) -> bool | str:
 _REMOVED_KEYS: dict[str, str] = {
     "cmaq_iso_compat": (
         "`cmaq_iso_compat` was removed. ISORROPIA II's CALCM8 sequential sodium allocation is now always "
-        "used (as in CMAQ v6.0 and GEOS-Chem). To fix CMAQ v6.0's reverse-mode (coarse) ISORROPIA bug, set "
-        "`isorropia_reverse_bugfix: true`; the default (false) reproduces CMAQ v6.0. Delete the "
-        "`cmaq_iso_compat` line."
+        "used (as in CMAQ v6.0 and GEOS-Chem). Use `isorropia_sulfate_poor: cmaq | exact` (default: cmaq) "
+        "to switch forward O7 between CMAQ v6.0 CALCO7 (isofwd.f:7285-7520) and exact simultaneous equilibrium, and "
+        "`isorropia_reverse_bugfix: true` to fix CMAQ v6.0's reverse-mode (coarse) ISORROPIA bug (default "
+        "false reproduces CMAQ v6.0). Delete the `cmaq_iso_compat` line."
     ),
 }
 
