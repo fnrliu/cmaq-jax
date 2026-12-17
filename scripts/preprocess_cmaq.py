@@ -1256,6 +1256,14 @@ def build_arg_parser(*, default_dates: str | None = None) -> argparse.ArgumentPa
         default=0,
         help="CMAQ PT3D vertical spread method: 0=Turner default, 1=Gillani PLSPRD.",
     )
+    p.add_argument(
+        "--emis-source-diagnostics",
+        action="store_true",
+        help=(
+            "Write per-source hourly domain totals [mol/s] and vertical layer profiles of "
+            "NO, NO2, HONO, SO2, ISOP, FORM, and DMS to <output_dir>/emis_source_diagnostics.npz."
+        ),
+    )
     return p
 
 
@@ -1327,7 +1335,10 @@ def _resolve_cmaq_restart_dir(
     cgrid_p = _pick(("CCTM_CGRID", "CGRID"), required=True)
     media_p = _pick(("CCTM_MEDIA_CONC", "MEDIA_CONC"), required=False) if enable_abflux else None
     soil_p = (
-        _pick(("BEIS_SOILOUT", "CCTM_SOILOUT", "SOILOUT"), required=False)
+        _pick(
+            ("CCTM_BSOILOUT", "BEIS_SOILOUT", "CCTM_SOILOUT", "BSOILOUT", "SOILOUT"),
+            required=False,
+        )
         if enable_soil_no
         else None
     )
@@ -1616,6 +1627,7 @@ def main(
         pv_avg_path=discovered["pv_avg_path"] if (enable_wbdust and wbdust_brown_veg) else None,
         npv_avg_path=discovered["npv_avg_path"] if (enable_wbdust and wbdust_brown_veg) else None,
         enable_pvo3=enable_pvo3,
+        emis_source_diagnostics=bool(args.emis_source_diagnostics),
         compress=args.compress,
     )
 
@@ -1667,6 +1679,7 @@ def main(
         "wbdust_brown_veg": wbdust_brown_veg,
         "ltng": enable_ltng,
         "pvo3": enable_pvo3,
+        "emis_source_diagnostics": bool(args.emis_source_diagnostics),
         "compress": bool(args.compress),
     }
 
@@ -1688,6 +1701,7 @@ def main(
     summary["wbdust_enabled"] = enable_wbdust
     summary["wbdust_brown_veg"] = wbdust_brown_veg
     summary["pvo3_enabled"] = enable_pvo3
+    summary["emis_source_diagnostics"] = bool(args.emis_source_diagnostics)
 
     nz, ny, nx = summary["grid_shape"]  # type: ignore[misc]
     print("\n--- [Input] ---")

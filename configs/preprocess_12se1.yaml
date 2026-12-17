@@ -65,6 +65,7 @@ emissions:
 # -----------------------------------------------------------------------------
 advanced:
   pt3d_ipvert: 0                   # 0 = Turner default (12SE1 benchmark), 1 = Gillani
+  emis_source_diagnostics: false   # true = write per-source hourly domain totals & layer profiles to emis_source_diagnostics.npz
   compress: false                  # true = smaller disk, slower load
   beis_soilout: null               # Optional extra IOAPI NetCDF BEIS_SOILOUT path (beis_soilout.npz is always saved)
   init_tstep: null                 # Optional explicit timestep index for multi-step ICON/CGRID NetCDF

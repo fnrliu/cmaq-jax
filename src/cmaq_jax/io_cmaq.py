@@ -114,6 +114,42 @@ REARTH_M: float = 6370000.0  # const_mod.f90 REARTH (MM5/WRF sphere) [m]
 DG2M: float = REARTH_M * PI180_CMAQ  # const_mod.f90 DG2M [m deg^-1]
 LATGRD3: int = 1  # IOAPI PARMS3.EXT Lat-Lon grid type
 
+# Gas species tracked by per-source emission diagnostics (`emis_source_diagnostics`).
+DIAG_EMIS_SPECIES: tuple[str, ...] = ("NO", "NO2", "HONO", "SO2", "ISOP", "FORM", "DMS")
+
+
+def _unique_source_names(prefix: str, labels: Sequence[str]) -> list[str]:
+    """Build deterministic unique source names ``<prefix>:<LABEL>``."""
+    counts: dict[str, int] = {}
+    names: list[str] = []
+    for lbl in labels:
+        key = f"{prefix}:{str(lbl).upper()}"
+        counts[key] = counts.get(key, 0) + 1
+        names.append(key if counts[key] == 1 else f"{key}_{counts[key]}")
+    return names
+
+
+def load_emis_source_diagnostics(path_or_bundle_dir: str | Path) -> dict[str, object]:
+    """Load per-source emission diagnostics written by ``emis_source_diagnostics=True``."""
+    p = Path(path_or_bundle_dir)
+    diag_path = p / "emis_source_diagnostics.npz" if p.is_dir() else p
+    with np.load(diag_path) as data:
+        return {
+            "species_names": tuple(str(x) for x in data["species_names"].tolist()),
+            "source_names": tuple(str(x) for x in data["source_names"].tolist()),
+            "hour_jdate": np.asarray(data["hour_jdate"], dtype=np.int32),
+            "hour_jtime": np.asarray(data["hour_jtime"], dtype=np.int32),
+            "domain_totals_mol_s": np.asarray(data["domain_totals_mol_s"], dtype=np.float64),
+            "layer_profiles_mol_s": np.asarray(data["layer_profiles_mol_s"], dtype=np.float64),
+            "total_applied_domain_totals_mol_s": np.asarray(
+                data["total_applied_domain_totals_mol_s"], dtype=np.float64
+            ),
+            "total_applied_layer_profiles_mol_s": np.asarray(
+                data["total_applied_layer_profiles_mol_s"], dtype=np.float64
+            ),
+            "seaspray_mass_g_s": np.asarray(data["seaspray_mass_g_s"], dtype=np.float64),
+        }
+
 
 def compute_latlon_dx1_dx2(
     xcell_deg: float,
@@ -2304,6 +2340,9 @@ def apply_desid_and_aero_emis(
     rules: Sequence[DesidRule],
     species_mw: Mapping[str, float],
     msfx2: np.ndarray | None = None,
+    diag_species_idx: Mapping[str, int] | None = None,
+    diag_n_species: int = 0,
+    diag_per_stream: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None, int]:
     """Evaluate CMAQ DESID scaling rules + ``AERO_EMIS.F`` modal splitting across streams.
 
@@ -2419,6 +2458,10 @@ def apply_desid_and_aero_emis(
 
     for stream_label, reader in stream_readers:
         avail_upper = {v.upper(): v for v in reader.variables}
+        stream_diag: np.ndarray | None = None
+        if diag_per_stream is not None and diag_species_idx is not None and diag_n_species > 0:
+            stream_diag = np.zeros((max_lays, diag_n_species), dtype=np.float64)
+            diag_per_stream.append(stream_diag)
 
         # Step 1: Compile per-instruction effective multipliers for this stream.
         # Key: (tgt_spc, phase_mode, emis_var) -> list of (scale, basis) ops reduced to
@@ -2512,6 +2555,10 @@ def apply_desid_and_aero_emis(
             if phase == "GAS":
                 if tgt in gas_idx:
                     gas_total[:nl, :, :, gas_idx[tgt]] += contrib
+                    if stream_diag is not None and diag_species_idx is not None:
+                        d_idx = diag_species_idx.get(tgt)
+                        if d_idx is not None:
+                            stream_diag[:nl, d_idx] += np.sum(contrib, axis=(1, 2))
                 elif tgt in nr_idx:
                     nr_total[:nl, :, :, nr_idx[tgt]] += contrib
             else:
@@ -2727,6 +2774,9 @@ def apply_pt3d_desid_and_aero_emis(
     ipvert: int = 0,
     emlays: int | None = None,
     msfx2: np.ndarray | None = None,
+    diag_species_idx: Mapping[str, int] | None = None,
+    diag_n_species: int = 0,
+    diag_per_stream: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None, int]:
     """Compute 3D elevated point-source emissions via CMAQ ``PT3D`` + ``DESID`` + ``AERO_EMIS``.
 
@@ -2814,6 +2864,10 @@ def apply_pt3d_desid_and_aero_emis(
     n_grid_cells = ny * nx
 
     for ptr in pt3d_readers:
+        stream_diag: np.ndarray | None = None
+        if diag_per_stream is not None and diag_species_idx is not None and diag_n_species > 0:
+            stream_diag = np.zeros((max_store_lays, diag_n_species), dtype=np.float64)
+            diag_per_stream.append(stream_diag)
         lo_ds, _, _, _ = ptr.inln_reader.resolve_dataset_idx(t_idx, target_ts)
         sg = ptr.get_sg_cache(lo_ds)
         if len(sg.src_idx) == 0:
@@ -2958,6 +3012,10 @@ def apply_pt3d_desid_and_aero_emis(
             if phase == "GAS":
                 if tgt in gas_idx:
                     gas_total[:nl_use, :, :, gas_idx[tgt]] += contrib
+                    if stream_diag is not None and diag_species_idx is not None:
+                        d_idx = diag_species_idx.get(tgt)
+                        if d_idx is not None:
+                            stream_diag[:nl_use, d_idx] += np.sum(contrib, axis=(1, 2))
                 elif tgt in nr_idx:
                     nr_total[:nl_use, :, :, nr_idx[tgt]] += contrib
             else:
@@ -3663,6 +3721,7 @@ def preprocess_cmaq_netcdf_case(
     pv_avg_path: str | Path | None = None,
     npv_avg_path: str | Path | None = None,
     enable_pvo3: bool = False,
+    emis_source_diagnostics: bool | str | Path = False,
     compress: bool = False,
 ) -> Path:
     """Offline CPU preprocessor converting raw CMAQ IOAPI NetCDF files to an hourly bundle.
@@ -3712,6 +3771,12 @@ def preprocess_cmaq_netcdf_case(
     out_dir = Path(output_dir)
     hourly_dir = out_dir / "hourly"
     hourly_dir.mkdir(parents=True, exist_ok=True)
+    if isinstance(emis_source_diagnostics, bool):
+        diag_out_path: Path | None = (
+            out_dir / "emis_source_diagnostics.npz" if emis_source_diagnostics else None
+        )
+    else:
+        diag_out_path = Path(emis_source_diagnostics)
 
     provided_init_sources = [
         name
@@ -3970,6 +4035,54 @@ def preprocess_cmaq_netcdf_case(
                             ny=ny,
                         )
                     )
+
+            diag_species = DIAG_EMIS_SPECIES
+            diag_n_spc = len(diag_species)
+            diag_species_idx: dict[str, int] = {s: i for i, s in enumerate(diag_species)}
+            mech_upper_to_idx = {s.upper(): i for i, s in enumerate(mech_species)}
+            diag_mech_pairs: list[tuple[int, int]] = [
+                (di, mech_upper_to_idx[spc])
+                for di, spc in enumerate(diag_species)
+                if spc in mech_upper_to_idx
+            ]
+            diag_gridded_names: list[str] = []
+            diag_point_names: list[str] = []
+            diag_source_names: list[str] = []
+            diag_src_idx: dict[str, int] = {}
+            diag_layer_profiles: np.ndarray | None = None
+            diag_total_applied_profiles: np.ndarray | None = None
+            diag_seaspray_mass_g_s: np.ndarray | None = None
+            diag_hour_jdate: np.ndarray | None = None
+            diag_hour_jtime: np.ndarray | None = None
+            if diag_out_path is not None:
+                diag_gridded_names = _unique_source_names(
+                    "gridded", [lbl for lbl, _ in stream_readers]
+                )
+                diag_point_names = _unique_source_names(
+                    "point", [ptr.label for ptr in pt3d_readers]
+                )
+                diag_source_names = (
+                    diag_gridded_names
+                    + diag_point_names
+                    + [
+                        "lightning",
+                        "beis_biogenic",
+                        "soil_no",
+                        "seaspray",
+                        "mgemis_dms",
+                        "hcho_bidi",
+                    ]
+                )
+                diag_src_idx = {name: i for i, name in enumerate(diag_source_names)}
+                diag_layer_profiles = np.zeros(
+                    (n_steps, len(diag_source_names), nz, diag_n_spc), dtype=np.float64
+                )
+                diag_total_applied_profiles = np.zeros(
+                    (n_steps, nz, diag_n_spc), dtype=np.float64
+                )
+                diag_seaspray_mass_g_s = np.zeros((n_steps,), dtype=np.float64)
+                diag_hour_jdate = np.zeros((n_steps,), dtype=np.int32)
+                diag_hour_jtime = np.zeros((n_steps,), dtype=np.int32)
 
             lufrac_3d = None
             if lufrac_cro_path is not None:
@@ -4543,9 +4656,15 @@ def preprocess_cmaq_netcdf_case(
                     )
 
                 # Emissions: DESID + AERO_EMIS (or direct 1:1 gas/NR stacking) + BEIS4 biogenics
+                if diag_hour_jdate is not None and diag_hour_jtime is not None:
+                    diag_hour_jdate[t] = int(jdate)
+                    diag_hour_jtime[t] = int(jtime)
                 nr_emis_ppmv_s = None
                 aero_emis_state = None
                 if use_desid:
+                    gr_diag_list: list[np.ndarray] | None = (
+                        [] if diag_layer_profiles is not None else None
+                    )
                     (
                         emis_mol_s,
                         nr_emis_mol_s,
@@ -4567,7 +4686,16 @@ def preprocess_cmaq_netcdf_case(
                         rules=desid_rules,
                         species_mw=species_mw,
                         msfx2=msfx2_2d,
+                        diag_species_idx=diag_species_idx if gr_diag_list is not None else None,
+                        diag_n_species=diag_n_spc if gr_diag_list is not None else 0,
+                        diag_per_stream=gr_diag_list,
                     )
+                    if diag_layer_profiles is not None and gr_diag_list is not None:
+                        for si, s_prof in enumerate(gr_diag_list):
+                            nl_c = min(s_prof.shape[0], nz)
+                            diag_layer_profiles[
+                                t, diag_src_idx[diag_gridded_names[si]], :nl_c, :
+                            ] += s_prof[:nl_c]
                 else:
                     max_emis_lays = 1
                     for _, reader in stream_readers:
@@ -4581,7 +4709,7 @@ def preprocess_cmaq_netcdf_case(
                     aero_mass_g_s = None
                     aero_num_s = None
                     aero_srf_m2_s = None
-                    for _, reader in stream_readers:
+                    for si, (_, reader) in enumerate(stream_readers):
                         avail_e = reader.variables
                         for i, spc in enumerate(mech_species):
                             if spc in avail_e:
@@ -4589,6 +4717,13 @@ def preprocess_cmaq_netcdf_case(
                                 if arr_e.ndim == 2:
                                     arr_e = arr_e[None, :, :]
                                 emis_mol_s[: arr_e.shape[0], :, :, i] += arr_e
+                                if diag_layer_profiles is not None:
+                                    d_idx = diag_species_idx.get(spc.upper())
+                                    if d_idx is not None:
+                                        nl_c = min(arr_e.shape[0], nz)
+                                        diag_layer_profiles[
+                                            t, diag_src_idx[diag_gridded_names[si]], :nl_c, d_idx
+                                        ] += np.sum(arr_e[:nl_c], axis=(1, 2))
                         for i, spc in enumerate(nr_names_eff):
                             if spc in avail_e:
                                 arr_e = reader.read(spc, t, target_ts)
@@ -4688,6 +4823,12 @@ def preprocess_cmaq_netcdf_case(
                         ),
                         dtype=np.float64,
                     )
+                    if diag_layer_profiles is not None:
+                        biog_si = diag_src_idx["beis_biogenic"]
+                        for di, mi in diag_mech_pairs:
+                            diag_layer_profiles[t, biog_si, 0, di] += float(
+                                np.sum(biog_mol_s[..., mi])
+                            )
                     if use_soil_no:
                         assert (
                             soil_no_state is not None
@@ -4748,12 +4889,22 @@ def preprocess_cmaq_netcdf_case(
                                 if n_steps >= 2
                                 else target_ts
                             )
-                        biog_mol_s = biog_mol_s + no_empl_2d[..., None] * np.asarray(
+                        soil_no_mol_s = no_empl_2d[..., None] * np.asarray(
                             beis4_table.no_mlfac, dtype=np.float64
                         )
+                        if diag_layer_profiles is not None:
+                            soil_si = diag_src_idx["soil_no"]
+                            for di, mi in diag_mech_pairs:
+                                diag_layer_profiles[t, soil_si, 0, di] += float(
+                                    np.sum(soil_no_mol_s[..., mi])
+                                )
+                        biog_mol_s = biog_mol_s + soil_no_mol_s
                     emis_mol_s[0] += biog_mol_s
 
                 if use_pt3d:
+                    pt_diag_list: list[np.ndarray] | None = (
+                        [] if diag_layer_profiles is not None else None
+                    )
                     (
                         pt_gas,
                         pt_nr,
@@ -4792,7 +4943,16 @@ def preprocess_cmaq_netcdf_case(
                         ipvert=pt3d_ipvert,
                         emlays=pt3d_max_lays,
                         msfx2=msfx2_2d,
+                        diag_species_idx=diag_species_idx if pt_diag_list is not None else None,
+                        diag_n_species=diag_n_spc if pt_diag_list is not None else 0,
+                        diag_per_stream=pt_diag_list,
                     )
+                    if diag_layer_profiles is not None and pt_diag_list is not None:
+                        for si, s_prof in enumerate(pt_diag_list):
+                            nl_c = min(s_prof.shape[0], nz)
+                            diag_layer_profiles[
+                                t, diag_src_idx[diag_point_names[si]], :nl_c, :
+                            ] += s_prof[:nl_c]
                     if pt_lays > max_emis_lays:
                         pad_l = pt_lays - max_emis_lays
                         emis_mol_s = np.pad(emis_mol_s, ((0, pad_l), (0, 0), (0, 0), (0, 0)))
@@ -4896,6 +5056,10 @@ def preprocess_cmaq_netcdf_case(
                                 ((0, nz - emis_mol_s.shape[0]), (0, 0), (0, 0), (0, 0)),
                             )
                         emis_mol_s[:nz, :, :, no_spc_idx] += vdemis_lt
+                    if diag_layer_profiles is not None and "NO" in diag_species_idx:
+                        diag_layer_profiles[
+                            t, diag_src_idx["lightning"], :nz, diag_species_idx["NO"]
+                        ] += np.sum(vdemis_lt, axis=(1, 2))
 
                 # Inline CMAQ v6.0 marine DMS emissions (MGEMIS.F DIMETHYLSULFIDE) -> layer-0 gas DMS
                 if enable_mgemis and dms_spc_idx is not None and dms_ocean_2d is not None:
@@ -4927,6 +5091,10 @@ def preprocess_cmaq_netcdf_case(
                         dtype=np.float64,
                     )
                     emis_mol_s[0, :, :, dms_spc_idx] += vdemis_dms
+                    if diag_layer_profiles is not None and "DMS" in diag_species_idx:
+                        diag_layer_profiles[
+                            t, diag_src_idx["mgemis_dms"], 0, diag_species_idx["DMS"]
+                        ] += float(np.sum(vdemis_dms))
 
                 # Independently trim trailing all-zero upper layers for gas, NR, and aero
                 # (keeps aerosol emission arrays compact even when lightning reaches layer nz)
@@ -5012,6 +5180,18 @@ def preprocess_cmaq_netcdf_case(
                     aero_emis_state = add_seaspray_to_aero_emis(
                         aero_emis_state, ss_out, aero_table
                     )
+                    if diag_seaspray_mass_g_s is not None:
+                        ds0_ss = float(np.abs(x3face[1] - x3face[0]))
+                        v_phys_0 = (rhoj[0] * ds0_ss * _cell_area_m2(dx1, dx2)) / dens[0]
+                        diag_seaspray_mass_g_s[t] = float(
+                            np.sum(
+                                (
+                                    np.asarray(ss_out.eseas_j, dtype=np.float64)
+                                    + np.asarray(ss_out.eseas_k, dtype=np.float64)
+                                )
+                                * v_phys_0
+                            )
+                        )
 
                 # Offline CMAQ v6.0 windblown dust emissions (DUST_EMIS.F) -> layer-0 aero_emis
                 if enable_wbdust:
@@ -5198,6 +5378,18 @@ def preprocess_cmaq_netcdf_case(
                             else:
                                 emis_ppmv_s = emis_ppmv_s.copy()
                                 emis_ppmv_s[0] += hcho_gas_rate
+                        if diag_layer_profiles is not None:
+                            ds0_hc = float(np.abs(x3face[1] - x3face[0]))
+                            ppmv_to_mol_0 = (
+                                (rhoj[0] * ds0_hc * 1.0e3 / MWAIR_G_MOL)
+                                * _cell_area_m2(dx1, dx2)
+                                * 1.0e-6
+                            )
+                            hc_si = diag_src_idx["hcho_bidi"]
+                            for di, mi in diag_mech_pairs:
+                                diag_layer_profiles[t, hc_si, 0, di] += float(
+                                    np.sum(hcho_gas_rate[..., mi] * ppmv_to_mol_0)
+                                )
                         if use_nr and nr_emis_ppmv_s is not None and len(nr_names_eff) > 0:
                             hcho_nr_rate = np.asarray(hcho_nr_j, dtype=np.float64) * inv_zf0
                             if np.any(hcho_nr_rate != 0.0):
@@ -5535,6 +5727,36 @@ def preprocess_cmaq_netcdf_case(
                     else np.zeros((nz, ny, nx, n_hetero), dtype=np.float64)
                 )
 
+                if diag_total_applied_profiles is not None:
+                    ds_arr_diag = np.abs(np.diff(np.asarray(x3face, dtype=np.float64)))
+                    cell_area_diag = _cell_area_m2(dx1, dx2)
+                    if emis_ppmv_s.ndim == 3:
+                        ppmv_to_mol_0 = (
+                            (rhoj[0] * ds_arr_diag[0] * 1.0e3 / MWAIR_G_MOL)
+                            * cell_area_diag
+                            * 1.0e-6
+                        )
+                        for di, mi in diag_mech_pairs:
+                            diag_total_applied_profiles[t, 0, di] = float(
+                                np.sum(emis_ppmv_s[..., mi] * ppmv_to_mol_0)
+                            )
+                    else:
+                        nl_e = emis_ppmv_s.shape[0]
+                        ppmv_to_mol = (
+                            (
+                                rhoj[:nl_e]
+                                * ds_arr_diag[:nl_e, None, None]
+                                * 1.0e3
+                                / MWAIR_G_MOL
+                            )
+                            * cell_area_diag
+                            * 1.0e-6
+                        )
+                        for di, mi in diag_mech_pairs:
+                            diag_total_applied_profiles[t, :nl_e, di] = np.sum(
+                                emis_ppmv_s[..., mi] * ppmv_to_mol, axis=(1, 2)
+                            )
+
                 met_t = Met3D(
                     rhoj=jnp.asarray(rhoj, dtype=jnp.float64),
                     u=jnp.asarray(u, dtype=jnp.float64),
@@ -5628,6 +5850,33 @@ def preprocess_cmaq_netcdf_case(
                         jdate=int(soil_no_handoff_ts[0]),
                         jtime=int(soil_no_handoff_ts[1]),
                     )
+
+            if (
+                diag_out_path is not None
+                and diag_layer_profiles is not None
+                and diag_total_applied_profiles is not None
+                and diag_seaspray_mass_g_s is not None
+                and diag_hour_jdate is not None
+                and diag_hour_jtime is not None
+            ):
+                diag_out_path.parent.mkdir(parents=True, exist_ok=True)
+                diag_payload = {
+                    "species_names": np.asarray(diag_species, dtype=str),
+                    "source_names": np.asarray(diag_source_names, dtype=str),
+                    "hour_jdate": diag_hour_jdate,
+                    "hour_jtime": diag_hour_jtime,
+                    "domain_totals_mol_s": np.sum(diag_layer_profiles, axis=2),
+                    "layer_profiles_mol_s": diag_layer_profiles,
+                    "total_applied_domain_totals_mol_s": np.sum(
+                        diag_total_applied_profiles, axis=1
+                    ),
+                    "total_applied_layer_profiles_mol_s": diag_total_applied_profiles,
+                    "seaspray_mass_g_s": diag_seaspray_mass_g_s,
+                }
+                if compress:
+                    np.savez_compressed(diag_out_path, **diag_payload)
+                else:
+                    np.savez(diag_out_path, **diag_payload)
     finally:
         mf_m3d.close()
         mf_mdot.close()
