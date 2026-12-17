@@ -82,6 +82,7 @@ def _prepare_mini_12se1_bundle(tmp_path: Path) -> Path:
     cfg_path.write_text(
         json.dumps(
             {
+                **cli_test_mod.LEGACY_PRE_PHYSICS,
                 "input_dir": str(raw_dir),
                 "output_dir": str(bundle_dir),
                 "dates": "2022-07-01,2022-07-02",

@@ -1185,6 +1185,8 @@ def test_stage_bundle_roundtrip_and_cli_e2e(tmp_path):
                 "hours": 2,
                 "depv_scheme": "stage",
                 "online_aero_depv": True,
+                "abflux": False,  # synthetic fixture has no EPIC (E2C_*) inputs
+                "wbdust": False,  # nor WBDUST vegetation files
                 "disable_pt3d": True,
                 "disable_ltng": True,
             }

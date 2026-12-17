@@ -786,6 +786,7 @@ def test_ebi_guards_and_checkpoint_isolation(tmp_path: Path) -> None:
     prep_cfg.write_text(
         json.dumps(
             {
+                **cli_test.LEGACY_PRE_PHYSICS,
                 "input_dir": str(raw_dir),
                 "output_dir": str(bundle_dir),
                 "dates": "2022-07-01",
