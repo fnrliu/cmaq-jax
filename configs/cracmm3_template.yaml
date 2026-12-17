@@ -36,6 +36,7 @@ preprocess:
     soil_no: true
     pt3d: true
     ssemis: true
+    mgemis: false                    # CRACMM3 has no DMS; set true for CB6r5 / CRACMM3M
     ltng: true
     wbdust: true                     # Maps dust POA -> AROCN2OXY2 / AROCN2OXY8
     brown_veg: true

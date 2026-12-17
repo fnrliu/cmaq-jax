@@ -65,6 +65,7 @@ from .m3dry import (
     parse_nr_species_names,
     soil_wfc_from_sltyp,
 )
+from .mgemis import CMAQ_MIN_OCEAN_FRAC, compute_mgemis_dms
 from .phot import solar_geometry
 from .phot_data import DEFAULT_OMI_PATH, OMITable, interp_omi_o3_column, load_omi_table
 from .pt3d import compute_pt3d_lfrac_batch, map_stacks_to_grid
@@ -3636,6 +3637,7 @@ def preprocess_cmaq_netcdf_case(
     beis_soilout_path: str | Path | None = None,
     beis_new_start: bool | None = None,
     enable_ssemis: bool = False,
+    enable_mgemis: bool = False,
     enable_ltng: bool = False,
     ltng_data_path: str | Path | Sequence[str | Path] | None = None,
     ltng_parms_path: str | Path | None = None,
@@ -3688,6 +3690,11 @@ def preprocess_cmaq_netcdf_case(
       - ``enable_ssemis=True``: computes CMAQ v6.0 sea-spray aerosol emissions
         (``SSEMIS.F``) from ``OCEAN_1`` (``OPEN``/``SURF``) + surface met and
         adds layer-0 mass/number/dry-surface-area into ``aero_emis``.
+      - ``enable_mgemis=True``: computes CMAQ v6.0 marine DMS gas emissions
+        (``MGEMIS.F`` ``DIMETHYLSULFIDE`` block) from ``OCEAN_1``
+        (``OPEN``/``SURF``/``DMS``) + surface met (``TSEASFC``/``TEMPG``,
+        ``WSPD10``/``WIND10``, ``SEAICE``) + ``MSFX2`` and adds layer-0 molar
+        emissions into ``DMS`` in ``emis`` when ``DMS`` is in ``mech_species``.
       - ``enable_ltng=True``: computes CMAQ v6.0 3D lightning ``NO`` emissions
         (``LTNG_DEFN.F``) from hourly strike files (``WWLLNs``/``NLDN``) or
         parameterized ``RC`` + ``LTNG_AllParms`` and adds into 3D ``emis``.
@@ -3858,6 +3865,8 @@ def preprocess_cmaq_netcdf_case(
         raise ValueError("enable_ssemis=True requires `aero_table` to be provided.")
     if enable_ssemis and ocean_path is None:
         raise ValueError("enable_ssemis=True requires `ocean_path` (OCEAN_1).")
+    if enable_mgemis and ocean_path is None:
+        raise ValueError("enable_mgemis=True requires `ocean_path` (OCEAN_1).")
     if enable_wbdust and aero_table is None:
         raise ValueError("enable_wbdust=True requires `aero_table` to be provided.")
     if enable_wbdust and lufrac_cro_path is None:
@@ -4001,6 +4010,7 @@ def preprocess_cmaq_netcdf_case(
 
             open_2d = np.zeros((ny, nx), dtype=np.float64)
             surf_2d = np.zeros((ny, nx), dtype=np.float64)
+            dms_ocean_2d = None
             seawater_2d = None
             if ocean_path is not None:
                 with netCDF4.Dataset(ocean_path, "r") as ds_ocn:
@@ -4008,8 +4018,23 @@ def preprocess_cmaq_netcdf_case(
                         open_2d = _read_nc_var(ds_ocn, "OPEN", t_idx=0)[0]
                     if "SURF" in ds_ocn.variables:
                         surf_2d = _read_nc_var(ds_ocn, "SURF", t_idx=0)[0]
+                    if "DMS" in ds_ocn.variables:
+                        dms_ocean_2d = _read_nc_var(ds_ocn, "DMS", t_idx=0)[0]
                     if "OPEN" in ds_ocn.variables or "SURF" in ds_ocn.variables:
                         seawater_2d = np.clip(open_2d + surf_2d, 0.0, 1.0)
+
+            dms_spc_idx: int | None = None
+            for idx_s, s_name in enumerate(mech_species):
+                if s_name.upper() == "DMS":
+                    dms_spc_idx = idx_s
+                    break
+            if enable_mgemis and dms_spc_idx is not None and dms_ocean_2d is None:
+                warnings.warn(
+                    f"enable_mgemis=True but OCEAN file {ocean_path} has no 'DMS' variable; "
+                    "skipping marine DMS emissions.",
+                    UserWarning,
+                    stacklevel=2,
+                )
 
             ltng_ocnmask_2d = ltng_iccg_sum_2d = ltng_iccg_win_2d = None
             ltng_slope_2d = ltng_intercept_2d = ltng_slope_lg_2d = ltng_intercept_lg_2d = None
@@ -4456,6 +4481,7 @@ def preprocess_cmaq_netcdf_case(
                     or enable_beis4
                     or use_pt3d
                     or enable_ssemis
+                    or enable_mgemis
                     or enable_ltng
                 )
                 if need_sfc_met:
@@ -4867,6 +4893,37 @@ def preprocess_cmaq_netcdf_case(
                                 ((0, nz - emis_mol_s.shape[0]), (0, 0), (0, 0), (0, 0)),
                             )
                         emis_mol_s[:nz, :, :, no_spc_idx] += vdemis_lt
+
+                # Inline CMAQ v6.0 marine DMS emissions (MGEMIS.F DIMETHYLSULFIDE) -> layer-0 gas DMS
+                if enable_mgemis and dms_spc_idx is not None and dms_ocean_2d is not None:
+                    if "WSPD10" in mf_m2d.variables:
+                        w10_mg = mf_m2d.read("WSPD10", t, target_ts)[0]
+                    elif "WIND10" in mf_m2d.variables:
+                        w10_mg = mf_m2d.read("WIND10", t, target_ts)[0]
+                    else:
+                        w10_mg = np.zeros((ny, nx), dtype=np.float64)
+                    tseasfc_mg = (
+                        mf_m2d.read("TSEASFC", t, target_ts)[0]
+                        if "TSEASFC" in mf_m2d.variables
+                        else tempg_2d
+                    )
+                    # CMAQ centralized_io_module.F L6176-6177 zeroes OPEN/SURF < 0.001
+                    open_mg = np.where(open_2d < CMAQ_MIN_OCEAN_FRAC, 0.0, open_2d)
+                    surf_mg = np.where(surf_2d < CMAQ_MIN_OCEAN_FRAC, 0.0, surf_2d)
+                    vdemis_dms = np.asarray(
+                        compute_mgemis_dms(
+                            ofrac=open_mg,
+                            sfrac=surf_mg,
+                            dms_l=dms_ocean_2d,
+                            tseasfc=tseasfc_mg,
+                            wspd10=w10_mg,
+                            seaice=seaice_2d,
+                            cell_area_m2=_cell_area_m2(dx1, dx2),
+                            msfx2=msfx2_2d if msfx2_2d is not None else 1.0,
+                        ),
+                        dtype=np.float64,
+                    )
+                    emis_mol_s[0, :, :, dms_spc_idx] += vdemis_dms
 
                 # Independently trim trailing all-zero upper layers for gas, NR, and aero
                 # (keeps aerosol emission arrays compact even when lightning reaches layer nz)

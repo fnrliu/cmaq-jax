@@ -36,6 +36,7 @@ _SECTION_KEY_ALIASES: dict[str, dict[str, tuple[str, bool]]] = {
         "soil_no": ("disable_soil_no", True),
         "pt3d": ("disable_pt3d", True),
         "ssemis": ("disable_ssemis", True),
+        "mgemis": ("disable_mgemis", True),
         "ltng": ("disable_ltng", True),
         "wbdust": ("enable_wbdust", False),
         "brown_veg": ("disable_brown_veg", True),
