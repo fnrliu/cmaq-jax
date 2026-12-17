@@ -1,6 +1,11 @@
 """Species-by-species audit: every EPA CCTM_CGRID variable vs cmaq-jax restart_hour_HHHH.npz (column burden and surface).
 
-Usage: python tools/parity/cgrid_audit.py REF_DIR RUN_DIR BUNDLE_DIR [tol=0.10]
+Usage: python tools/parity/cgrid_audit.py REF_DIR RUN_DIR BUNDLE_DIR [tol=0.10] [PROFILE_VARS]
+
+PROFILE_VARS (optional, comma-separated, e.g. NUMATKN,NUMACC,SRFATKN,SRFACC): also print, for each listed
+variable, the cmaq-jax/EPA ratio by layer band, split into cells within EDGE=8 cells of the lateral
+boundary vs the interior. A bias that grows with height and is strongest at the edges points at boundary
+inflow or transport; one that is uniform points at in-domain processes.
 """
 import sys, glob, re, numpy as np
 from pathlib import Path
@@ -10,6 +15,9 @@ from cmaq_jax.box import CB6r5Model
 from cmaq_jax.aero import build_aero_mech_map
 ref_dir, run_dir, bundle = (Path(a) for a in sys.argv[1:4])
 TOL = float(sys.argv[4]) if len(sys.argv) > 4 else 0.10
+PROFILE = [v for v in (sys.argv[5].split(',') if len(sys.argv) > 5 else []) if v]
+EDGE = 8
+prof = {}          # name -> {hour: (epa_3d, jax_3d)}
 mech = CB6r5Model.from_mechanism('cb6r5_ae7_aq').mech; gas = list(mech.species)
 amap = build_aero_mech_map(mech, mech_name='cb6r5_ae7_aq'); aer = list(amap.aero_table.species); nr = list(amap.nr_names)
 MODES = 'IJK'
@@ -35,6 +43,7 @@ for c in cg_files:
         if j is None: missing_in_jax.add(v); continue
         ce, cj = (e * w).sum(), (j * w).sum()
         se, sj = e[0].mean(), j[0].mean()
+        if v in PROFILE: prof.setdefault(v, {})[h] = (e, np.asarray(j, float))
         res.setdefault(v, {})[h] = (cj / ce if ce != 0 else np.nan, sj / se if se != 0 else np.nan, se, unit)
 hours = sorted({h for d in res.values() for h in d})
 def dev(d): return max(abs(np.log(max(d[h][0], 1e-30))) for h in d if np.isfinite(d[h][0]))
@@ -52,3 +61,22 @@ if missing_in_jax:
     print('\nCGRID variables with no cmaq-jax counterpart:', sorted(missing_in_jax))
 ok = [k for k in res if k not in dict(flag)]
 print(f'\nwithin {100 * TOL:.0f}% at both hours: {len(ok)} variables')
+
+if PROFILE:
+    bands = [(0, 1), (1, 5), (5, 10), (10, 15), (15, 20), (20, 25), (25, 30), (30, 99)]
+    print(f'\n--- profiles: cmaq-jax/EPA ratio of layer-band means, edge (<{EDGE} cells from boundary) vs interior ---')
+    for v in PROFILE:
+        if v not in prof:
+            print(f'{v}: not found'); continue
+        for h in sorted(prof[v]):
+            e, j = prof[v][h]
+            ny, nx = e.shape[1:]
+            yy, xx = np.meshgrid(np.arange(ny), np.arange(nx), indexing='ij')
+            edge = (np.minimum(np.minimum(yy, ny - 1 - yy), np.minimum(xx, nx - 1 - xx)) < EDGE)
+            row = []
+            for a, b in bands:
+                b = min(b, e.shape[0])
+                if a >= b: continue
+                re_, ri = [j[a:b][:, m].mean() / e[a:b][:, m].mean() if e[a:b][:, m].mean() != 0 else np.nan for m in (edge, ~edge)]
+                row.append(f'L{a + 1}-{b}: {re_:5.2f}/{ri:5.2f}')
+            print(f'{v:8s} h{h:<3d} (edge/interior)  ' + '  '.join(row))
