@@ -1239,3 +1239,110 @@ def test_boundary_tie_subgradients(aero_table: AeroTable, soa_table: SoaTable):
     )
     assert np.isfinite(g_k_rh) and g_k_rh == 0.0
 
+
+def test_kappa_poa_om_oc_clamp_safety_net(
+    aero_table: AeroTable,
+    soa_table: SoaTable,
+):
+    """Verify POA OM/OC clamp to [1, 11/3] in AORGH2O matches physical POA and bounds degenerate ratios.
+
+    Tests:
+      1. Bit-identical to unclamped `0.11 * (APOC + APNCOM) / APOC - 0.10` across physical
+         POA ratios `OM/OC in [1, 11/3]`.
+      2. Degenerate lopsided POA (`APOCJ = CONMIN` or `0.0` with nonzero `APNCOMJ`) clamps
+         `OM/OC` to `11/3` (`kappa_poa = 0.11 * 11/3 - 0.10`), preventing astronomical AORGH2O.
+      3. Zero POA (`APOCJ = APNCOMJ = 0`) contributes zero kappa (`AORGH2O = CONMIN`).
+      4. 1st- and 2nd-order AD (`grad` and `jvp(grad)`) are finite and NaN-free across
+         normal, boundary (`OM/OC = 1` and `11/3`), and extreme saturated (`APOCJ = 1e-30`,
+         `1e-200`, `0.0`) inputs.
+    """
+    from cmaq_jax.soa import POA_OM_OC_MAX, POA_OM_OC_MIN, calc_activity_water
+
+    i_apoc = aero_table.apoc_idx
+    i_apncom = aero_table.apncom_idx
+    i_oh2o = aero_table.aorgh2o_idx
+    z_oa = jnp.zeros((soa_table.n_oa,), dtype=jnp.float64)
+    temp, pres, rh, dt = 295.0, 101325.0, 0.90, 300.0
+
+    def _ref_aorgh2o(st: AeroState, kappa_poa_val: float) -> float:
+        m_j = np.asarray(st.mass[:, IACC], dtype=np.float64)
+        j_mask = (~np.asarray(aero_table.is_tracer)) & np.asarray(aero_table.mode_present[:, IACC])
+        vf = np.asarray(aero_table.vol_factor, dtype=np.float64)
+        m_j = m_j.copy()
+        m_j[i_oh2o] = CONMIN
+        totvol = float(np.sum(np.where(j_mask, m_j * vf, 0.0)))
+        vol_poa = float(m_j[i_apncom] * vf[i_apncom] + m_j[i_apoc] * vf[i_apoc])
+        kappa_vorg = kappa_poa_val * vol_poa
+        diam = float(np.exp((1.0 / 3.0) * (np.log(6.0 * totvol) - np.log(np.pi * float(st.num[IACC])))))
+        aw = float(calc_activity_water(jnp.asarray(min(rh, 0.95)), jnp.asarray(temp), jnp.asarray(diam)))
+        return float(aero_table.density[i_oh2o]) * (aw / (1.0 - aw)) * kappa_vorg * 1.0e9
+
+    # 1. Physical POA (OM/OC in [1, 11/3]): exact agreement with unclamped ORG_DEFN.F formula
+    for om_oc_target in (1.0, 1.4, 2.2, POA_OM_OC_MAX):
+        apoc_val = 0.5
+        apncom_val = apoc_val * (om_oc_target - 1.0)
+        st = AeroState.from_modal_params(
+            aero_table,
+            {"ASO4J": 2.0, "APOCJ": apoc_val, "APNCOMJ": apncom_val},
+            floor=0.0,
+        )
+        res = soa_step(aero_table, soa_table, st, z_oa, z_oa, temp, pres, rh, dt, minchk=False)
+        expected = _ref_aorgh2o(st, 0.11 * om_oc_target - 0.10)
+        np.testing.assert_allclose(
+            float(res.aero.mass[i_oh2o, IACC]), expected, rtol=1e-12, atol=1e-15
+        )
+
+    # 2. Lopsided/floored APOC with nonzero APNCOM: clamped to OM/OC = 11/3 (never blows up)
+    kappa_max = 0.11 * POA_OM_OC_MAX - 0.10
+    for apoc_val, apncom_val, minchk in [
+        (CONMIN, 0.00267, True),
+        (CONMIN, 0.5, True),
+        (0.0, 0.01, False),
+        (1.0e-200, 0.05, False),
+    ]:
+        st = AeroState.from_modal_params(
+            aero_table,
+            {"ASO4J": 0.387, "APOCJ": apoc_val, "APNCOMJ": apncom_val},
+            floor=CONMIN if minchk else 0.0,
+        )
+        res = soa_step(aero_table, soa_table, st, z_oa, z_oa, temp, pres, rh, dt, minchk=minchk)
+        got = float(res.aero.mass[i_oh2o, IACC])
+        expected = _ref_aorgh2o(st, kappa_max)
+        assert got < 10.0, f"AORGH2O blew up to {got} for APOC={apoc_val}, APNCOM={apncom_val}"
+        np.testing.assert_allclose(got, expected, rtol=1e-12, atol=1e-15)
+
+    # 3. Zero POA -> zero POA kappa -> AORGH2O stays at CONMIN
+    st_zero = AeroState.from_modal_params(aero_table, {"ASO4J": 2.0}, floor=0.0)
+    res_zero = soa_step(aero_table, soa_table, st_zero, z_oa, z_oa, temp, pres, rh, dt, minchk=False)
+    assert float(res_zero.aero.mass[i_oh2o, IACC]) == pytest.approx(CONMIN, rel=1e-12)
+
+    # 4. 1st- and 2nd-order AD (grad and HVP) finite & NaN-free across all regimes
+    base_st = AeroState.from_modal_params(
+        aero_table, {"ASO4J": 1.0, "APOCJ": 0.5, "APNCOMJ": 0.3}, floor=0.0
+    )
+
+    def _aorgh2o_of_poa(apoc_in, apncom_in):
+        m = base_st.mass.at[i_apoc, IACC].set(apoc_in).at[i_apncom, IACC].set(apncom_in)
+        st = AeroState(mass=m, num=base_st.num, srf=base_st.srf)
+        return soa_step(
+            aero_table, soa_table, st, z_oa, z_oa, temp, pres, rh, dt, minchk=False
+        ).aero.mass[i_oh2o, IACC]
+
+    grad_fn = jax.grad(_aorgh2o_of_poa, argnums=(0, 1))
+    ad_points = [
+        (0.5, 0.3),                            # normal OM/OC = 1.6
+        (0.5, 0.0),                            # lower boundary OM/OC = 1.0
+        (0.5, 0.5 * (POA_OM_OC_MAX - 1.0)),    # upper boundary OM/OC = 11/3
+        (CONMIN, 0.01),                        # CONMIN-floored APOC
+        (1.0e-200, 0.01),                      # deep sub-float64-square APOC
+        (0.0, 0.01),                           # exact zero APOC
+        (0.0, 0.0),                            # zero POA
+    ]
+    for apoc_v, apncom_v in ad_points:
+        p = (jnp.asarray(apoc_v, dtype=jnp.float64), jnp.asarray(apncom_v, dtype=jnp.float64))
+        t = (jnp.asarray(1.0, dtype=jnp.float64), jnp.asarray(1.0, dtype=jnp.float64))
+        g, hvp = jax.jvp(grad_fn, p, t)
+        assert all(np.isfinite(float(x)) for x in g), f"Non-finite grad at {(apoc_v, apncom_v)}: {g}"
+        assert all(np.isfinite(float(x)) for x in hvp), f"Non-finite HVP at {(apoc_v, apncom_v)}: {hvp}"
+
+
