@@ -16,12 +16,17 @@ keys raise a descriptive ``ValueError`` immediately.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from .sanity import SanityConfig
+
 KNOWN_SECTIONS: tuple[str, ...] = ("preprocess", "run", "evaluate", "verify")
 _SHARED_KEYS: tuple[str, ...] = ("shared", "common")
+# Structured nested YAML blocks preserved as mappings (not flattened into top-level keys)
+_NESTED_STRUCTURED_KEYS: frozenset[str] = frozenset({"sanity"})
 
 # Section-scoped positive/legacy YAML key aliases:
 #   alias_key -> (canonical_dest, invert_bool)
@@ -242,7 +247,11 @@ def _flatten_mapping(mapping: Mapping[str, Any], *, context: str) -> dict[str, A
     flat: dict[str, Any] = {}
     for raw_key, val in mapping.items():
         key = str(raw_key).strip().replace("-", "_")
-        if isinstance(val, Mapping):
+        if key in _NESTED_STRUCTURED_KEYS:
+            if key in flat:
+                raise ValueError(f"Duplicate config key {key!r} encountered under {context}.")
+            flat[key] = dict(val) if isinstance(val, Mapping) else val
+        elif isinstance(val, Mapping):
             sub = _flatten_mapping(val, context=f"{context}.{key}")
             for sk, sv in sub.items():
                 if sk in flat:
@@ -255,6 +264,38 @@ def _flatten_mapping(mapping: Mapping[str, Any], *, context: str) -> dict[str, A
                 raise ValueError(f"Duplicate config key {key!r} encountered under {context}.")
             flat[key] = val
     return flat
+
+
+def _extract_run_sanity_config(
+    shared_flat: dict[str, Any],
+    sec_flat: dict[str, Any],
+    *,
+    section: str,
+) -> SanityConfig | None:
+    """Pop and validate YAML-only ``sanity:`` block for ``section == 'run'``."""
+    if section != "run":
+        return None
+    has_shared = "sanity" in shared_flat
+    has_sec = "sanity" in sec_flat
+    shared_val = shared_flat.pop("sanity", None) if has_shared else None
+    sec_val = sec_flat.pop("sanity", None) if has_sec else None
+    if has_shared and shared_val is not None and not isinstance(shared_val, Mapping):
+        raise ValueError(
+            f"Config block 'sanity' must be a mapping, got {type(shared_val).__name__}."
+        )
+    if has_sec and sec_val is not None and not isinstance(sec_val, Mapping):
+        raise ValueError(
+            f"Config block 'sanity' must be a mapping, got {type(sec_val).__name__}."
+        )
+    if shared_val is not None and sec_val is not None:
+        merged = dict(shared_val)
+        merged.update(sec_val)
+        return SanityConfig.from_mapping(merged)
+    if sec_val is not None:
+        return SanityConfig.from_mapping(sec_val)
+    if shared_val is not None:
+        return SanityConfig.from_mapping(shared_val)
+    return SanityConfig()
 
 
 def extract_section_config(raw: Mapping[str, Any], section: str) -> dict[str, Any]:
@@ -396,16 +437,22 @@ def parse_args_with_config(
     pre.add_argument("--config", type=Path, default=None)
     known, _ = pre.parse_known_args(argv)
 
+    sanity_cfg: SanityConfig | None = SanityConfig() if section == "run" else None
+
     if known.config is not None:
         raw = load_config_file(known.config)
         actions_by_dest: dict[str, argparse.Action] = {
             a.dest: a for a in parser._actions if a.dest not in ("help", "config")
         }
 
+        shared_extracted = _extract_shared_config(raw)
+        sec_extracted = extract_section_config(raw, section)
+        sanity_cfg = _extract_run_sanity_config(shared_extracted, sec_extracted, section=section)
+
         # Apply matching shared keys first (non-matching shared keys are ignored so
         # one unified config can share paths like bundle_dir/cache_dir across stages)
         shared_raw = _resolve_section_aliases(
-            _extract_shared_config(raw),
+            shared_extracted,
             section=section,
             actions_by_dest=actions_by_dest,
             strict=False,
@@ -417,7 +464,7 @@ def parse_args_with_config(
 
         # Apply section-specific keys with strict validation against parser flags
         sec_raw = _resolve_section_aliases(
-            extract_section_config(raw, section),
+            sec_extracted,
             section=section,
             actions_by_dest=actions_by_dest,
             strict=True,
@@ -434,6 +481,8 @@ def parse_args_with_config(
         parser.set_defaults(**coerced_defaults)
 
     args = parser.parse_args(argv)
+    if sanity_cfg is not None:
+        args.sanity = sanity_cfg
 
     missing = [f for f in required_fields if getattr(args, f, None) is None]
     if missing:
@@ -497,9 +546,15 @@ def load_config_namespace(
     }
     values["config"] = cfg_path
 
+    shared_extracted = _extract_shared_config(raw)
+    sec_extracted = extract_section_config(raw, section)
+    sanity_cfg = _extract_run_sanity_config(shared_extracted, sec_extracted, section=section)
+    if sanity_cfg is not None:
+        values["sanity"] = sanity_cfg
+
     # Apply matching shared keys first (for unified multi-stage configs)
     shared_raw = _resolve_section_aliases(
-        _extract_shared_config(raw),
+        shared_extracted,
         section=section,
         actions_by_dest=actions_by_dest,
         strict=False,
@@ -510,7 +565,7 @@ def load_config_namespace(
 
     # Apply section-specific keys with strict validation
     sec_raw = _resolve_section_aliases(
-        extract_section_config(raw, section),
+        sec_extracted,
         section=section,
         actions_by_dest=actions_by_dest,
         strict=True,
@@ -577,9 +632,11 @@ def parse_yaml_only_config(
 
 
 def _json_safe(obj: Any) -> Any:
-    """Convert Path / numpy scalars / tuples to JSON-serializable primitives."""
+    """Convert Path / dataclasses / numpy scalars / tuples to JSON-serializable primitives."""
     if isinstance(obj, Path):
         return str(obj)
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return _json_safe(dataclasses.asdict(obj))
     if isinstance(obj, dict):
         return {str(k): _json_safe(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):

@@ -71,6 +71,26 @@ advanced:
   grav_setl_max_substeps: 11
   isorropia_sulfate_poor: cmaq     # cmaq (default: CALCO7 isofwd.f:7285-7520) | exact (simultaneous O7 equilibrium; CALCM8 stays on)
 
+  # Runtime sanity checks (enabled by default, warning-only, never stops the run;
+  # disabled in sensitivity modes). Defaults are ~10x the maximum observed in EPA's
+  # CMAQ v6.0 12SE1 2-day benchmark (s3://cmas-cmaq/CMAQv6.0_2022_12SE1_Benchmark_2day/,
+  # output_CCTM_v6_gcc_Bench_2022_12SE1_cb6r5_ae7_aq CGRID/ACONC/ELMO1 + ICON + METCRO3D).
+  sanity:
+    enabled: true                  # Cheap stop_gradient reductions inside jitted hour step
+    max_aerosol_water_ugm3: 6.0e3  # AH2O + AORGH2O [ug/m3]; ~10x EPA 12SE1 CGRID max 583.4 ug/m3 (lay 7, 20220701)
+    max_j_m2: 1.5e-3               # J-mode wet M2 [m2/m3]; ~10x EPA 12SE1 ELMO1 WET_M2_ACC max 1.41e-4 m2/m3
+    max_khetero_n2o5: 5.0e-1       # HETERO_N2O5* [min^-1]; ~10x EPA 12SE1 CGRID+METCRO3D max 4.39e-2 (HETERO_N2O5IJ)
+    max_khetero_so2: 1.5e3         # Bimolecular HETERO_SO2H/O/M/P/N [ppm^-1 min^-1]; ~10x EPA 12SE1 max 1.53e2 (HETERO_SO2N)
+    max_khetero_so2_tmi: 2.0e12    # Termolecular HETERO_SO2T [ppm^-2 min^-1]; ~10x EPA 12SE1 CGRID max 2.13e11
+    max_khetero_other: 3.5e8       # Other kinetic KHETERO rates; ~10x EPA 12SE1 ICON/CGRID max 3.47e7 (HETERO_HMSL1)
+    max_khetero_branching: 2.0e19  # Instantaneous AQUEOUS_FREQUENCY branching (H2NO3P*, IEPOXOS, TETROL); ~10x max 1.70e18
+    max_numacc: 3.0e11             # Accumulation-mode number NUMACC [#/m3]; ~10x EPA 12SE1 CGRID max 2.80e10 #/m3
+    max_numatkn: 8.0e11            # Aitken-mode number NUMATKN [#/m3]; ~10x EPA 12SE1 CGRID max 7.92e10 #/m3
+    max_neg_gas_ppm: 1.0e-12       # Max negative gas+NR after transport [ppmV]; EPA 12SE1 CGRID min=0 (above fp64 roundoff)
+    max_neg_aero_mass_ugm3: 1.0e-9 # Max negative aerosol mass after transport [ug/m3]; EPA 12SE1 CGRID min=0
+    max_neg_aero_num_m3: 1.0e-3    # Max negative aerosol number after transport [#/m3]; EPA 12SE1 CGRID min=0.11 (above fp64 roundoff)
+    max_ebi_halvings: 5            # EBI max_nbkups (reused); 0 in 240-cell parity benchmark & 0 fatal in CTM_LOG_000
+
 # Guardrails & diagnostics
 guardrails:
   fail_on_ros3_unfinished: false      # true = abort if any cell exhausts ros3_max_steps (always reported in run_summary.json)

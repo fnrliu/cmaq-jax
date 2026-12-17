@@ -793,7 +793,8 @@ def compute_khetero_3d(
     chunk_z: int | None = None,
     checkpoint_chunks: bool = False,
     minchk: bool = True,
-) -> jax.Array:
+    return_wet_m2: bool = False,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Compute 3D CMAQ heterogeneous reaction rates ``KHETERO`` for gas-phase ``CHEM``.
 
     Ports the ``HETCHEM_RATES`` call in CMAQ ``rbdriver.F`` L410: extracts gas-phase
@@ -856,6 +857,35 @@ def compute_khetero_3d(
         n_cells = int(math.prod(b_shape))
         st_flat = jax.tree_util.tree_map(lambda a: a.reshape((n_cells,) + a.shape[len(b_shape):]), st_b)
         g_flat = jax.tree_util.tree_map(lambda a: a.reshape((n_cells,)), g_b)
+        if return_wet_m2:
+            def _het_and_m2(st_c, t_c, p_c, w_c, d_c, g_c, j_c, s_c):
+                h_c, p_out = calc_hetchem_rates(
+                    aero_map.aero_table,
+                    st_c,
+                    t_c,
+                    p_c,
+                    w_c,
+                    het_names=aero_map.het_names,
+                    airdens=d_c,
+                    gas_conc=g_c,
+                    j_hno3=j_c,
+                    lsunlight=s_c,
+                    minchk=minchk,
+                    return_params=True,
+                )
+                return h_c, jax.lax.stop_gradient(p_out.m2[IACC])
+
+            het_flat, m2_j_flat = jax.vmap(_het_and_m2)(
+                st_flat,
+                t_b.reshape((n_cells,)),
+                p_b.reshape((n_cells,)),
+                w_b.reshape((n_cells,)),
+                d_b.reshape((n_cells,)),
+                g_flat,
+                j_b.reshape((n_cells,)),
+                sun_b.reshape((n_cells,)),
+            )
+            return het_flat.reshape(b_shape + (len(aero_map.het_names),)), m2_j_flat.reshape(b_shape)
         het_flat = jax.vmap(
             lambda st_c, t_c, p_c, w_c, d_c, g_c, j_c, s_c: calc_hetchem_rates(
                 aero_map.aero_table,
@@ -1038,7 +1068,8 @@ def aero_3d_step(
     minchk: bool = True,
     isorropia_compat: IsorropiaCompat | bool = IsorropiaCompat(),
     volinorg_stop_grad_coarse_rev: bool = False,
-) -> tuple[jax.Array, jax.Array | None, AeroState]:
+    return_wet_m2: bool = False,
+) -> tuple[jax.Array, jax.Array | None, AeroState] | tuple[jax.Array, jax.Array | None, AeroState, jax.Array]:
     """Advance full 3D CMAQ v6.0 ``AERO_DRIVER`` over a ``(nz, ny, nx)`` domain.
 
     Performs CMAQ ``aero_driver.F`` lines 330-420 across all grid cells:
@@ -1250,6 +1281,8 @@ def aero_3d_step(
                     _clip_nonneg(og_ppm_out[..., og_nr_oa_idx])
                 )
 
+        if return_wet_m2:
+            return c_out, nr_out, res.aero, jax.lax.stop_gradient(res.modal_wet.m2[..., IACC])
         return c_out, nr_out, res.aero
 
     return _apply_chunked_z(
