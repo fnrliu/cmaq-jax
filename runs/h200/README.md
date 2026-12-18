@@ -7,7 +7,7 @@ This folder runs every simulation needed for the cmaq-jax papers on **one** NVID
 - One H200 GPU node with an NVIDIA driver, plus Python 3.11 or newer. The pip-installed JAX ships its own CUDA, so no CUDA module is needed.
 - About **300 GB of free disk** for outputs. The adjoint and HVP runs write a 3.4 GB state checkpoint for every model hour (about 80 GB for the 23-h adjoint alone), so use scratch if you have it.
 - About **128 GB of RAM** on the node.
-- The preprocessed **12SE1 bundle** (about 12 GB): the folder `bundle_12se1_48h_v2` with `grid.npz`, `init_state.npz`, `beis_soilout.npz` and `hourly/`. Jiachen shares it as a Google Drive folder. Use this v2 bundle, not an older one: it includes the marine DMS emissions and the formaldehyde surface exchange, and `BUNDLE_MANIFEST.txt` inside it records how it was made.
+- The preprocessed **12SE1 bundle** (about 12 GB): the folder `bundle_12se1_48h_v3` with `grid.npz`, `init_state.npz`, `beis_soilout.npz` and `hourly/`. Jiachen shares it as a Google Drive folder. Use this v3 bundle, not an older one: besides the marine DMS emissions and the formaldehyde surface exchange, it lets the model compute biogenic emissions and gas dry-deposition velocities every 5-minute step, as CMAQ does. `BUNDLE_MANIFEST.txt` inside it records how it was made.
 - The **EPA CMAQ v6.0 12SE1 reference output**: the folder with `CCTM_ACONC_*.nc`, `CCTM_DRYDEP_*.nc`, `CCTM_WETDEP1_*.nc`, `CCTM_CGRID_*.nc` and the ELMO files. It is public on the CMAS AWS bucket and needs no account:
 
   ```bash
@@ -28,24 +28,30 @@ nano runs/h200/paths.env                 # set BUNDLE_DIR, REF_DIR, OUT_ROOT
 bash runs/h200/setup.sh                  # on a GPU node: installs, checks GPU and inputs
 ```
 
-Then submit **step 0 first** (the smoke test, about 40 minutes on an A100, most of it compiling the adjoint). Use whichever scheduler your cluster has:
+The runs go in two rounds, so that the forward results can be checked before the long sensitivity runs:
+
+**Round 1: steps 0, 1 and 2** (about 2 hours on an A100). Submit step 0 first (the smoke test, about 40 minutes, most of it compiling the adjoint), then steps 1 and 2 if it finishes cleanly. Use whichever scheduler your cluster has:
 
 ```bash
 sbatch runs/h200/submit_slurm.sh 0       # Slurm
 qsub -v STEPS="0" runs/h200/submit_pbs.sh    # PBS / Torque
+
+sbatch runs/h200/submit_slurm.sh 1 2     # then steps 1 and 2 (step 0 is skipped, already done)
+qsub -v STEPS="1 2" runs/h200/submit_pbs.sh
 ```
 
-If step 0 finishes cleanly, submit the rest:
-
-```bash
-sbatch runs/h200/submit_slurm.sh         # Slurm: steps 0-5 and 7 (step 0 is skipped, already done)
-qsub runs/h200/submit_pbs.sh             # PBS
-```
-
-When it finishes, send back the results tarball:
+Then pack the results and send the tarball to Jiachen:
 
 ```bash
 bash runs/h200/collect.sh                # -> $OUT_ROOT/cmaq_jax_h200_results_<date>.tar.gz
+```
+
+**Round 2: steps 3, 4, 5 and 7**, once Jiachen has checked round 1 and says go:
+
+```bash
+sbatch runs/h200/submit_slurm.sh 3 4 5 7     # Slurm
+qsub -v STEPS="3 4 5 7" runs/h200/submit_pbs.sh
+bash runs/h200/collect.sh                    # then send this tarball too
 ```
 
 Before the first submission, open `submit_slurm.sh` or `submit_pbs.sh` and fill in your partition/queue and account lines (marked `CHANGE_ME`). Submit from the repository root.
@@ -65,7 +71,7 @@ Before the first submission, open `submit_slurm.sh` or `submit_pbs.sh` and fill 
 
 Steps 4, 5, 6 and 7 need step 2 to have finished. Step 6 isn't part of the default run; ask for it with `run_all.sh 6`. Step 7 must not share the GPU with another job, or its timings are meaningless.
 
-Run times measured on one A100 80 GB (Colab), with the H200 expected to be roughly 2.5–3.5× faster:
+Run times measured on one A100 80 GB (Colab), with the H200 expected to be roughly 2.5–3.5× faster. They were measured before the latest physics updates (aerosol optics in photolysis, per-step biogenic emissions and deposition), which add some cost per hour, so treat them as rough guides:
 
 | Part | A100 80 GB, measured | Notes |
 | :--- | :--- | :--- |
@@ -103,10 +109,28 @@ For example, `sbatch runs/h200/submit_slurm.sh 1`, `… 2` and `… 3` together,
 | `submit_slurm.sh`, `submit_pbs.sh` | Batch wrappers around `run_all.sh` |
 | `collect.sh` | Packs summaries, evaluation tables and plots, sensitivity arrays and logs (no hourly fields or checkpoints) |
 | `configs/*.yaml` | One config per run. `run_all.sh` fills in your paths and checks every key before anything starts |
-| `tools/` | Config rendering, the CMAQ sync-step check, and the small cross-check and comparison scripts |
+| `tools/` | Config rendering, the CMAQ sync-step check, the small cross-check and comparison scripts, and `compare_bundles.py` (optional bundle rebuild check, below) |
 
-`setup.sh` checks that the bundle is the v2 one (its `BUNDLE_MANIFEST.txt` must say `Marine DMS (MGEMIS) : True`) and that the EPA folder has the `CCTM_CGRID` files the 3D audits need. It records the CPU, memory and job id in `logs/setup_report.txt`, and the exact package versions (`pip freeze`), `nvidia-smi` and JAX's environment in `logs/env_freeze.txt`.
+`setup.sh` checks that the bundle is the v3 one (its `BUNDLE_MANIFEST.txt` must say `Marine DMS (MGEMIS) : True` and `Per-step BEIS4/STAGE : beis4_per_step=True, stage_gas_per_step=True`) and that the EPA folder has the `CCTM_CGRID` files the 3D audits need. It records the CPU, memory and job id in `logs/setup_report.txt`, and the exact package versions (`pip freeze`), `nvidia-smi` and JAX's environment in `logs/env_freeze.txt`.
 
 `setup.sh` also prints the synchronization step CMAQ would have chosen for each hour, recomputed from the bundle's winds with CMAQ's own rule (the EPA reference has no CMAQ logs). It should say 300 s for all hours, which is the fixed step cmaq-jax uses.
 
 Each run directory also gets `resolved_config.json` and `run_summary.json`. These record the git commit, the GPU, the chunk sizes picked, solver diagnostics and peak memory, so the results can be reproduced. The brute-force sweeps (steps 3 and 4) size their chunks from the GPU's memory like the forward runs and record any ROS3 cells that ran out of steps in `sweep_results.json`.
+
+## Optional: rebuild the bundle yourself
+
+Not needed for the runs above. If you have time after round 1, rebuilding the bundle from the public EPA inputs and comparing it with the shared one is an independent check that the preprocessing is reproducible. It needs about 25 GB for the raw inputs and 12 GB for the bundle, and takes about 15 minutes after the download.
+
+```bash
+RAW=/path/to/scratch/raw       # any scratch folder
+for p in met/mcipv5.3.3 emis/cb6r5_ae7_aq icbc/cb6r5_ae7_aq surface lightning epic; do
+  aws s3 sync --no-sign-request s3://cmas-cmaq/CMAQv6.0_2022_12SE1_Benchmark_2day/$p \
+    "$RAW/CMAQv6.0_2022_12SE1_Benchmark_2day/$p"
+done
+cp configs/preprocess_12se1.yaml /path/to/scratch/preprocess_rebuild.yaml
+#   edit it: input_dir: $RAW/CMAQv6.0_2022_12SE1_Benchmark_2day   output_dir: /path/to/scratch/bundle_rebuild
+python scripts/preprocess_cmaq.py /path/to/scratch/preprocess_rebuild.yaml
+python runs/h200/tools/compare_bundles.py /path/to/scratch/bundle_rebuild "$BUNDLE_DIR"
+```
+
+`compare_bundles.py` compares every array and ends with `VERDICT: bundles match` (agreement to float32 precision) or a list of what differs; send its output either way.

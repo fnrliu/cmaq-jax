@@ -1031,6 +1031,8 @@ def _write_bundle_manifest(
         f"  Inline photolysis    : True (on_disk_rj={summary['has_rj_on_disk']}, PhotMet3D={summary['has_phot_met']})",
         f"  Clouds (CLDPROC)     : {summary['has_cloud_met']}",
         f"  Biogenics (BEIS4)    : {physics['beis4']} (soil_no={physics['soil_no']})",
+        f"  Per-step BEIS4/STAGE : beis4_per_step={physics.get('beis4_per_step', False)}, "
+        f"stage_gas_per_step={physics.get('stage_gas_per_step', False)}",
         f"  Point sources (PT3D) : {physics['pt3d']} ({len(discovered['pt3d_streams'])} streams, ipvert={physics['pt3d_ipvert']})",
         f"  Sea spray (SSEMIS)   : {physics['ssemis']}",
         f"  Marine DMS (MGEMIS)  : {physics['mgemis']}",

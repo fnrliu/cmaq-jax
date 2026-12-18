@@ -68,13 +68,15 @@ done
 if [[ -f "${BUNDLE_DIR}/BUNDLE_MANIFEST.txt" ]]; then
   cp "${BUNDLE_DIR}/BUNDLE_MANIFEST.txt" "${OUT_ROOT}/logs/BUNDLE_MANIFEST.txt"
   mg=$(grep -m1 'MGEMIS' "${BUNDLE_DIR}/BUNDLE_MANIFEST.txt" || true)
-  if [[ "${mg}" == *True* ]]; then
-    say "ok   bundle manifest (v2: ${mg//  / })"
+  ps=$(grep -m1 'Per-step BEIS4/STAGE' "${BUNDLE_DIR}/BUNDLE_MANIFEST.txt" || true)
+  if [[ "${mg}" == *True* && "${ps}" == *"beis4_per_step=True"* && "${ps}" == *"stage_gas_per_step=True"* ]]; then
+    say "ok   bundle manifest (v3: ${mg//  / }; ${ps//  / })"
   else
-    say "WRONG BUNDLE: BUNDLE_MANIFEST.txt has no 'Marine DMS (MGEMIS) : True' line. Use bundle_12se1_48h_v2."; fail=1
+    say "WRONG BUNDLE: BUNDLE_MANIFEST.txt must say 'Marine DMS (MGEMIS) : True' and"
+    say "  'Per-step BEIS4/STAGE : beis4_per_step=True, stage_gas_per_step=True'. Use bundle_12se1_48h_v3."; fail=1
   fi
 else
-  say "MISSING bundle/BUNDLE_MANIFEST.txt (use bundle_12se1_48h_v2)"; fail=1
+  say "MISSING bundle/BUNDLE_MANIFEST.txt (use bundle_12se1_48h_v3)"; fail=1
 fi
 n_hours=$(find "${BUNDLE_DIR}/hourly" -maxdepth 1 -name 'hour_*' 2>/dev/null | wc -l | tr -d ' ')
 say "bundle hourly frames: ${n_hours} (need 48)"
