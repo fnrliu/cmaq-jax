@@ -116,12 +116,15 @@ from .sanity import (
 )
 from .solvers.ros3 import ROS3Config
 from .solvers.sparse_lu import SparseLUPattern
+from .beis4 import BeisMet2D, beis4_online_ppmv_s
 from .stage import (
     AbfluxState,
     StageBidiMet2D,
+    StageGasMet2D,
     apply_daily_abflux_fert,
     stage_compute_aero_depv_e20,
     stage_nh3_bidi_step,
+    stage_online_gas_vd,
 )
 from .state import (
     AeroBcon,
@@ -496,6 +499,7 @@ class PhotMet3D:
         "qss_grnd",
         "rn",
         "rc",
+        "radyni",
     ],
     meta_fields=[],
 )
@@ -541,6 +545,9 @@ class StageAeroDepMet2D:
     qss_grnd: jax.Array | None = None
     rn: jax.Array | None = None
     rc: jax.Array | None = None
+    # MCIP RADYNI [m s^-1]; when present Ra = 1/RADYNI is formed after time
+    # interpolation (CMAQ ASX_DATA_MOD.F interpolates the conductance), else `ra` is used.
+    radyni: jax.Array | None = None
 
 
 @partial(
@@ -581,6 +588,8 @@ class StageAeroDepMet2D:
         "pvo3_lat",
         "pvo3_gc",
         "lai",
+        "beis_met",
+        "stage_gas_met",
     ],
     meta_fields=[],
 )
@@ -650,6 +659,12 @@ class Met3D:
         nr_bcon: Optional `HadvBcon` lateral boundary `NR` gas concentrations `[ppmV]`.
         phot_met: Optional :class:`PhotMet3D` inputs enabling live inline photolysis
             (`phot_3d_step`) from prognostic `O3` and `NO2` inside `_chem_and_aero_block`.
+        beis_met: Optional :class:`BeisMet2D` hourly BEIS4 inputs; when present the
+            driver evaluates biogenic VOC emissions every sync step at the step
+            midpoint (CMAQ `GET_BEIS`) and adds them to layer-1 `emis`.
+        stage_gas_met: Optional :class:`StageGasMet2D` hourly STAGE inputs; when present
+            the driver recomputes gas/NR `vd` and the stomatal HCHO bidi flux every sync
+            step at the step midpoint (CMAQ `GET_DEPV`).
     """
 
     rhoj: jax.Array
@@ -687,6 +702,8 @@ class Met3D:
     pvo3_lat: jax.Array | None = None
     pvo3_gc: jax.Array | None = None
     lai: jax.Array | None = None
+    beis_met: BeisMet2D | None = None
+    stage_gas_met: StageGasMet2D | None = None
 
 
 def _get_airdens_3d(met: Met3D, *, dtype: Any = jnp.float64) -> jax.Array:
@@ -1374,8 +1391,8 @@ def vdiff_3d_step(
             q2=sbm.q2,
             qss_grnd=sbm.qss_grnd,
             ustar=sam.ustar,
-            ra=sam.ra,
-            rs=sbm.rs,
+            ra=_stage_ra(sam),
+            rs=_stage_rs(sbm),
             rgrnd=sbm.rgrnd,
             lai=sam.lai,
             veg=sam.veg,
@@ -1452,7 +1469,7 @@ def vdiff_3d_step(
                 prsfc=sam.prsfc,
                 dens1=rho_f64[0],
                 ustar=sam.ustar,
-                ra=sam.ra,
+                ra=_stage_ra(sam),
                 lai=sam.lai,
                 veg=sam.veg,
                 z0=sam.z0,
@@ -4089,6 +4106,118 @@ def _align_emis_leaf_pair(a: jax.Array, b: jax.Array) -> tuple[jax.Array, jax.Ar
     return a_arr, b_arr
 
 
+def _add_online_beis4(met: Met3D, grid: Grid3D) -> Met3D:
+    """Add per-step BEIS4 biogenic VOC emissions to the layer-1 ``emis`` tendency.
+
+    ``met`` is the step's time-interpolated :class:`Met3D`; its ``beis_met``
+    leaves are therefore at the sync-step midpoint as in CMAQ ``GET_BEIS``.
+    Hourly ``emis`` from bundles built with ``beis4_per_step`` excludes these
+    biogenic VOCs (soil NO remains hourly), so nothing is double counted.
+    """
+    assert met.beis_met is not None
+    x3 = jnp.asarray(grid.x3face, dtype=jnp.float64)
+    biog = beis4_online_ppmv_s(
+        met.beis_met,
+        jnp.asarray(met.rhoj, dtype=jnp.float64)[0],
+        grid.dx1,
+        grid.dx2,
+        jnp.abs(x3[1] - x3[0]),
+    )
+    emis = jnp.asarray(met.emis)
+    biog = biog.astype(emis.dtype)
+    emis_new = emis + biog if emis.ndim == 3 else emis.at[0].add(biog)
+    return replace(met, emis=emis_new)
+
+
+def _inv_conductance(g: jax.Array) -> jax.Array:
+    """CMAQ ``ASX_DATA_MOD.F``: ``R = 1/G`` for ``G > COND_MIN``, else ``RESIST_MAX`` ``[s m^-1]``."""
+    from .m3dry import COND_MIN, RESIST_MAX
+
+    g = jnp.asarray(g, dtype=jnp.float64)
+    return jnp.where(g > COND_MIN, 1.0 / jnp.where(g > COND_MIN, g, 1.0), RESIST_MAX)
+
+
+def _stage_ra(sam: StageAeroDepMet2D) -> jax.Array:
+    """Aerodynamic resistance at the step: from interpolated ``RADYNI`` when the bundle has it."""
+    return sam.ra if sam.radyni is None else _inv_conductance(sam.radyni)
+
+
+def _stage_rs(sbm: StageBidiMet2D) -> jax.Array:
+    """Stomatal resistance at the step: from interpolated ``RSTOMI`` when the bundle has it."""
+    return sbm.rs if sbm.rstomi is None else _inv_conductance(sbm.rstomi)
+
+
+def _apply_online_stage_gas_vd(met: Met3D) -> Met3D:
+    """Replace hourly ``vd``/``nr_vd`` with STAGE values at the step midpoint (CMAQ ``GET_DEPV``).
+
+    Also adds the stomatal HCHO bidi flux ``Bidi_Emis / ZF(1)`` to layer-1 ``emis``
+    (and ``nr_emis``), as ``STAGE_vdiffacmx.F`` L652-661 does each step. Bundles
+    built with ``stage_gas_per_step`` leave that flux out of hourly ``emis``.
+    NH3 under ABFLUX keeps its own per-step bidirectional ``vd`` in ``vdiff``.
+    """
+    sgm = met.stage_gas_met
+    assert sgm is not None
+    zf0 = jnp.asarray(met.zf, dtype=jnp.float64)[0]
+    vd_gas, vd_nr, hc_gas, hc_nr = stage_online_gas_vd(sgm, jnp.asarray(met.zh, dtype=jnp.float64)[0])
+    inv_zf0 = jnp.where(zf0 > 0.0, 1.0 / jnp.where(zf0 > 0.0, zf0, 1.0), 0.0)[..., None]
+
+    def _add_l1(arr: jax.Array, rate: jax.Array) -> jax.Array:
+        a = jnp.asarray(arr)
+        r = rate.astype(a.dtype)
+        return a + r if a.ndim == 3 else a.at[0].add(r)
+
+    vd_old = jnp.asarray(met.vd)
+    out = {
+        "vd": vd_gas.astype(vd_old.dtype),
+        "emis": _add_l1(met.emis, hc_gas * inv_zf0),
+    }
+    if met.nr_vd is not None:
+        out["nr_vd"] = vd_nr.astype(jnp.asarray(met.nr_vd).dtype)
+    if met.nr_emis is not None:
+        out["nr_emis"] = _add_l1(met.nr_emis, hc_nr * inv_zf0)
+    return replace(met, **out)
+
+
+def scale_met_biog_emissions(
+    met: Met3D,
+    scale: jax.Array,
+    ctrl_gas_idx: Sequence[int],
+    *,
+    emis_layer_mode: str = "all",
+) -> Met3D:
+    """Apply emission-control scale factors to per-step BEIS4 biogenic emissions.
+
+    Companion to the scripts' ``_scale_met_emissions`` (which scale hourly
+    ``emis``): when ``met.beis_met`` is present, biogenic VOCs are not in
+    ``emis`` and are scaled here through ``BeisMet2D.biog_scale`` so that
+    controls such as ``ISOP``/``TERP`` keep covering biogenic sources.
+
+    Args:
+        met: Hourly :class:`Met3D`.
+        scale: Control factors ``(..., n_ctrl)``; leading dims broadcast to
+            ``(ny, nx)`` (scalar per control or spatial ``(ny, nx, n_ctrl)``) ``[1]``.
+        ctrl_gas_idx: Mechanism gas species index per control (``-1`` if none).
+        emis_layer_mode: ``"all"``/``"surface"`` scale biogenics (layer 1);
+            ``"elevated"`` leaves them unchanged.
+    """
+    bm = met.beis_met
+    if bm is None or emis_layer_mode == "elevated":
+        return met
+    if emis_layer_mode not in ("all", "surface"):
+        raise ValueError(f"Unsupported emis_layer_mode {emis_layer_mode!r}.")
+    ny, nx = bm.temp2.shape
+    n_gas = bm.mlfac.shape[-1]
+    bs = (
+        jnp.ones((ny, nx, n_gas), dtype=jnp.float64)
+        if bm.biog_scale is None
+        else jnp.asarray(bm.biog_scale, dtype=jnp.float64)
+    )
+    for k, gi in enumerate(ctrl_gas_idx):
+        if gi >= 0:
+            bs = bs.at[..., gi].multiply(jnp.asarray(scale, dtype=jnp.float64)[..., k])
+    return replace(met, beis_met=replace(bm, biog_scale=bs))
+
+
 def _interp_met_3d(
     met_start: Met3D,
     met_end: Met3D | None,
@@ -4678,6 +4807,10 @@ def run_3d_hour(
         w_k, ws_k, we_k = w_in
         st_cur, c_sum, nr_sum, a_sum, r_diag, s_diag, aod_sum = carry
         met_k = _interp_met_3d(met_start, met_end, w_k)
+        if met_k.beis_met is not None:
+            met_k = _add_online_beis4(met_k, grid)
+        if met_k.stage_gas_met is not None:
+            met_k = _apply_online_stage_gas_vd(met_k)
         db_k = _density_bounds_at(ws_k, we_k)
         step_res = step_3d(
             rtab,

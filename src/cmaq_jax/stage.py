@@ -1860,6 +1860,7 @@ class AbfluxState:
         "delta_gamma1_day",
         "delta_gamma2_day",
         "apply_daily_fert",
+        "rstomi",
     ],
     meta_fields=[],
 )
@@ -1925,6 +1926,9 @@ class StageBidiMet2D:
     delta_gamma1_day: jax.Array
     delta_gamma2_day: jax.Array
     apply_daily_fert: jax.Array
+    # MCIP RSTOMI [m s^-1]; when present Rs = 1/RSTOMI is formed after time interpolation
+    # (CMAQ ASX_DATA_MOD.F interpolates the conductance), else `rs` is used.
+    rstomi: jax.Array | None = None
 
 
 def canadian_c_gam_from_jdate(jdate: int) -> float:
@@ -2779,3 +2783,154 @@ def stage_nh3_bidi_step(
     gamma2_new = jnp.where(use_l1, g2_inactive, gam_act_new)
 
     return vd_nh3, bidi_emis, bidi_emis_ag, bidi_emis_bio, gamma1_new, gamma2_new
+
+
+# ---------------------------------------------------------------------------
+# Per-sync-step (online) STAGE gas deposition velocities
+# ---------------------------------------------------------------------------
+#
+# CMAQ v6.0 calls ``GET_DEPV`` every synchronization step at the step midpoint
+# (``STAGE_vdiffproc.F`` L413) from met linearly interpolated in time
+# (``ASX_DATA_MOD.F`` ``GET_MET``; ``RADYNI``/``RSTOMI`` are interpolated as
+# conductances and inverted afterwards). Computing ``Vd`` once per hour and
+# interpolating it lowers SO2/NH3-like ``Vd`` by 3-4 % in the evening and
+# morning transition hours (12SE1, July 2022). ``StageGasMet2D`` carries the
+# hourly STAGE inputs on ``Met3D`` so the driver evaluates ``Vd`` (and the
+# stomatal HCHO bidi flux) per step via :func:`stage_online_gas_vd`.
+
+
+@partial(
+    jax.tree_util.register_dataclass,
+    data_fields=[
+        "temp2",
+        "tempg",
+        "q2",
+        "prsfc",
+        "ustar",
+        "radyni",
+        "rstomi",
+        "rgrnd",
+        "lai",
+        "veg",
+        "z0",
+        "soim1",
+        "soim2",
+        "soit2",
+        "wsat",
+        "wfc",
+        "wwlt",
+        "wres",
+        "bslp",
+        "snocov",
+        "lwmask",
+        "ocean",
+        "szone",
+        "seaice",
+        "stage_lufrac",
+        "table",
+        "wr",
+        "rn",
+        "rc",
+        "frac_ir",
+    ],
+    meta_fields=[],
+)
+@dataclass(frozen=True)
+class StageGasMet2D:
+    """Hourly STAGE gas-deposition inputs for per-sync-step ``Vd`` (``Met3D.stage_gas_met``).
+
+    All 2D fields have shape ``(ny, nx)``; ``stage_lufrac`` is ``(ny, nx, 11)``.
+    ``radyni``/``rstomi`` are MCIP conductances ``[m s^-1]`` (CMAQ interpolates
+    these, then inverts with ``COND_MIN``/``RESIST_MAX``); soil hydraulic
+    parameters, land use and ``table`` are static. ``wr``/``rn``/``rc`` are canopy
+    water ``[m]`` and hourly rain ``[cm]``; ``frac_ir`` is the EPIC irrigated
+    fraction (all optional).
+    """
+
+    temp2: jax.Array
+    tempg: jax.Array
+    q2: jax.Array
+    prsfc: jax.Array
+    ustar: jax.Array
+    radyni: jax.Array
+    rstomi: jax.Array
+    rgrnd: jax.Array
+    lai: jax.Array
+    veg: jax.Array
+    z0: jax.Array
+    soim1: jax.Array
+    soim2: jax.Array
+    soit2: jax.Array
+    wsat: jax.Array
+    wfc: jax.Array
+    wwlt: jax.Array
+    wres: jax.Array
+    bslp: jax.Array
+    snocov: jax.Array
+    lwmask: jax.Array
+    ocean: jax.Array
+    szone: jax.Array
+    seaice: jax.Array
+    stage_lufrac: jax.Array
+    table: StageTable
+    wr: jax.Array | None = None
+    rn: jax.Array | None = None
+    rc: jax.Array | None = None
+    frac_ir: jax.Array | None = None
+
+
+def stage_online_gas_vd(
+    sgm: StageGasMet2D,
+    zh1: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """STAGE gas ``Vd`` and stomatal HCHO bidi flux at one sync step from interpolated inputs.
+
+    Args:
+        sgm: Time-interpolated :class:`StageGasMet2D`.
+        zh1: Layer-1 mid-height at the same time, shape ``(ny, nx)`` ``[m]``.
+
+    Returns:
+        ``(vd_gas (ny, nx, n_gas), vd_nr (ny, nx, n_nr))`` ``[m s^-1]`` and
+        ``(hcho_gas (ny, nx, n_gas), hcho_nr (ny, nx, n_nr))`` ``[ppmV m s^-1]``.
+    """
+    from .m3dry import compute_mcip_surface_rh_and_resistances
+
+    qss, _, ra, rs = compute_mcip_surface_rh_and_resistances(
+        sgm.temp2, sgm.tempg, sgm.q2, sgm.prsfc, radyni=sgm.radyni, rstomi=sgm.rstomi
+    )
+    vd_surr, hcho = stage_compute_surrogate_vd_and_hcho_bidi(
+        sgm.table,
+        temp2=sgm.temp2,
+        tempg=sgm.tempg,
+        q2=sgm.q2,
+        qss_grnd=qss,
+        ustar=sgm.ustar,
+        ra=ra,
+        rs=rs,
+        rgrnd=sgm.rgrnd,
+        lai=sgm.lai,
+        veg=sgm.veg,
+        z0=sgm.z0,
+        zh1=zh1,
+        soim1=sgm.soim1,
+        soim2=sgm.soim2,
+        soit2=sgm.soit2,
+        wsat=sgm.wsat,
+        wfc=sgm.wfc,
+        wwlt=sgm.wwlt,
+        wres=sgm.wres,
+        bslp=sgm.bslp,
+        snocov=sgm.snocov,
+        lwmask=sgm.lwmask,
+        ocean=sgm.ocean,
+        szone=sgm.szone,
+        seaice=sgm.seaice,
+        stage_lufrac=sgm.stage_lufrac,
+        wr=sgm.wr,
+        rn=sgm.rn,
+        rc=sgm.rc,
+        frac_ir=sgm.frac_ir,
+    )
+    vd_gas, vd_nr = map_stage_surrogate_vd_to_species(sgm.table, vd_surr)
+    hc_gas, hc_nr = map_stage_hcho_bidi_to_species(sgm.table, hcho)
+    return vd_gas, vd_nr, hc_gas, hc_nr

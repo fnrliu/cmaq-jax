@@ -1172,3 +1172,207 @@ def beis4_speciated_emissions(
         emis_mol_s = emis_mol_s + no_empl[..., None] * table.no_mlfac
 
     return emis_mol_s
+
+
+# ---------------------------------------------------------------------------
+# Per-sync-step (online) BEIS4 biogenic VOC emissions
+# ---------------------------------------------------------------------------
+#
+# CMAQ v6.0 evaluates BEIS every synchronization step at the step midpoint
+# (``STAGE_vdiffproc.F`` L384-423: ``MDATE = JDATE + MSTEP/2``,
+# ``GET_MET(MDATE, MTIME)``, ``DESID_DRIVER(MDATE, MTIME)`` -> ``GET_BEIS``),
+# from met linearly interpolated in time (``ASX_DATA_MOD.F`` ``GET_MET``) and
+# with ``COSZEN`` from ``CZANGLE`` at that exact time (``ASX_DATA_MOD.F``
+# L1177). Evaluating BEIS once per hour and interpolating the emissions starts
+# isoprene before sunrise and ends it early at dusk (12SE1, July 2022:
+# sunrise-hour ISOP emissions +51-55 %, 20-21 EDT -5 %). ``BeisMet2D`` carries
+# the hourly BEIS inputs on ``Met3D`` so the driver can interpolate them like
+# any other met leaf and evaluate BEIS per step via
+# :func:`beis4_online_mol_s`. Soil NO (``hrno.F``) stays hourly: it depends
+# smoothly on temperature and keeps its hourly rain-pulse bookkeeping.
+
+CZ_ROTDAY: float = 360.0 / 365.242  # czangle.F ROTDAY [deg day^-1]
+CZ_SIGA: float = 279.9348
+CZ_SDEC: float = 0.39784984  # sin(23 deg 26' 37.8")
+CZ_PI180: float = float(np.pi) / 180.0
+
+
+def czangle_cosz(
+    dad: jax.Array,
+    sinlat: jax.Array,
+    coslat: jax.Array,
+    lon: jax.Array,
+) -> jax.Array:
+    """Cosine of the solar zenith angle exactly as CMAQ ``beis4/czangle.F``.
+
+    Args:
+        dad: Fractional day-of-year ``DAD = GMT / 24 + DDD`` (``DDD`` 1-based),
+            shape ``()`` ``[day]``. Linear in time, so it can be interpolated
+            between hourly records (see :class:`BeisMet2D`).
+        sinlat, coslat: Sine / cosine of cell-center latitude, shape ``(ny, nx)`` ``[1]``.
+        lon: Cell-center longitude (East positive), shape ``(ny, nx)`` ``[deg]``.
+
+    Returns:
+        ``COSZEN`` clipped to ``[-1, 1]``, shape ``(ny, nx)`` ``[1]``.
+    """
+    d = jnp.asarray(dad, dtype=jnp.float64)
+    gmt = (d - jnp.floor(d)) * 24.0
+    df = CZ_ROTDAY * CZ_PI180 * d
+    desin, decos = jnp.sin(df), jnp.cos(df)
+    desin2, decos2 = jnp.sin(df + df), jnp.cos(df + df)
+    sig = df + CZ_PI180 * (
+        CZ_SIGA + 1.914827 * desin - 0.079525 * decos + 0.019938 * desin2 - 0.00162 * decos2
+    )
+    decsin = CZ_SDEC * jnp.sin(sig)
+    deccos = jnp.sqrt(1.0 - decsin * decsin)
+    eqt = 0.123470 * desin - 0.004289 * decos + 0.153809 * desin2 + 0.060783 * decos2
+    tst = gmt + jnp.asarray(lon, dtype=jnp.float64) / 15.0 - eqt
+    hrangl = CZ_PI180 * 15.0 * jnp.abs(tst - 12.0)
+    cz = decsin * jnp.asarray(sinlat, dtype=jnp.float64) + deccos * jnp.asarray(
+        coslat, dtype=jnp.float64
+    ) * jnp.cos(hrangl)
+    return jnp.clip(cz, -1.0, 1.0)
+
+
+@partial(
+    jax.tree_util.register_dataclass,
+    data_fields=[
+        "temp2",
+        "tempg",
+        "q2",
+        "prsfc",
+        "rgrnd",
+        "ustar",
+        "radyni",
+        "rstomi",
+        "lai",
+        "soit2",
+        "sinlat",
+        "coslat",
+        "lon",
+        "dad",
+        "avgemis_s",
+        "avgemis_w",
+        "mlfac",
+        "biog_scale",
+    ],
+    meta_fields=[],
+)
+@dataclass(frozen=True)
+class BeisMet2D:
+    """Hourly BEIS4 inputs for per-sync-step biogenic VOC emissions (``Met3D.beis_met``).
+
+    Every float leaf is linearly interpolated between hourly records by the
+    driver, matching CMAQ ``GET_MET``; static leaves are identical in both
+    records so interpolation leaves them unchanged.
+
+    Attributes:
+        temp2, tempg: 2-m air and ground temperature, shape ``(ny, nx)`` ``[K]``.
+        q2: 2-m water vapor mixing ratio, shape ``(ny, nx)`` ``[kg kg^-1]``.
+        prsfc: Surface pressure, shape ``(ny, nx)`` ``[Pa]``.
+        rgrnd: Shortwave radiation at the ground, shape ``(ny, nx)`` ``[W m^-2]``.
+        ustar: Friction velocity, shape ``(ny, nx)`` ``[m s^-1]``.
+        radyni, rstomi: Inverse aerodynamic / stomatal resistance (MCIP
+            ``RADYNI``/``RSTOMI``; CMAQ interpolates these and then inverts),
+            shape ``(ny, nx)`` ``[m s^-1]``.
+        lai: Leaf area index, shape ``(ny, nx)`` ``[m^2 m^-2]``.
+        soit2: Deep soil temperature for ``FSEAS``, shape ``(ny, nx)`` ``[K]``.
+        sinlat, coslat, lon: Cell-center geometry for ``CZANGLE``,
+            shape ``(ny, nx)`` ``[1, 1, deg]``.
+        dad: Fractional day of year of the record time, ``DDD + GMT / 24``,
+            counted from Jan 1 of the run's first year so it stays linear across
+            midnight and New Year, shape ``()`` ``[day]``.
+        avgemis_s, avgemis_w: Summer / winter normalized emissions
+            (``BEIS_NORM_EMIS``), shape ``(ny, nx, 34)`` ``[g hr^-1]``.
+        mlfac: BVOC molar speciation matrix, shape ``(34, n_gas)`` ``[mol g^-1]``.
+        biog_scale: Optional per-cell, per-species multiplier for emission
+            sensitivity controls, shape ``(ny, nx, n_gas)`` ``[1]`` (``None`` = 1).
+    """
+
+    temp2: jax.Array
+    tempg: jax.Array
+    q2: jax.Array
+    prsfc: jax.Array
+    rgrnd: jax.Array
+    ustar: jax.Array
+    radyni: jax.Array
+    rstomi: jax.Array
+    lai: jax.Array
+    soit2: jax.Array
+    sinlat: jax.Array
+    coslat: jax.Array
+    lon: jax.Array
+    dad: jax.Array
+    avgemis_s: jax.Array
+    avgemis_w: jax.Array
+    mlfac: jax.Array
+    biog_scale: jax.Array | None = None
+
+
+def beis4_online_mol_s(bm: BeisMet2D) -> jax.Array:
+    """Speciated BEIS4 biogenic VOC emissions at one sync step, ``(ny, nx, n_gas)`` ``[mol s^-1]``.
+
+    Same chain as CMAQ ``GET_BEIS`` -> ``BEIS`` at the step midpoint: ``FSEAS``
+    from ``SOIT2``, ``RH2``/``RA``/``RS`` from ``ASX_DATA_MOD.F`` L1015-1065,
+    ``COSZEN`` from :func:`czangle_cosz`, then :func:`beis4_compute_bvoc` and the
+    ``B10C6AE7``-style molar split. Soil NO is not included (hourly ``emis``).
+    """
+    from .m3dry import compute_mcip_surface_rh_and_resistances
+
+    cosz = czangle_cosz(bm.dad, bm.sinlat, bm.coslat, bm.lon)
+    _, rh2, ra, rs = compute_mcip_surface_rh_and_resistances(
+        bm.temp2, bm.tempg, bm.q2, bm.prsfc, radyni=bm.radyni, rstomi=bm.rstomi
+    )
+    fseas = compute_fseas(bm.soit2)[..., None]
+    semis = fseas * jnp.asarray(bm.avgemis_s, dtype=jnp.float64) + (1.0 - fseas) * jnp.asarray(
+        bm.avgemis_w, dtype=jnp.float64
+    )
+    bipol = beis4_compute_bvoc(
+        semis,
+        temp2=bm.temp2,
+        tempg=bm.tempg,
+        q2=bm.q2,
+        rh2=rh2,
+        prsfc=bm.prsfc,
+        rgrnd=bm.rgrnd,
+        coszen=cosz,
+        ustar=bm.ustar,
+        ra=ra,
+        rs=rs,
+        lai=bm.lai,
+    )
+    empl = jnp.where(bipol > 0.0, bipol * HR2SEC, 0.0)
+    mol_s = jnp.einsum("...k,ks->...s", empl, jnp.asarray(bm.mlfac, dtype=jnp.float64))
+    if bm.biog_scale is not None:
+        mol_s = mol_s * jnp.asarray(bm.biog_scale, dtype=jnp.float64)
+    return mol_s
+
+
+def beis4_online_ppmv_s(
+    bm: BeisMet2D,
+    rhoj0: jax.Array,
+    dx1: jax.Array | float,
+    dx2: jax.Array | float,
+    ds0: jax.Array | float,
+) -> jax.Array:
+    """Per-step BEIS4 emissions as a layer-1 ``vdiff`` tendency, ``(ny, nx, n_gas)`` ``[ppmV s^-1]``.
+
+    Uses the ``DESID`` conversion of ``io_cmaq.convert_emis_mol_s_to_ppmv_s``
+    (``CNVTC = MWAIR*1e-3 / (|dx3| dx1 dx2 DENSA_J)``) with the step's
+    interpolated ``rhoj`` like CMAQ.
+
+    Args:
+        bm: Interpolated :class:`BeisMet2D`.
+        rhoj0: Layer-1 ``DENSA_J``, shape ``(ny, nx)`` ``[kg m^-2]``.
+        dx1: x spacing, scalar or shape ``(ny,)`` ``[m]``.
+        dx2: y spacing, scalar ``[m]``.
+        ds0: Layer-1 thickness in the vertical coordinate ``|x3face[1] - x3face[0]|`` ``[1]``.
+    """
+    mol_s = beis4_online_mol_s(bm)
+    dx1_a = jnp.asarray(dx1, dtype=jnp.float64)
+    area = dx1_a * jnp.asarray(dx2, dtype=jnp.float64)
+    if area.ndim == 1:
+        area = area[:, None]
+    n_air_mol = (jnp.asarray(rhoj0, dtype=jnp.float64) * jnp.asarray(ds0, dtype=jnp.float64)
+                 * 1.0e3 / MWAIR) * area
+    return mol_s * 1.0e6 / n_air_mol[..., None]

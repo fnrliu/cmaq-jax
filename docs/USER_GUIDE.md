@@ -221,6 +221,8 @@ See annotated templates in [`configs/12se1_cmaq_v6.0_benchmark_parity.yaml`](../
 | `abflux` | `CTM_ABFLUX` | `false` | Enable STAGE EPIC `NH3` bidirectional exchange (requires `depv_scheme: stage`). |
 | `bidi_fert_nh3` | `CTM_BIDI_FERT_NH3` | `true` | When `true`, subtracts DESID `NH3_FERT` if `ABFLUX` is on. |
 | `beis4` / `soil_no` | `CTM_BIOGEMIS_BE` | `true` / `true` | Inline `BEIS4` BVOCs and `HRNO` soil NO. |
+| `beis4_per_step` | (CMAQ `GET_BEIS` timing) | `true` | Evaluate BEIS4 BVOCs every sync step at the step midpoint from time-interpolated met and `CZANGLE`, as CMAQ does. `false` restores the legacy hourly BEIS folded into `emis`. Soil NO stays hourly either way. |
+| `stage_gas_per_step` | (CMAQ `GET_DEPV` timing) | `true` | With STAGE, recompute gas/NR deposition velocities and the stomatal HCHO bidi flux every sync step at the step midpoint from time-interpolated met (`RADYNI`/`RSTOMI` as conductances), as CMAQ does. `false` restores hourly `Vd` interpolated in time. |
 | `pt3d` / `pt3d_ipvert` | `CTM_PT3DEMIS` / `IPVERT` | `true` / `0` | Elevated point/fire plumes (`0`=Turner, `1`=Gillani). |
 | `ssemis` / `ltng` | Sea-spray / `CTM_LTNG_NO` | `true` / `true` | Inline sea-spray aerosols and lightning `NO`. |
 | `wbdust` / `brown_veg` | `CTM_WB_DUST` / `CTM_BROWN_VEG` | `false` / `true` | Windblown dust and PV/NPV brown-vegetation scaling. |

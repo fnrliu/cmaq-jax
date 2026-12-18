@@ -38,6 +38,8 @@ _SECTION_KEY_ALIASES: dict[str, dict[str, tuple[str, bool]]] = {
         "abflux": ("enable_abflux", False),
         "bidi_fert_nh3": ("no_bidi_fert_nh3", True),
         "beis4": ("disable_beis4", True),
+        "beis4_per_step": ("beis4_hourly", True),
+        "stage_gas_per_step": ("stage_gas_hourly", True),
         "soil_no": ("disable_soil_no", True),
         "pt3d": ("disable_pt3d", True),
         "ssemis": ("disable_ssemis", True),

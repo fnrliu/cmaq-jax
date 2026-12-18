@@ -53,6 +53,7 @@ from cmaq_jax.config import (
 )
 from cmaq_jax.hardware import resolve_auto_chunk_profile
 from cmaq_jax.driver_3d import (
+    scale_met_biog_emissions,
     Grid3D,
     HourlyStepOutput,
     Met3D,
@@ -107,7 +108,9 @@ def _scale_met_emissions(
             emis = emis.at[..., gi].multiply(s_k)
         if ni >= 0 and nr_emis is not None:
             nr_emis = nr_emis.at[..., ni].multiply(s_k)
-    return dataclasses.replace(met, emis=emis, nr_emis=nr_emis)
+    met = dataclasses.replace(met, emis=emis, nr_emis=nr_emis)
+    # Per-step BEIS4 biogenics live in met.beis_met, not in emis (CMAQ GET_BEIS timing)
+    return scale_met_biog_emissions(met, scale, ctrl_gas_idx)
 
 
 def _zero_jvp_tangent(tree):

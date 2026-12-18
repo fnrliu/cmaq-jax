@@ -50,6 +50,8 @@ deposition:
 # -----------------------------------------------------------------------------
 emissions:
   beis4: true                      # CTM_BIOGEMIS_BE=Y (BEIS4 BVOCs)
+  beis4_per_step: true             # CMAQ GET_BEIS timing: BEIS at every sync-step midpoint (false = legacy hourly)
+  stage_gas_per_step: true         # CMAQ GET_DEPV timing: STAGE gas Vd + HCHO bidi at every sync-step midpoint
   soil_no: true                    # BEIS4 soil NO (hrno.F)
   pt3d: true                       # CTM_PT3DEMIS=Y (elevated point/fire plumes)
   ssemis: true                     # Sea-spray aerosol emissions (SSEMIS.F)

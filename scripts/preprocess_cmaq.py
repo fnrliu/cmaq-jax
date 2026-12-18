@@ -1200,6 +1200,22 @@ def build_arg_parser(*, default_dates: str | None = None) -> argparse.ArgumentPa
     )
     p.add_argument("--omi", type=Path, default=DEFAULT_OMI_PATH, help="CMAQ OMI ozone column table.")
     p.add_argument("--disable-beis4", action="store_true", help="Skip inline BEIS4 if BEIS_NORM_EMIS is absent.")
+    p.add_argument(
+        "--stage-gas-hourly",
+        action="store_true",
+        help=(
+            "Legacy: hourly STAGE gas Vd (and stomatal HCHO bidi) interpolated in time. Default "
+            "(YAML stage_gas_per_step: true) recomputes them every sync step like CMAQ GET_DEPV."
+        ),
+    )
+    p.add_argument(
+        "--beis4-hourly",
+        action="store_true",
+        help=(
+            "Legacy: fold BEIS4 biogenic VOCs into hourly emis (interpolated in time). Default "
+            "(YAML beis4_per_step: true) evaluates BEIS every sync step at the step midpoint like CMAQ GET_BEIS."
+        ),
+    )
     p.add_argument("--disable-soil-no", action="store_true", help="Skip BEIS4 soil NO (hrno.F) while keeping BVOCs.")
     p.add_argument("--disable-pt3d", action="store_true", help="Skip inline PT3D elevated point-source & fire plumes.")
     p.add_argument("--disable-ssemis", action="store_true", help="Skip inline sea-spray aerosol emissions (SSEMIS.F).")
@@ -1607,6 +1623,8 @@ def main(
         enable_beis4=enable_beis4,
         beis_norm_emis_path=discovered["beis_norm_emis_path"],
         beis4_profile=mech_spec.beis4_profile,
+        beis4_per_step=not args.beis4_hourly,
+        stage_gas_per_step=not args.stage_gas_hourly,
         enable_soil_no=enable_soil_no,
         beis_soilinp_path=eff_beis_soilinp_path,
         beis_soilout_path=args.beis_soilout,
@@ -1673,6 +1691,8 @@ def main(
         "abflux": enable_abflux,
         "bidi_fert_nh3": bidi_fert_nh3,
         "beis4": enable_beis4,
+        "beis4_per_step": bool(enable_beis4 and not args.beis4_hourly),
+        "stage_gas_per_step": bool(args.depv_scheme == "stage" and not args.stage_gas_hourly),
         "soil_no": enable_soil_no,
         "pt3d": enable_pt3d,
         "pt3d_ipvert": args.pt3d_ipvert,

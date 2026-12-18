@@ -33,6 +33,8 @@ preprocess:
 
   emissions:
     beis4: true                      # Automatically selects GSPRO profile CRACMM3 (or CRACMM2)
+    beis4_per_step: true             # CMAQ GET_BEIS timing: BEIS at every sync-step midpoint (false = legacy hourly)
+    stage_gas_per_step: true         # CMAQ GET_DEPV timing: STAGE gas Vd + HCHO bidi at every sync-step midpoint
     soil_no: true
     pt3d: true
     ssemis: true

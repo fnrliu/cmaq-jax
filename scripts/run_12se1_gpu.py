@@ -53,6 +53,7 @@ from cmaq_jax.config import (
 )
 from cmaq_jax.hardware import format_auto_chunk_summary, resolve_auto_chunk_profile
 from cmaq_jax.driver_3d import (
+    scale_met_biog_emissions,
     EBIStepDiagnostics,
     Grid3D,
     HourlyStepOutput,
@@ -420,7 +421,11 @@ def _scale_met_emissions(
         else:
             aero_emis = dataclasses.replace(aero_emis, mass=aero_mass)
 
-    return dataclasses.replace(met, emis=emis, nr_emis=nr_emis, aero_emis=aero_emis)
+    met = dataclasses.replace(met, emis=emis, nr_emis=nr_emis, aero_emis=aero_emis)
+    # Per-step BEIS4 biogenics live in met.beis_met, not in emis (CMAQ GET_BEIS timing)
+    return scale_met_biog_emissions(
+        met, scale, ctrl_gas_idx, emis_layer_mode=emis_layer_mode
+    )
 
 
 def _build_receptor_mask(

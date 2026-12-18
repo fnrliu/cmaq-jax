@@ -30,6 +30,7 @@ from .aero_data import AeroState, AeroTable, CONMIN, F6PI, N_MODE, PI
 from .aero_depv import compute_aero_depv
 from .beis4 import (
     BEIS4_BVOC_TYPES,
+    BeisMet2D,
     Beis4Table,
     DEFAULT_GSPRO_BIOGENICS_PATH,
     HR2SEC,
@@ -78,6 +79,7 @@ from .stage import (
     N_STAGE_LU,
     AbfluxState,
     StageBidiMet2D,
+    StageGasMet2D,
     StageTable,
     init_nh3_bidi_epic_np,
     load_stage_table,
@@ -1350,6 +1352,8 @@ def _pack_stage_aero_met_payload(
         payload["stage_ae_rn"] = np.asarray(stage_aero_met.rn, dtype=dtype)
     if stage_aero_met.rc is not None:
         payload["stage_ae_rc"] = np.asarray(stage_aero_met.rc, dtype=dtype)
+    if stage_aero_met.radyni is not None:
+        payload["stage_ae_radyni"] = np.asarray(stage_aero_met.radyni, dtype=np.float64)
     return payload
 
 
@@ -1396,6 +1400,11 @@ def _unpack_stage_aero_met_payload(data) -> StageAeroDepMet2D | None:
             if "stage_ae_rc" in data
             else None
         ),
+        radyni=(
+            jnp.asarray(data["stage_ae_radyni"], dtype=jnp.float64)
+            if "stage_ae_radyni" in data
+            else None
+        ),
     )
 
 
@@ -1428,6 +1437,7 @@ def _pack_stage_bidi_met_payload(
         "stage_bidi_delta_gamma1_day": np.asarray(sbm.delta_gamma1_day, dtype=np.float64),
         "stage_bidi_delta_gamma2_day": np.asarray(sbm.delta_gamma2_day, dtype=np.float64),
         "stage_bidi_apply_daily_fert": np.asarray(sbm.apply_daily_fert, dtype=np.bool_),
+        **({"stage_bidi_rstomi": np.asarray(sbm.rstomi, dtype=np.float64)} if sbm.rstomi is not None else {}),
     }
 
 
@@ -1460,6 +1470,190 @@ def _unpack_stage_bidi_met_payload(data) -> StageBidiMet2D | None:
         delta_gamma1_day=jnp.asarray(data["stage_bidi_delta_gamma1_day"], dtype=jnp.float64),
         delta_gamma2_day=jnp.asarray(data["stage_bidi_delta_gamma2_day"], dtype=jnp.float64),
         apply_daily_fert=jnp.asarray(data["stage_bidi_apply_daily_fert"], dtype=jnp.bool_),
+        rstomi=(
+            jnp.asarray(data["stage_bidi_rstomi"], dtype=jnp.float64)
+            if "stage_bidi_rstomi" in data
+            else None
+        ),
+    )
+
+
+_BEIS_MET_2D_FIELDS: tuple[str, ...] = (
+    "temp2",
+    "tempg",
+    "q2",
+    "prsfc",
+    "rgrnd",
+    "ustar",
+    "radyni",
+    "rstomi",
+    "lai",
+    "soit2",
+    "sinlat",
+    "coslat",
+    "lon",
+)
+
+
+def _conductance_from_kw(kw: Mapping[str, np.ndarray], cond_key: str, res_key: str) -> np.ndarray:
+    """MCIP conductance ``RADYNI``/``RSTOMI`` ``[m s^-1]`` from ``{cond_key: g}`` or ``{res_key: R}`` (``1/R``)."""
+    if cond_key in kw:
+        return np.asarray(kw[cond_key], dtype=np.float64)
+    r = np.asarray(kw[res_key], dtype=np.float64)
+    return np.where(r > 0.0, 1.0 / np.where(r > 0.0, r, 1.0), 0.0)
+
+
+_STAGE_GAS_MET_2D_FIELDS: tuple[str, ...] = (
+    "temp2", "tempg", "q2", "prsfc", "ustar", "radyni", "rstomi", "rgrnd", "lai", "veg", "z0",
+    "soim1", "soim2", "soit2", "wsat", "wfc", "wwlt", "wres", "bslp", "snocov", "lwmask",
+    "ocean", "szone", "seaice", "stage_lufrac",
+)
+_STAGE_GAS_MET_OPT_FIELDS: tuple[str, ...] = ("wr", "rn", "rc", "frac_ir")
+
+
+def _pack_stage_gas_met_payload(sgm: StageGasMet2D, dtype: np.dtype | type) -> dict[str, np.ndarray]:
+    """Serialize :class:`StageGasMet2D` (with its :class:`StageTable`) under ``sgas_*`` keys."""
+    import dataclasses as _dc
+
+    out: dict[str, np.ndarray] = {}
+    for name in _STAGE_GAS_MET_2D_FIELDS:
+        keep64 = name in ("radyni", "rstomi", "stage_lufrac")
+        out[f"sgas_{name}"] = np.asarray(getattr(sgm, name), dtype=np.float64 if keep64 else dtype)
+    for name in _STAGE_GAS_MET_OPT_FIELDS:
+        val = getattr(sgm, name)
+        if val is not None:
+            out[f"sgas_{name}"] = np.asarray(val, dtype=dtype)
+    for f in _dc.fields(StageTable):
+        val = getattr(sgm.table, f.name)
+        if isinstance(val, tuple):
+            out[f"sgas_table_{f.name}"] = np.asarray(list(val), dtype=np.str_)
+        else:
+            out[f"sgas_table_{f.name}"] = np.asarray(val)
+    return out
+
+
+def _unpack_stage_gas_met_payload(data) -> StageGasMet2D | None:
+    """Reconstruct :class:`StageGasMet2D` from ``sgas_*`` ``.npz`` entries (``None`` for older bundles)."""
+    import dataclasses as _dc
+
+    if "sgas_radyni" not in data:
+        return None
+    tkw: dict[str, object] = {}
+    for f in _dc.fields(StageTable):
+        arr = np.asarray(data[f"sgas_table_{f.name}"])
+        if arr.dtype.kind in ("U", "S"):
+            tkw[f.name] = tuple(str(x) for x in arr.tolist())
+        elif arr.dtype.kind == "b":
+            tkw[f.name] = jnp.asarray(arr, dtype=jnp.bool_)
+        elif arr.dtype.kind in ("i", "u"):
+            tkw[f.name] = jnp.asarray(arr, dtype=jnp.int32)
+        else:
+            tkw[f.name] = jnp.asarray(arr, dtype=jnp.float64)
+    kw = {n: jnp.asarray(data[f"sgas_{n}"], dtype=jnp.float64) for n in _STAGE_GAS_MET_2D_FIELDS}
+    for n in _STAGE_GAS_MET_OPT_FIELDS:
+        kw[n] = jnp.asarray(data[f"sgas_{n}"], dtype=jnp.float64) if f"sgas_{n}" in data else None
+    return StageGasMet2D(**kw, table=StageTable(**tkw))
+
+
+def _beis_dad(jdate: int, jtime: int, year0: int) -> float:
+    """CMAQ ``CZANGLE`` ``DAD = DDD + GMT/24``, counted from Jan 1 of ``year0`` (linear in time)."""
+    import datetime as _dt
+
+    year, ddd = int(jdate) // 1000, int(jdate) % 1000
+    days_before = (_dt.date(year, 1, 1) - _dt.date(int(year0), 1, 1)).days
+    gmt = (int(jtime) // 10000) + ((int(jtime) // 100) % 100) / 60.0 + (int(jtime) % 100) / 3600.0
+    return float(days_before + ddd) + gmt / 24.0
+
+
+def _build_beis_met_2d(
+    *,
+    jdate: int,
+    jtime: int,
+    year0: int,
+    temp2: np.ndarray,
+    tempg: np.ndarray,
+    q2: np.ndarray,
+    prsfc: np.ndarray,
+    rgrnd: np.ndarray,
+    ustar: np.ndarray,
+    ra_kw: Mapping[str, np.ndarray],
+    rs_kw: Mapping[str, np.ndarray],
+    lai: np.ndarray,
+    soit2: np.ndarray,
+    lat: np.ndarray | None,
+    lon: np.ndarray | None,
+    avgemis_s: np.ndarray,
+    avgemis_w: np.ndarray,
+    mlfac: np.ndarray,
+) -> BeisMet2D:
+    """Assemble hourly :class:`BeisMet2D` inputs for per-sync-step BEIS4.
+
+    ``RADYNI``/``RSTOMI`` are stored as conductances because CMAQ interpolates
+    them in time before inverting (``ASX_DATA_MOD.F``); MCIP files that carry
+    ``RA``/``RS`` instead are converted with ``1 / R``.
+    """
+    if lat is None or lon is None:
+        raise ValueError("Per-step BEIS4 needs GRIDCRO2D LAT/LON for CZANGLE.")
+
+    _cond = _conductance_from_kw
+
+    lat_r = np.deg2rad(np.asarray(lat, dtype=np.float64))
+    f64 = lambda a: jnp.asarray(np.asarray(a, dtype=np.float64), dtype=jnp.float64)  # noqa: E731
+    return BeisMet2D(
+        temp2=f64(temp2),
+        tempg=f64(tempg),
+        q2=f64(q2),
+        prsfc=f64(prsfc),
+        rgrnd=f64(rgrnd),
+        ustar=f64(ustar),
+        radyni=f64(_cond(ra_kw, "radyni", "ra")),
+        rstomi=f64(_cond(rs_kw, "rstomi", "rs")),
+        lai=f64(lai),
+        soit2=f64(soit2),
+        sinlat=f64(np.sin(lat_r)),
+        coslat=f64(np.cos(lat_r)),
+        lon=f64(lon),
+        dad=jnp.asarray(_beis_dad(jdate, jtime, year0), dtype=jnp.float64),
+        avgemis_s=f64(avgemis_s),
+        avgemis_w=f64(avgemis_w),
+        mlfac=f64(mlfac),
+    )
+
+
+def _pack_beis_met_payload(bm: BeisMet2D, dtype: np.dtype | type) -> dict[str, np.ndarray]:
+    """Serialize :class:`BeisMet2D` under ``beis_*`` keys (``dad``/``mlfac``/geometry in float64)."""
+    out: dict[str, np.ndarray] = {}
+    for name in _BEIS_MET_2D_FIELDS:
+        keep64 = name in ("sinlat", "coslat", "lon")
+        out[f"beis_{name}"] = np.asarray(getattr(bm, name), dtype=np.float64 if keep64 else dtype)
+    out["beis_dad"] = np.asarray(bm.dad, dtype=np.float64)
+    out["beis_avgemis_s"] = np.asarray(bm.avgemis_s, dtype=dtype)
+    out["beis_avgemis_w"] = np.asarray(bm.avgemis_w, dtype=dtype)
+    out["beis_mlfac"] = np.asarray(bm.mlfac, dtype=np.float64)
+    if bm.biog_scale is not None:
+        out["beis_biog_scale"] = np.asarray(bm.biog_scale, dtype=np.float64)
+    return out
+
+
+def _unpack_beis_met_payload(data) -> BeisMet2D | None:
+    """Reconstruct :class:`BeisMet2D` from ``beis_*`` ``.npz`` entries (``None`` for older bundles)."""
+    if "beis_dad" not in data:
+        return None
+    kw = {
+        name: jnp.asarray(data[f"beis_{name}"], dtype=jnp.float64)
+        for name in _BEIS_MET_2D_FIELDS
+    }
+    return BeisMet2D(
+        **kw,
+        dad=jnp.asarray(data["beis_dad"], dtype=jnp.float64),
+        avgemis_s=jnp.asarray(data["beis_avgemis_s"], dtype=jnp.float64),
+        avgemis_w=jnp.asarray(data["beis_avgemis_w"], dtype=jnp.float64),
+        mlfac=jnp.asarray(data["beis_mlfac"], dtype=jnp.float64),
+        biog_scale=(
+            jnp.asarray(data["beis_biog_scale"], dtype=jnp.float64)
+            if "beis_biog_scale" in data
+            else None
+        ),
     )
 
 
@@ -1527,6 +1721,10 @@ def save_hourly_met_bundle(
         payload.update(_pack_stage_aero_met_payload(met.stage_aero_met, dtype))
     if met.stage_bidi_met is not None:
         payload.update(_pack_stage_bidi_met_payload(met.stage_bidi_met, dtype))
+    if met.beis_met is not None:
+        payload.update(_pack_beis_met_payload(met.beis_met, dtype))
+    if met.stage_gas_met is not None:
+        payload.update(_pack_stage_gas_met_payload(met.stage_gas_met, dtype))
     if met.pv is not None:
         payload["pv"] = np.asarray(met.pv, dtype=dtype)
     if met.pvo3_lat is not None:
@@ -1681,6 +1879,8 @@ def load_hourly_met_bundle(
                 else None
             ),
             lai=jnp.asarray(data["lai"], dtype=jnp.float64) if "lai" in data else None,
+            beis_met=_unpack_beis_met_payload(data),
+            stage_gas_met=_unpack_stage_gas_met_payload(data),
         )
 
 
@@ -3697,6 +3897,8 @@ def preprocess_cmaq_netcdf_case(
     beis_soilinp_path: str | Path | None = None,
     beis_soilout_path: str | Path | None = None,
     beis_new_start: bool | None = None,
+    beis4_per_step: bool = True,
+    stage_gas_per_step: bool = True,
     enable_ssemis: bool = False,
     enable_mgemis: bool = False,
     enable_ltng: bool = False,
@@ -3741,7 +3943,17 @@ def preprocess_cmaq_netcdf_case(
       - ``enable_beis4=True``: computes biogenic VOC emissions (``beis.F``) and
         soil NO emissions (``hrno.F``, controlled by ``enable_soil_no=True``)
         via :mod:`cmaq_jax.beis4` from ``beis_norm_emis_path`` and adds them
-        to surface layer-0 gas emissions.
+        to surface layer-0 gas emissions. With ``beis4_per_step=True`` (default,
+        CMAQ ``GET_BEIS`` timing) the biogenic VOCs are left out of the hourly
+        ``emis`` and their hourly inputs are attached as ``Met3D.beis_met``
+        (:class:`cmaq_jax.beis4.BeisMet2D`) so the driver evaluates BEIS every
+        sync step at the step midpoint; soil NO stays in hourly ``emis``.
+      - ``stage_gas_per_step=True`` (default, CMAQ ``GET_DEPV`` timing; STAGE only):
+        hourly STAGE inputs are attached as ``Met3D.stage_gas_met``
+        (:class:`cmaq_jax.stage.StageGasMet2D`) and the driver recomputes gas/NR
+        ``vd`` and the stomatal HCHO bidi flux every sync step at the step
+        midpoint; the hourly ``vd`` stays in the bundle as a fallback and the
+        HCHO bidi flux is left out of hourly ``emis``.
       - ``enable_desid=True`` (or ``desid_nml_path is not None``): applies CMAQ
         ``DESID`` scaling rules (``CMAQ_Chem_Control_*.nml``) and ``AERO_EMIS.F``
         modal splitting into gas, NR, and modal aerosol emissions.
@@ -4429,9 +4641,12 @@ def preprocess_cmaq_netcdf_case(
 
             prev_jdate: int | None = None
             soil_handoff_t = (n_steps - 2) if n_steps >= 2 else 0
+            beis_dad_year0: int | None = None
             for t in range(n_steps):
                 target_ts = mf_m3d.timestamps[t]
                 jdate, jtime = target_ts
+                beis_met_t: BeisMet2D | None = None
+                stage_gas_met_t: StageGasMet2D | None = None
 
                 ep_day: dict[str, np.ndarray | float] | None = None
                 apply_daily_fert_t = False
@@ -4898,6 +5113,35 @@ def preprocess_cmaq_netcdf_case(
                                 diag_layer_profiles[t, soil_si, 0, di] += float(
                                     np.sum(soil_no_mol_s[..., mi])
                                 )
+                    if beis4_per_step:
+                        # Biogenic VOCs are evaluated per sync step in the driver
+                        # (CMAQ GET_BEIS at the step midpoint); keep only soil NO here.
+                        if beis_dad_year0 is None:
+                            beis_dad_year0 = int(jdate) // 1000
+                        beis_met_t = _build_beis_met_2d(
+                            jdate=int(jdate),
+                            jtime=int(jtime),
+                            year0=beis_dad_year0,
+                            temp2=temp2_2d,
+                            tempg=tempg_2d,
+                            q2=q2_2d,
+                            prsfc=prsfc_2d,
+                            rgrnd=rgrnd_2d,
+                            ustar=np.asarray(ustar, dtype=np.float64),
+                            ra_kw=ra_kw,
+                            rs_kw=rs_kw,
+                            lai=lai_2d,
+                            soit2=soit2_2d,
+                            lat=lat,
+                            lon=lon,
+                            avgemis_s=beis_avg_s,
+                            avgemis_w=beis_avg_w,
+                            mlfac=np.asarray(beis4_table.mlfac, dtype=np.float64),
+                        )
+                        biog_mol_s = (
+                            soil_no_mol_s if use_soil_no else np.zeros_like(biog_mol_s)
+                        )
+                    elif use_soil_no:
                         biog_mol_s = biog_mol_s + soil_no_mol_s
                     emis_mol_s[0] += biog_mol_s
 
@@ -5358,6 +5602,40 @@ def preprocess_cmaq_netcdf_case(
                     vd = np.asarray(vd_gas_j, dtype=np.float64)
                     if use_nr and len(nr_names_eff) > 0:
                         nr_vd = np.asarray(vd_nr_j, dtype=np.float64)
+                    if stage_gas_per_step:
+                        f64 = lambda a: jnp.asarray(np.asarray(a, dtype=np.float64), dtype=jnp.float64)  # noqa: E731
+                        stage_gas_met_t = StageGasMet2D(
+                            temp2=f64(temp2_2d),
+                            tempg=f64(tempg_2d),
+                            q2=f64(q2_2d),
+                            prsfc=f64(prsfc_2d),
+                            ustar=f64(ustar),
+                            radyni=f64(_conductance_from_kw(ra_kw, "radyni", "ra")),
+                            rstomi=f64(_conductance_from_kw(rs_kw, "rstomi", "rs")),
+                            rgrnd=f64(rgrnd_st),
+                            lai=f64(lai_2d),
+                            veg=f64(veg_2d),
+                            z0=f64(z0_2d),
+                            soim1=f64(soim1_2d),
+                            soim2=f64(soim2_2d_st),
+                            soit2=f64(soit2_2d_st),
+                            wsat=f64(wsat_st),
+                            wfc=f64(wfc_st),
+                            wwlt=f64(wwlt_st),
+                            wres=f64(wres_st),
+                            bslp=f64(bslp_st),
+                            snocov=f64(snocov_2d),
+                            lwmask=f64(lw_2d),
+                            ocean=f64(open_2d),
+                            szone=f64(surf_2d),
+                            seaice=f64(seaice_2d),
+                            stage_lufrac=f64(stage_lufrac_static),
+                            table=stage_table,
+                            wr=f64(wr_2d) if wr_2d is not None else None,
+                            rn=f64(rn_2d) if rn_2d is not None else None,
+                            rc=f64(rc_2d) if rc_2d is not None else None,
+                            frac_ir=f64(ep_day["frac_ir"]) if ep_day is not None else None,
+                        )
                     if enable_hcho_bidi:
                         # CMAQ v6.0 STAGE_MOD.F L578-581 & L626-648 / STAGE_vdiffacmx.F L652-661:
                         # Unconditional stomatal HCHO compensation point (Shutter et al. 2024
@@ -5372,7 +5650,8 @@ def preprocess_cmaq_netcdf_case(
                             ..., None
                         ]
                         hcho_gas_rate = np.asarray(hcho_gas_j, dtype=np.float64) * inv_zf0
-                        if np.any(hcho_gas_rate != 0.0):
+                        # Per-step STAGE adds this flux in the driver instead (CMAQ timing)
+                        if np.any(hcho_gas_rate != 0.0) and not stage_gas_per_step:
                             if emis_ppmv_s.ndim == 3:
                                 emis_ppmv_s = emis_ppmv_s + hcho_gas_rate
                             else:
@@ -5392,7 +5671,7 @@ def preprocess_cmaq_netcdf_case(
                                 )
                         if use_nr and nr_emis_ppmv_s is not None and len(nr_names_eff) > 0:
                             hcho_nr_rate = np.asarray(hcho_nr_j, dtype=np.float64) * inv_zf0
-                            if np.any(hcho_nr_rate != 0.0):
+                            if np.any(hcho_nr_rate != 0.0) and not stage_gas_per_step:
                                 if nr_emis_ppmv_s.ndim == 3:
                                     nr_emis_ppmv_s = nr_emis_ppmv_s + hcho_nr_rate
                                 else:
@@ -5534,6 +5813,7 @@ def preprocess_cmaq_netcdf_case(
                         prsfc=jnp.asarray(prsfc_2d, dtype=jnp.float64),
                         ustar=jnp.asarray(ustar, dtype=jnp.float64),
                         ra=jnp.asarray(ra_2d, dtype=jnp.float64),
+                        radyni=jnp.asarray(_conductance_from_kw(ra_kw, "radyni", "ra"), dtype=jnp.float64),
                         lai=jnp.asarray(lai_2d, dtype=jnp.float64),
                         veg=jnp.asarray(veg_2d, dtype=jnp.float64),
                         z0=jnp.asarray(z0_2d, dtype=jnp.float64),
@@ -5585,6 +5865,7 @@ def preprocess_cmaq_netcdf_case(
                     )
                     stage_bidi_met = StageBidiMet2D(
                         rs=jnp.asarray(rs_2d, dtype=jnp.float64),
+                        rstomi=jnp.asarray(_conductance_from_kw(rs_kw, "rstomi", "rs"), dtype=jnp.float64),
                         rgrnd=jnp.asarray(rgrnd_bidi, dtype=jnp.float64),
                         lwmask=jnp.asarray(lw_2d, dtype=jnp.float64),
                         soit1=jnp.asarray(soit1_bidi, dtype=jnp.float64),
@@ -5793,6 +6074,8 @@ def preprocess_cmaq_netcdf_case(
                     cloud_met=cloud_met,
                     stage_aero_met=stage_aero_met,
                     stage_bidi_met=stage_bidi_met,
+                    beis_met=beis_met_t,
+                    stage_gas_met=stage_gas_met_t,
                     pv=(
                         jnp.asarray(mf_m3d.read("PV", t, target_ts), dtype=jnp.float64)
                         if (enable_pvo3 and has_pv and lat is not None)
