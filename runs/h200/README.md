@@ -55,11 +55,11 @@ Before the first submission, open `submit_slurm.sh` or `submit_pbs.sh` and fill 
 | Step | What it runs | What it shows |
 | :--- | :--- | :--- |
 | **0** | Quick pytest. Then a 2-h forward that saves checkpoints, and a 2-h adjoint that reuses them | The install and GPU work. Checkpoint reuse works on a large GPU (it ran out of memory on a 24 GB L4) |
-| **1** | 48-h forward with CMAQ's **EBI** chemistry solver, then evaluation against the EPA reference | **Main parity result**: cmaq-jax vs CMAQ v6.0 with the same solver |
-| **2** | The same 48-h forward with **ROS3**, the solver used for all sensitivities. Evaluation vs EPA and vs step 1 | How much the solver choice matters. Also writes the hour-15/16 restarts used by steps 4 and 5 |
+| **1** | 48-h forward with CMAQ's **EBI** chemistry solver, then evaluation against the EPA reference and the 3D audits against EPA's `CCTM_CGRID` at hours 24 and 48 (every species, particle-number profiles, sulfur and NOy budgets; `01_ebi_eval_48h/parity_audits.txt`) | **Main parity result**: cmaq-jax vs CMAQ v6.0 with the same solver, at the surface and aloft |
+| **2** | The same 48-h forward with **ROS3**, the solver used for all sensitivities. Evaluation and 3D audits vs EPA, and comparison with step 1 | How much the solver choice matters. Also writes the hour-15/16 restarts used by steps 4 and 5 |
 | **3** | 23-h adjoint: Atlanta afternoon surface O3, emission footprints for 10 species. Then five 23-h forward runs with NOx scaled by 0.95/1.00/1.05 and isoprene by 0.90/1.10 | First-order sensitivity maps, checked against brute-force differences of the full model |
 | **4** | 8-h Hessian-vector product along domain-wide NOx, then a brute-force NOx/ISOP forward sweep | Second-order sensitivities, checked against real perturbed runs |
-| **5** | 8-h DDM and HDDM along the same NOx direction, cross-checked against step 4. Then a 2-h finite-difference and Taylor check | Independent AD paths agree |
+| **5** | 8-h DDM and HDDM along the same NOx direction, cross-checked against step 4. Then a 2-h finite-difference and Taylor check, which also runs the adjoint once without the stop-gradient through coarse-mode reverse ISORROPIA and compares both with finite differences | Independent AD paths agree; evidence for the stop-gradient |
 | **7** | Three daytime hours from the step-2 restart with EBI and with ROS3, the middle hour traced with the JAX profiler (about 15 min) | Where the GPU time goes, by model operator (chemistry, aerosol, clouds, transport...), for the performance section. Needs the GPU to itself |
 | 6 (optional) | Step 2 again with a 4× larger ROS3 step budget (`ros3_max_steps: 512`), compared with step 2 | Results don't depend on the ROS3 budget |
 
@@ -105,6 +105,8 @@ For example, `sbatch runs/h200/submit_slurm.sh 1`, `… 2` and `… 3` together,
 | `configs/*.yaml` | One config per run. `run_all.sh` fills in your paths and checks every key before anything starts |
 | `tools/` | Config rendering, the CMAQ sync-step check, and the small cross-check and comparison scripts |
 
+`setup.sh` checks that the bundle is the v2 one (its `BUNDLE_MANIFEST.txt` must say `Marine DMS (MGEMIS) : True`) and that the EPA folder has the `CCTM_CGRID` files the 3D audits need. It records the CPU, memory and job id in `logs/setup_report.txt`, and the exact package versions (`pip freeze`), `nvidia-smi` and JAX's environment in `logs/env_freeze.txt`.
+
 `setup.sh` also prints the synchronization step CMAQ would have chosen for each hour, recomputed from the bundle's winds with CMAQ's own rule (the EPA reference has no CMAQ logs). It should say 300 s for all hours, which is the fixed step cmaq-jax uses.
 
-Each run directory also gets `resolved_config.json` and `run_summary.json`. These record the git commit, the GPU, the chunk sizes picked, solver diagnostics and peak memory, so the results can be reproduced.
+Each run directory also gets `resolved_config.json` and `run_summary.json`. These record the git commit, the GPU, the chunk sizes picked, solver diagnostics and peak memory, so the results can be reproduced. The brute-force sweeps (steps 3 and 4) size their chunks from the GPU's memory like the forward runs and record any ROS3 cells that ran out of steps in `sweep_results.json`.

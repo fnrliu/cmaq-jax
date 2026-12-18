@@ -43,6 +43,8 @@ if str(_REPO_ROOT / "scripts") not in sys.path:
 from cmaq_jax.aero import build_aero_mech_map
 from cmaq_jax.aq_data import build_aq_data_table
 from cmaq_jax.box import CB6r5Model
+from cmaq_jax.config import parse_int_or_auto
+from cmaq_jax.hardware import format_auto_chunk_summary, resolve_auto_chunk_profile
 from cmaq_jax.driver_3d import (
     HourlyStepOutput,
     Met3D,
@@ -157,10 +159,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--ros3-max-steps", type=int, default=_ros3_def.max_steps, help="ROS3 max steps.")
     p.add_argument("--hadv-cfl", type=float, default=0.95, help="Courant limit for adaptive HADV substeps (CMAQ CTM_ADV_CFL; must match the HVP run; default 0.95 as in the EPA run scripts).")
     p.add_argument("--pvo3", action=argparse.BooleanOptionalAction, default=False, help="Upper-tropospheric PV O3 scaling (CTM_PVO3); off by default as in the EPA run scripts. Must match the HVP/adjoint run.")
-    p.add_argument("--chem-chunk-size", type=int, default=4096, help="Chemistry chunk size (default: 4096 for L4).")
-    p.add_argument("--aero-chunk-z", type=int, default=3, help="Aerosol vertical chunk size (default: 3).")
-    p.add_argument("--phot-chunk-y", type=int, default=16, help="Photolysis y chunk size (default: 16).")
-    p.add_argument("--cld-chunk-y", type=int, default=16, help="Cloud y chunk size (default: 16).")
+    p.add_argument("--chem-chunk-size", type=parse_int_or_auto, default="auto", help="Chemistry chunk size, or 'auto' (default) to size from the GPU's memory as the forward runs do.")
+    p.add_argument("--aero-chunk-z", type=parse_int_or_auto, default="auto", help="Aerosol vertical chunk size, or 'auto' (default).")
+    p.add_argument("--phot-chunk-y", type=parse_int_or_auto, default="auto", help="Photolysis y chunk size, or 'auto' (default).")
+    p.add_argument("--cld-chunk-y", type=parse_int_or_auto, default="auto", help="Cloud y chunk size, or 'auto' (default).")
     p.add_argument(
         "--hvp-npz",
         type=Path,
@@ -322,10 +324,25 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         dt_min=args.ros3_dt_min,
         max_steps=args.ros3_max_steps,
     )
-    chem_chunk = min(args.chem_chunk_size, nz * ny * nx) if args.chem_chunk_size > 0 else None
-    aero_chunk = min(args.aero_chunk_z, nz) if args.aero_chunk_z > 0 else None
-    phot_chunk = min(args.phot_chunk_y, ny) if args.phot_chunk_y > 0 else None
-    cld_chunk = min(args.cld_chunk_y, ny) if args.cld_chunk_y > 0 else None
+    # Forward-only runs: size chunks from the device's memory like run_12se1_gpu.py (mode="forward"),
+    # unless explicit sizes are given. No rematerialization is needed without AD.
+    chunk_profile = resolve_auto_chunk_profile(
+        nz=nz,
+        ny=ny,
+        nx=nx,
+        mode="forward",
+        precision=args.precision,
+        chem_chunk_size=args.chem_chunk_size,
+        aero_chunk_z=args.aero_chunk_z,
+        phot_chunk_y=args.phot_chunk_y,
+        cld_chunk_y=args.cld_chunk_y,
+        checkpoint_chunks=False,
+        checkpoint_operators=False,
+    )
+    chem_chunk = chunk_profile.chem_chunk_size
+    aero_chunk = chunk_profile.aero_chunk_z
+    phot_chunk = chunk_profile.phot_chunk_y
+    cld_chunk = chunk_profile.cld_chunk_y
 
     @jax.jit
     def _step_scaled_hour(
@@ -333,7 +350,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         met_s: Met3D,
         met_e: Met3D,
         scale_vec: jax.Array,
-    ) -> tuple[State3D, jax.Array, jax.Array]:
+    ) -> tuple[State3D, jax.Array, jax.Array, jax.Array, jax.Array]:
         ms_s = _scale_met_emissions(
             met_s,
             scale_vec,
@@ -395,6 +412,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             cld_checkpoint_chunks=False,
             aqchem_smooth_ph=args.aqchem_smooth_ph,
             precision=args.precision,
+            return_ros3_diagnostics=True,
         )
         o3_obj = _compute_objective(
             hr_out,
@@ -404,7 +422,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             receptor_mask=receptor_mask,
         )
         sfc_o3_ppb = jnp.asarray(hr_out.aconc[0, :, :, o3_idx], dtype=jnp.float64) * 1.0e3
-        return hr_out.state_end, o3_obj, sfc_o3_ppb
+        rd = hr_out.ros3_diag
+        if rd is None:
+            unfin, nsteps = jnp.asarray(0, jnp.int32), jnp.asarray(0, jnp.int32)
+        else:
+            unfin, nsteps = jnp.asarray(rd.unfinished_cells, jnp.int32), jnp.asarray(rd.max_steps_used, jnp.int32)
+        return hr_out.state_end, o3_obj, sfc_o3_ppb, unfin, nsteps
 
     # Build scenario list: (label, alpha_nox, alpha_isop)
     nox_scales = _parse_float_list(args.nox_scales)
@@ -422,6 +445,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
     print(f"Window    : hours {args.start_hour}..{args.start_hour + n_hours - 1} ({n_hours}h), obj_hours={active_obj_hours[0]}..{active_obj_hours[-1]}", flush=True)
     print(f"Receptor  : {receptor_meta}", flush=True)
     print(f"Scenarios : {len(scenarios)} total -> {[s[0] for s in scenarios]}", flush=True)
+    print(f"Hardware  : {format_auto_chunk_summary(chunk_profile)}", flush=True)
 
     results: list[dict[str, object]] = []
     sfc_o3_maps: dict[str, np.ndarray] = {}
@@ -432,12 +456,16 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         st = state0
         hourly_o3 = []
         mean_sfc_o3 = np.zeros((ny, nx), dtype=np.float64)
+        ros3_unfinished = 0
+        ros3_max_steps_used = 0
 
         t_sc = time.perf_counter()
         for offset in range(n_hours):
-            st, o3_val, sfc_map = _step_scaled_hour(
+            st, o3_val, sfc_map, unfin_h, nsteps_h = _step_scaled_hour(
                 st, met_hours[offset], met_hours[offset + 1], scale_vec
             )
+            ros3_unfinished += int(jax.device_get(unfin_h))
+            ros3_max_steps_used = max(ros3_max_steps_used, int(jax.device_get(nsteps_h)))
             o3_f = float(jax.device_get(o3_val))
             hourly_o3.append(o3_f)
             if hour_weights_np[offset] > 0.0:
@@ -456,6 +484,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             "hourly_o3_ppb": hourly_o3,
             "elapsed_sec": elapsed_sc,
             "peak_vram_gb": vram_gb,
+            "ros3_unfinished_cells": ros3_unfinished,
+            "ros3_max_steps_used": ros3_max_steps_used,
         }
 
         extra_msg = ""
@@ -475,7 +505,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         vram_str = f" | vram={vram_gb:.2f}GB" if vram_gb is not None else ""
         print(
             f"[{idx + 1:02d}/{len(scenarios):02d}] {label:22s} | O3={obj_o3:.6f} ppb | "
-            f"dt={elapsed_sc:6.1f}s{vram_str}{extra_msg}",
+            f"dt={elapsed_sc:6.1f}s{vram_str} | ros3_unfinished={ros3_unfinished} max_steps={ros3_max_steps_used}{extra_msg}",
             flush=True,
         )
 
@@ -497,6 +527,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
                 "enable_sfc_hono": bool(sfc_hono_enabled),
                 "hadv_cfl": float(args.hadv_cfl),
                 "enable_pvo3": bool(pvo3_enabled),
+                "chunks": {
+                    "chem_chunk_size": chem_chunk,
+                    "aero_chunk_z": aero_chunk,
+                    "phot_chunk_y": phot_chunk,
+                    "cld_chunk_y": cld_chunk,
+                },
             },
             "hvp_ref": hvp_ref,
             "scenarios": results,
@@ -530,6 +566,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         )
 
     payload["isop_cross_check"] = isop_check_summary
+    payload["ros3_unfinished_cells_total"] = int(sum(int(r.get("ros3_unfinished_cells", 0)) for r in results))
     payload["total_elapsed_sec"] = time.perf_counter() - t_all_start
     _atomic_write_json(out_dir / "sweep_results.json", payload)
     np.savez_compressed(out_dir / "sweep_surface_o3.npz", **sfc_o3_maps)

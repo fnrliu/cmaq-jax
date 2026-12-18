@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Slurm batch wrapper. Edit the #SBATCH lines for your cluster (partition/account), then:
-#   sbatch runs/h200/submit_slurm.sh          # steps 0-5
+#   sbatch runs/h200/submit_slurm.sh          # steps 0-5 and 7
 #   sbatch runs/h200/submit_slurm.sh 0        # smoke test only
 #   sbatch runs/h200/submit_slurm.sh 1 2      # chosen steps
 # Submit from the repository root. If the job hits its time limit, submit it again:

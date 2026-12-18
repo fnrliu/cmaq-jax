@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # PBS / Torque batch wrapper. Edit the #PBS lines for your cluster (queue/project), then:
-#   qsub runs/h200/submit_pbs.sh                       # steps 0-5
+#   qsub runs/h200/submit_pbs.sh                       # steps 0-5 and 7
 #   qsub -v STEPS="0" runs/h200/submit_pbs.sh          # smoke test only
 #   qsub -v STEPS="1 2" runs/h200/submit_pbs.sh        # chosen steps
 # Submit from the repository root. If the job hits its wall time, submit it again:

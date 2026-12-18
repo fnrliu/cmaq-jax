@@ -42,7 +42,10 @@ def main() -> int:
     for tmpl in sorted((H200 / "configs").glob("*.yaml")):
         text = string.Template(tmpl.read_text()).substitute(env)
         dst = out_dir / tmpl.name
-        dst.write_text(text)
+        # Atomic replace: several jobs (one per GPU) may render the same folder at once.
+        tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+        tmp.write_text(text)
+        os.replace(tmp, dst)
         raw = load_config_file(dst)
         for section, script in SECTION_SCRIPT.items():
             if section not in raw:

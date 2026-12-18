@@ -15,4 +15,5 @@ verify:
   fd_eps: 1.0e-4
   skip_second_order: false
   taylor_deltas: [-0.2, -0.5]
+  compare_coarse_rev_stop_grad: true   # adjoint with and without the coarse-mode reverse-ISORROPIA stop-gradient, vs FD
   hadv_cfl: 0.95                   # CMAQ CTM_ADV_CFL in the EPA 12SE1 run script

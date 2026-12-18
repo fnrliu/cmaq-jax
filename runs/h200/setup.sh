@@ -65,10 +65,21 @@ fail=0
 for f in grid.npz init_state.npz; do
   if [[ -f "${BUNDLE_DIR}/${f}" ]]; then say "ok   bundle/${f}"; else say "MISSING bundle/${f}"; fail=1; fi
 done
+if [[ -f "${BUNDLE_DIR}/BUNDLE_MANIFEST.txt" ]]; then
+  cp "${BUNDLE_DIR}/BUNDLE_MANIFEST.txt" "${OUT_ROOT}/logs/BUNDLE_MANIFEST.txt"
+  mg=$(grep -m1 'MGEMIS' "${BUNDLE_DIR}/BUNDLE_MANIFEST.txt" || true)
+  if [[ "${mg}" == *True* ]]; then
+    say "ok   bundle manifest (v2: ${mg//  / })"
+  else
+    say "WRONG BUNDLE: BUNDLE_MANIFEST.txt has no 'Marine DMS (MGEMIS) : True' line. Use bundle_12se1_48h_v2."; fail=1
+  fi
+else
+  say "MISSING bundle/BUNDLE_MANIFEST.txt (use bundle_12se1_48h_v2)"; fail=1
+fi
 n_hours=$(find "${BUNDLE_DIR}/hourly" -maxdepth 1 -name 'hour_*' 2>/dev/null | wc -l | tr -d ' ')
 say "bundle hourly frames: ${n_hours} (need 48)"
 [[ "${n_hours}" -ge 48 ]] || fail=1
-for pat in 'CCTM_ACONC*' 'CCTM_DRYDEP*' 'CCTM_WETDEP1*'; do
+for pat in 'CCTM_ACONC*' 'CCTM_DRYDEP*' 'CCTM_WETDEP1*' 'CCTM_CGRID*'; do
   n=$(find "${REF_DIR}" -maxdepth 1 -name "${pat}" 2>/dev/null | wc -l | tr -d ' ')
   if [[ "${n}" -ge 2 ]]; then say "ok   reference ${pat} (${n} files)"; else say "MISSING reference ${pat} (found ${n}, need 2 days)"; fail=1; fi
 done
@@ -77,6 +88,15 @@ say "reference CCTM_ELMO* files: ${n}"
 say "-- CMAQ sync step recomputed from the bundle winds (the EPA reference has no CMAQ logs)"
 python "${REPO_DIR}/runs/h200/tools/cmaq_sync_steps.py" "${BUNDLE_DIR}" \
   --out "${OUT_ROOT}/logs/cmaq_sync_steps.json" 2>&1 | tee -a "${REPORT}" || say "(sync-step check failed; not fatal)"
+ENV_FREEZE="${OUT_ROOT}/logs/env_freeze.txt"
+{
+  echo "# python packages"; python -m pip freeze 2>/dev/null
+  echo; echo "# nvidia-smi"; nvidia-smi 2>/dev/null || true
+  echo; echo "# nvidia-smi -q (GPU, driver, clocks, ECC)"; nvidia-smi -q 2>/dev/null | head -200 || true
+  echo; echo "# jax backend"; python -c 'import jax; print(jax.devices()); jax.print_environment_info()' 2>&1
+  echo; echo "# uname"; uname -a
+} > "${ENV_FREEZE}" 2>&1 || true
+say "environment snapshot: ${ENV_FREEZE}"
 df -h "${OUT_ROOT}" | tail -1 | awk '{print "free space on OUT_ROOT: " $4}' | tee -a "${REPORT}"
 
 if [[ "${fail}" -ne 0 ]]; then

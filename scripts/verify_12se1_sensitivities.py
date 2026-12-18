@@ -747,81 +747,87 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
     # 4b. Optional side-by-side comparison of volinorg_stop_grad_coarse_rev=True vs. False vs. FD
     coarse_rev_comparison: dict[str, object] | None = None
     if args.compare_coarse_rev_stop_grad and aero_enabled:
-        alt_flag = not volinorg_stop_grad_coarse_rev
-        step_alt = _make_hour_fn(smooth_ph=True, stop_grad_coarse_rev=alt_flag)
-        t0 = time.perf_counter()
-        alt_adj_res = run_hourly_adjoint(
-            step_alt,
-            state0,
-            hour_controls,
-            n_hours,
-            hour_static=_load_met_pair,
-            hour_loss_fn=_hour_loss,
-            hour_loss_aux=hour_loss_aux,
-            init_wdep=cldproc_enabled,
-        )
-        jax.block_until_ready(alt_adj_res.loss)
-        timings["adjoint_alt_coarse_rev_s"] = time.perf_counter() - t0
-        alt_adj_by_spc = np.sum(
-            np.stack([np.asarray(g, dtype=np.float64) for g in alt_adj_res.hour_grads], axis=0),
-            axis=0,
-        )
-        if volinorg_stop_grad_coarse_rev:
-            adj_sg_true = adj_by_spc
-            adj_sg_false = alt_adj_by_spc
-        else:
-            adj_sg_true = alt_adj_by_spc
-            adj_sg_false = adj_by_spc
+        # Diagnostic only: without the stop-gradient the reverse coarse-mode ISORROPIA can blow up.
+        # Record whatever happens (including NaN/inf or an exception) instead of failing the step.
+        try:
+            alt_flag = not volinorg_stop_grad_coarse_rev
+            step_alt = _make_hour_fn(smooth_ph=True, stop_grad_coarse_rev=alt_flag)
+            t0 = time.perf_counter()
+            alt_adj_res = run_hourly_adjoint(
+                step_alt,
+                state0,
+                hour_controls,
+                n_hours,
+                hour_static=_load_met_pair,
+                hour_loss_fn=_hour_loss,
+                hour_loss_aux=hour_loss_aux,
+                init_wdep=cldproc_enabled,
+            )
+            jax.block_until_ready(alt_adj_res.loss)
+            timings["adjoint_alt_coarse_rev_s"] = time.perf_counter() - t0
+            alt_adj_by_spc = np.sum(
+                np.stack([np.asarray(g, dtype=np.float64) for g in alt_adj_res.hour_grads], axis=0),
+                axis=0,
+            )
+            if volinorg_stop_grad_coarse_rev:
+                adj_sg_true = adj_by_spc
+                adj_sg_false = alt_adj_by_spc
+            else:
+                adj_sg_true = alt_adj_by_spc
+                adj_sg_false = adj_by_spc
 
-        fd_by_spc: dict[str, float] = {}
-        u_base = np.ones((n_ctrl,), dtype=np.float64)
-        for k, s in enumerate(ctrl_names):
-            u_p = u_base.copy()
-            u_m = u_base.copy()
-            u_p[k] += eps
-            u_m[k] -= eps
-            lp_k, _ = _eval_forward_vec(jnp.asarray(u_p), exact_ph=False)
-            lm_k, _ = _eval_forward_vec(jnp.asarray(u_m), exact_ph=False)
-            fd_by_spc[s] = (lp_k - lm_k) / (2.0 * eps)
+            fd_by_spc: dict[str, float] = {}
+            u_base = np.ones((n_ctrl,), dtype=np.float64)
+            for k, s in enumerate(ctrl_names):
+                u_p = u_base.copy()
+                u_m = u_base.copy()
+                u_p[k] += eps
+                u_m[k] -= eps
+                lp_k, _ = _eval_forward_vec(jnp.asarray(u_p), exact_ph=False)
+                lm_k, _ = _eval_forward_vec(jnp.asarray(u_m), exact_ph=False)
+                fd_by_spc[s] = (lp_k - lm_k) / (2.0 * eps)
 
-        per_species: dict[str, dict[str, float]] = {}
-        for k, s in enumerate(ctrl_names):
-            g_true = float(adj_sg_true[k])
-            g_false = float(adj_sg_false[k])
-            g_fd = float(fd_by_spc[s])
-            per_species[s] = {
-                "adj_stop_grad_true": g_true,
-                "adj_stop_grad_false": g_false,
-                "fd": g_fd,
-                "rel_diff_true_vs_fd": _rel_diff(g_true, g_fd),
-                "rel_diff_false_vs_fd": _rel_diff(g_false, g_fd),
-                "rel_diff_true_vs_false": _rel_diff(g_true, g_false),
+            per_species: dict[str, dict[str, float]] = {}
+            for k, s in enumerate(ctrl_names):
+                g_true = float(adj_sg_true[k])
+                g_false = float(adj_sg_false[k])
+                g_fd = float(fd_by_spc[s])
+                per_species[s] = {
+                    "adj_stop_grad_true": g_true,
+                    "adj_stop_grad_false": g_false,
+                    "fd": g_fd,
+                    "rel_diff_true_vs_fd": _rel_diff(g_true, g_fd),
+                    "rel_diff_false_vs_fd": _rel_diff(g_false, g_fd),
+                    "rel_diff_true_vs_false": _rel_diff(g_true, g_false),
+                }
+            tot_true = float(np.sum(adj_sg_true))
+            tot_false = float(np.sum(adj_sg_false))
+            coarse_rev_comparison = {
+                "total_adj_stop_grad_true": tot_true,
+                "total_adj_stop_grad_false": tot_false,
+                "total_fd": fd_d1,
+                "rel_diff_true_vs_fd": _rel_diff(tot_true, fd_d1),
+                "rel_diff_false_vs_fd": _rel_diff(tot_false, fd_d1),
+                "rel_diff_true_vs_false": _rel_diff(tot_true, tot_false),
+                "by_species": per_species,
             }
-        tot_true = float(np.sum(adj_sg_true))
-        tot_false = float(np.sum(adj_sg_false))
-        coarse_rev_comparison = {
-            "total_adj_stop_grad_true": tot_true,
-            "total_adj_stop_grad_false": tot_false,
-            "total_fd": fd_d1,
-            "rel_diff_true_vs_fd": _rel_diff(tot_true, fd_d1),
-            "rel_diff_false_vs_fd": _rel_diff(tot_false, fd_d1),
-            "rel_diff_true_vs_false": _rel_diff(tot_true, tot_false),
-            "by_species": per_species,
-        }
-        print(
-            f"[coarse_rev_stop_grad] sum(True)={tot_true:+.8e} | sum(False)={tot_false:+.8e} | "
-            f"FD={fd_d1:+.8e} | rel(True,FD)={coarse_rev_comparison['rel_diff_true_vs_fd']:.3e} | "
-            f"rel(False,FD)={coarse_rev_comparison['rel_diff_false_vs_fd']:.3e}",
-            flush=True,
-        )
-        for s, rec in per_species.items():
             print(
-                f"  [{s:>6s}] stop_grad=True: {rec['adj_stop_grad_true']:+.6e} "
-                f"(rel vs FD {rec['rel_diff_true_vs_fd']:.2e}) | "
-                f"False: {rec['adj_stop_grad_false']:+.6e} "
-                f"(rel vs FD {rec['rel_diff_false_vs_fd']:.2e}) | FD: {rec['fd']:+.6e}",
+                f"[coarse_rev_stop_grad] sum(True)={tot_true:+.8e} | sum(False)={tot_false:+.8e} | "
+                f"FD={fd_d1:+.8e} | rel(True,FD)={coarse_rev_comparison['rel_diff_true_vs_fd']:.3e} | "
+                f"rel(False,FD)={coarse_rev_comparison['rel_diff_false_vs_fd']:.3e}",
                 flush=True,
             )
+            for s, rec in per_species.items():
+                print(
+                    f"  [{s:>6s}] stop_grad=True: {rec['adj_stop_grad_true']:+.6e} "
+                    f"(rel vs FD {rec['rel_diff_true_vs_fd']:.2e}) | "
+                    f"False: {rec['adj_stop_grad_false']:+.6e} "
+                    f"(rel vs FD {rec['rel_diff_false_vs_fd']:.2e}) | FD: {rec['fd']:+.6e}",
+                    flush=True,
+                )
+        except Exception as exc:  # noqa: BLE001
+            coarse_rev_comparison = {"error": f"{type(exc).__name__}: {exc}"[:2000]}
+            print(f"[coarse_rev_stop_grad] comparison failed: {coarse_rev_comparison['error']}", flush=True)
 
     # 5. 2nd-order HDDM, HVP, and centered FD of DDM
     second_order: dict[str, object] | None = None

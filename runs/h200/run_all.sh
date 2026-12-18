@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run the cmaq-jax H200 runs in order on one GPU.
 #
-#   bash runs/h200/run_all.sh            # steps 0-5 (the full set)
+#   bash runs/h200/run_all.sh            # steps 0-5 and 7 (the full set)
 #   bash runs/h200/run_all.sh 0          # only the smoke test
 #   bash runs/h200/run_all.sh 1 2        # chosen steps
 #   bash runs/h200/run_all.sh 6          # optional extra (ros3_max_steps check)
@@ -14,6 +14,7 @@
 #   4  8-h Atlanta O3 HVP + brute-force NOx/ISOP sweep                (needs 2)
 #   5  8-h DDM and HDDM cross-check against 4, 2-h AD/FD verification (needs 2; cross-check needs 4)
 #   6  optional: step 2 with ros3_max_steps 512, compared with step 2 (needs 2)
+#   7  operator time profile, EBI and ROS3, one traced daytime hour each   (needs 2; GPU to itself)
 #
 # Every finished part leaves a marker in $OUT_ROOT/.done/, so after a crash or a
 # wall-time kill just submit the same command again: finished parts are skipped,
@@ -66,6 +67,21 @@ need() {
 }
 
 run_model() { python scripts/run_12se1_gpu.py "${CFG}/$1"; }
+# 3D parity audits against EPA's CCTM_CGRID (hours 24 and 48): every CGRID species, particle-number
+# profiles by layer band (edge vs interior), and the sulfur and NOy budgets. Text goes to the eval folder.
+audits() {
+  local run="${OUT_ROOT}/$1" out="${OUT_ROOT}/$2/parity_audits.txt"
+  mkdir -p "${OUT_ROOT}/$2"
+  {
+    echo "===== $1: CGRID audit"
+    python tools/parity/cgrid_audit.py "${REF_DIR}" "${run}" "${BUNDLE_DIR}" 0.10 NUMATKN,NUMACC,SRFATKN,SRFACC || echo "!! cgrid_audit failed (exit $?); the runs themselves are unaffected"
+    echo "===== $1: sulfur budget"
+    python tools/parity/sulfur_budget.py "${REF_DIR}" "${run}" "${BUNDLE_DIR}" || echo "!! sulfur_budget failed (exit $?); the runs themselves are unaffected"
+    echo "===== $1: NOy budget"
+    python tools/parity/noy_budget.py "${REF_DIR}" "${run}" "${BUNDLE_DIR}" || echo "!! noy_budget failed (exit $?); the runs themselves are unaffected"
+  } > "${out}"
+  echo "wrote ${out}"
+}
 evaluate() { python scripts/evaluate_12se1.py "${CFG}/$1"; }
 
 for step in "${STEPS[@]}"; do
@@ -79,10 +95,12 @@ for step in "${STEPS[@]}"; do
     1)
       part 01_ebi_forward run_model 01_ebi_forward_48h.yaml
       part 01_ebi_evaluate evaluate 01_ebi_forward_48h.yaml
+      part 01_ebi_audits audits 01_ebi_forward_48h 01_ebi_eval_48h
       ;;
     2)
       part 02_ros3_forward run_model 02_ros3_forward_48h.yaml
       part 02_ros3_evaluate evaluate 02_ros3_forward_48h.yaml
+      part 02_ros3_audits audits 02_ros3_forward_48h 02_ros3_eval_48h
       if [[ -f "${OUT_ROOT}/01_ebi_forward_48h/run_summary.json" ]]; then
         part 02_ebi_vs_ros3 python runs/h200/tools/compare_forward.py \
           "${OUT_ROOT}/01_ebi_forward_48h" "${OUT_ROOT}/02_ros3_forward_48h" \
