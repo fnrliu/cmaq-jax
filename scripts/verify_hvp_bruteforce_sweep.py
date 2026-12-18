@@ -54,7 +54,8 @@ from cmaq_jax.driver_3d import (
     cast_state3d_for_precision,
     run_3d_hour,
 )
-from cmaq_jax.io_cmaq import HourlyBundleLoader, load_bundle_mech_name, load_init_state_bundle
+from cmaq_jax.aero_data import check_aero_icbc
+from cmaq_jax.io_cmaq import HourlyBundleLoader, load_bundle_mech_name, load_init_state_bundle, load_init_state_metadata
 from cmaq_jax.isorropia import isorropia_compat_from_config
 from cmaq_jax.mechanisms import DEFAULT_MECHANISM, get_mechanism_spec, normalize_mechanism_name
 from cmaq_jax.phot_data import load_csqy_data, load_optics_data
@@ -159,6 +160,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--ros3-max-steps", type=int, default=_ros3_def.max_steps, help="ROS3 max steps.")
     p.add_argument("--hadv-cfl", type=float, default=0.95, help="Courant limit for adaptive HADV substeps (CMAQ CTM_ADV_CFL; must match the HVP run; default 0.95 as in the EPA run scripts).")
     p.add_argument("--pvo3", action=argparse.BooleanOptionalAction, default=False, help="Upper-tropospheric PV O3 scaling (CTM_PVO3); off by default as in the EPA run scripts. Must match the HVP/adjoint run.")
+    p.add_argument(
+        "--aero-icbc-check",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Apply CMAQ CHECK_AERO_ICBC to the initial state at a new start (no --resume-from) and to the "
+        "boundary conditions each sync step, as run_12se1_gpu.py does (default: True). Must match the run "
+        "being verified.",
+    )
     p.add_argument("--chem-chunk-size", type=parse_int_or_auto, default="auto", help="Chemistry chunk size, or 'auto' (default) to size from the GPU's memory as the forward runs do.")
     p.add_argument("--aero-chunk-z", type=parse_int_or_auto, default="auto", help="Aerosol vertical chunk size, or 'auto' (default).")
     p.add_argument("--phot-chunk-y", type=parse_int_or_auto, default="auto", help="Photolysis y chunk size, or 'auto' (default).")
@@ -252,6 +261,13 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         state0, _ = load_init_state_bundle(args.resume_from)
     else:
         state0 = loader.init_state
+    if args.resume_from is None and args.aero_icbc_check and state0.aero is not None:
+        # Same new-start IC fix as run_12se1_gpu.py (CMAQ load_cgrid.F -> CHECK_AERO_ICBC), so the
+        # perturbed runs start from exactly the state the adjoint/forward run used.
+        if bool(load_init_state_metadata(Path(args.bundle_dir) / "init_state.npz").get("new_start", True)):
+            state0 = dataclasses.replace(
+                state0, aero=check_aero_icbc(state0.aero, aero_map.aero_table, lm2wet=False, use_m2=True, is_bc=False)
+            )
     n_avail = len(loader)
     n_hours = min(args.hours, n_avail - args.start_hour)
     if n_hours <= 0:
@@ -413,6 +429,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             aqchem_smooth_ph=args.aqchem_smooth_ph,
             precision=args.precision,
             return_ros3_diagnostics=True,
+            aero_icbc_check=args.aero_icbc_check,
         )
         o3_obj = _compute_objective(
             hr_out,

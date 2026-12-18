@@ -62,7 +62,8 @@ from cmaq_jax.driver_3d import (
     run_hourly_adjoint,
     run_hourly_hvp,
 )
-from cmaq_jax.io_cmaq import HourlyBundleLoader, load_bundle_mech_name, load_init_state_bundle
+from cmaq_jax.aero_data import check_aero_icbc
+from cmaq_jax.io_cmaq import HourlyBundleLoader, load_bundle_mech_name, load_init_state_bundle, load_init_state_metadata
 from cmaq_jax.mechanisms import (
     DEFAULT_MECHANISM,
     SUPPORTED_MECHANISMS,
@@ -208,6 +209,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--ros3-max-steps", type=int, default=_ros3_def.max_steps, help="ROS3 max substeps.")
     p.add_argument("--vdiff-n-substeps", type=int, default=None, help="Optional fixed static VDIFF substeps.")
     p.add_argument("--hadv-n-substeps", type=int, default=None, help="Optional fixed static HADV substeps.")
+    p.add_argument(
+        "--aero-icbc-check",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Apply CMAQ CHECK_AERO_ICBC to the initial state at a new start (no --resume-from) and to the "
+        "boundary conditions each sync step, as run_12se1_gpu.py does (default: True).",
+    )
     p.add_argument("--hadv-cfl", type=float, default=0.95, help="Courant limit for adaptive HADV substeps (CMAQ CTM_ADV_CFL). Default 0.95 as in the EPA CMAQ v6.0 run scripts (CMAQ's code default is 0.75).")
     p.add_argument("--hdiff-n-substeps", type=int, default=None, help="Optional fixed static HDIFF substeps.")
     p.add_argument("--grav-setl-max-substeps", type=int, default=11, help="Bounded GRAV_SETL CFL substep budget (default: 11).")
@@ -377,6 +385,12 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         if args.resume_from is not None
         else loader.init_state
     )
+    if args.resume_from is None and args.aero_icbc_check and state0.aero is not None:
+        # Same new-start IC fix as run_12se1_gpu.py (CMAQ load_cgrid.F -> CHECK_AERO_ICBC).
+        if bool(load_init_state_metadata(Path(args.bundle_dir) / "init_state.npz").get("new_start", True)):
+            state0 = dataclasses.replace(
+                state0, aero=check_aero_icbc(state0.aero, aero_table, lm2wet=False, use_m2=True, is_bc=False)
+            )
     if args.disable_aero:
         state0 = dataclasses.replace(state0, aero=None, nr_conc=None, aero_ddep=None, nr_ddep=None)
 
@@ -557,6 +571,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                 ms_s,
                 grid,
                 met_end=me_s,
+                aero_icbc_check=args.aero_icbc_check,
                 n_steps=args.steps_per_hour,
                 dt_sec=args.dt_sec,
                 ros3_config=ros3_cfg,

@@ -7,7 +7,7 @@ from pathlib import Path
 from test_12se1_cli import LEGACY_PRE_PHYSICS, _build_epa_layout_mini_12se1, _load_script_module
 
 
-def test_sweep_auto_chunks_and_ros3_diagnostics(tmp_path: Path) -> None:
+def test_sweep_auto_chunks_and_ros3_diagnostics(tmp_path: Path, monkeypatch) -> None:
     prep = _load_script_module("scripts/preprocess_12se1.py", "preprocess_12se1_sweep")
     sweep = _load_script_module("scripts/verify_hvp_bruteforce_sweep.py", "verify_sweep_t")
     parser = sweep.build_arg_parser()
@@ -21,6 +21,16 @@ def test_sweep_auto_chunks_and_ros3_diagnostics(tmp_path: Path) -> None:
                                "dates": "2022-07-01,2022-07-02"}))
     prep.main([str(cfg)])
 
+    # New start: the sweep must apply the same IC size-distribution check as run_12se1_gpu.py.
+    calls = {"ic": 0}
+    real_check = sweep.check_aero_icbc
+
+    def counting(*a, **k):
+        if k.get("is_bc") is False:
+            calls["ic"] += 1
+        return real_check(*a, **k)
+
+    monkeypatch.setattr(sweep, "check_aero_icbc", counting)
     out = tmp_path / "sweep"
     payload = sweep.main([
         "--bundle-dir", str(bundle), "--output-dir", str(out), "--cache-dir", str(tmp_path / "xla"),
@@ -35,5 +45,6 @@ def test_sweep_auto_chunks_and_ros3_diagnostics(tmp_path: Path) -> None:
     assert payload["ros3_unfinished_cells_total"] == total
     chunks = payload["config"]["chunks"]
     assert set(chunks) == {"chem_chunk_size", "aero_chunk_z", "phot_chunk_y", "cld_chunk_y"}
+    assert calls["ic"] == 1
     saved = json.loads((out / "sweep_results.json").read_text())
     assert saved["ros3_unfinished_cells_total"] == total
