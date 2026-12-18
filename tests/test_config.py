@@ -811,3 +811,61 @@ def test_isorropia_sulfate_poor_yaml_config(tmp_path: Path):
             mod.build_arg_parser(), [str(root / cfg_rel)], section=section, required_fields=("bundle_dir", "output_dir")
         )
         assert a.isorropia_sulfate_poor == "cmaq"
+
+
+def test_phot_aero_optics_yaml_config(tmp_path: Path):
+    """`physics.phot_aero_optics` defaults to True (EPA parity), accepts bools in YAML, no new CLI flags."""
+    run_mod = _load_script_module("scripts/run_12se1_gpu.py", "_test_run_phot_aero_cfg")
+
+    # Omitted -> True (EPA default)
+    cfg_default = tmp_path / "default.yaml"
+    cfg_default.write_text("bundle_dir: ./b\noutput_dir: ./o\n", encoding="utf-8")
+    args_default = parse_yaml_only_config(
+        run_mod.build_arg_parser(), [str(cfg_default)], section="run", required_fields=("bundle_dir", "output_dir")
+    )
+    assert args_default.phot_aero_optics is True
+
+    # Explicit false -> False (previous aerosol-free photolysis)
+    cfg_off = tmp_path / "off.yaml"
+    cfg_off.write_text(
+        "bundle_dir: ./b\noutput_dir: ./o\nphysics:\n  phot_aero_optics: false\n",
+        encoding="utf-8",
+    )
+    args_off = parse_yaml_only_config(
+        run_mod.build_arg_parser(), [str(cfg_off)], section="run", required_fields=("bundle_dir", "output_dir")
+    )
+    assert args_off.phot_aero_optics is False
+
+    # Non-boolean rejected
+    cfg_bad = tmp_path / "bad.yaml"
+    cfg_bad.write_text(
+        "bundle_dir: ./b\noutput_dir: ./o\nphysics:\n  phot_aero_optics: yes\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="expects a boolean"):
+        parse_yaml_only_config(
+            run_mod.build_arg_parser(), [str(cfg_bad)], section="run", required_fields=("bundle_dir", "output_dir")
+        )
+
+    # CLI flags rejected (YAML-only)
+    with pytest.raises(SystemExit):
+        parse_yaml_only_config(
+            run_mod.build_arg_parser(),
+            [str(cfg_default), "--no-phot-aero-optics"],
+            section="run",
+            required_fields=("bundle_dir", "output_dir"),
+        )
+
+    # Shipped run configs parse with phot_aero_optics=True
+    root = Path(__file__).resolve().parents[1]
+    for cfg_rel in (
+        "configs/12se1_cmaq_v6.0_benchmark_parity.yaml",
+        "configs/run_12se1.yaml",
+        "configs/12se1_atlanta_o3_adjoint.yaml",
+        "configs/12se1_atlanta_o3_hvp.yaml",
+        "configs/cracmm3_template.yaml",
+    ):
+        a = parse_yaml_only_config(
+            run_mod.build_arg_parser(), [str(root / cfg_rel)], section="run", required_fields=("bundle_dir", "output_dir")
+        )
+        assert a.phot_aero_optics is True

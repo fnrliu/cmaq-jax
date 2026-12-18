@@ -66,6 +66,7 @@ run:
     cldproc: true
     phot_cloud_optics: true
     phot_acm_cloud: true
+    phot_aero_optics: true
     online_aero_depv: true
     abflux: true
     sfc_hono: true                   # CTM_SFC_HONO=Y, as in the EPA CRACMM3 run script (needs LAI in the bundle)

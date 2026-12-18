@@ -79,124 +79,125 @@ class AeroSpeciesMeta:
     charge: int  # Ionic valence for electroneutrality charge balance
     is_om: bool  # True for organic matter species
     kappa_org: float  # Hygroscopicity parameter for OA [dimensionless]
+    optic_surr: str = "DUST"  # Refractive-index optical surrogate (AERO_DATA.F aerolist%optic_surr)
     min_conc: float = CONMIN  # [ug m^-3]
 
 
 # Master species table in exact CMAQ AERO_DATA.F `aerolist` order.
-# Densities [kg m^-3], flags, charges, and kappaorg values match AERO_DATA.F L239-417.
+# Densities [kg m^-3], flags, charges, kappaorg, and optic_surr values match AERO_DATA.F L239-417.
 AEROLIST_META: tuple[AeroSpeciesMeta, ...] = (
-    AeroSpeciesMeta("ASO4", 1800.0, False, False, -2, False, 0.00),
-    AeroSpeciesMeta("ANO3", 1800.0, False, False, -1, False, 0.00),
-    AeroSpeciesMeta("ACL", 2200.0, False, False, -1, False, 0.00),
-    AeroSpeciesMeta("ANH4", 1800.0, False, False, 1, False, 0.00),
-    AeroSpeciesMeta("ANA", 2200.0, False, False, 1, False, 0.00),
-    AeroSpeciesMeta("AMG", 2200.0, False, False, 2, False, 0.00),
-    AeroSpeciesMeta("AK", 2200.0, False, False, 1, False, 0.00),
-    AeroSpeciesMeta("ACA", 2200.0, False, False, 2, False, 0.00),
-    AeroSpeciesMeta("APOC", 1400.0, False, False, 0, True, 0.00),
-    AeroSpeciesMeta("APNCOM", 1400.0, False, False, 0, True, 0.00),
-    AeroSpeciesMeta("AEC", 2200.0, False, False, 0, False, 0.00),
-    AeroSpeciesMeta("AFE", 2200.0, False, False, 0, False, 0.00),
-    AeroSpeciesMeta("AOTHR", 2200.0, False, False, 0, False, 0.00),
-    AeroSpeciesMeta("AAL", 2200.0, False, False, 0, False, 0.00),
-    AeroSpeciesMeta("ASI", 2200.0, False, False, 0, False, 0.00),
-    AeroSpeciesMeta("ATI", 2200.0, False, False, 0, False, 0.00),
-    AeroSpeciesMeta("AMN", 2200.0, False, False, 0, False, 0.00),
-    AeroSpeciesMeta("AH2O", 1000.0, True, False, 0, False, 0.00),
-    AeroSpeciesMeta("AORGH2O", 1000.0, True, False, 0, False, 0.00),
-    AeroSpeciesMeta("AH3OP", 1000.0, True, True, 0, False, 0.00),
-    AeroSpeciesMeta("AALK1", 1400.0, False, False, 0, True, 0.07),
-    AeroSpeciesMeta("AALK2", 1400.0, False, False, 0, True, 0.06),
-    AeroSpeciesMeta("AXYL1", 1480.0, False, False, 0, True, 0.17),
-    AeroSpeciesMeta("AXYL2", 1480.0, False, False, 0, True, 0.11),
-    AeroSpeciesMeta("AXYL3", 1330.0, False, False, 0, True, 0.15),
-    AeroSpeciesMeta("ATOL1", 1240.0, False, False, 0, True, 0.15),
-    AeroSpeciesMeta("ATOL2", 1240.0, False, False, 0, True, 0.10),
-    AeroSpeciesMeta("ATOL3", 1450.0, False, False, 0, True, 0.20),
-    AeroSpeciesMeta("ABNZ1", 1400.0, False, False, 0, True, 0.19),
-    AeroSpeciesMeta("ABNZ2", 1400.0, False, False, 0, True, 0.15),
-    AeroSpeciesMeta("ABNZ3", 1400.0, False, False, 0, True, 0.23),
-    AeroSpeciesMeta("ATRP1", 1400.0, False, False, 0, True, 0.10),
-    AeroSpeciesMeta("ATRP2", 1400.0, False, False, 0, True, 0.10),
-    AeroSpeciesMeta("AISO1", 1400.0, False, False, 0, True, 0.14),
-    AeroSpeciesMeta("AISO2", 1400.0, False, False, 0, True, 0.15),
-    AeroSpeciesMeta("AISO3", 1400.0, False, False, 0, True, 0.21),
-    AeroSpeciesMeta("ASQT", 1400.0, False, False, 0, True, 0.07),
-    AeroSpeciesMeta("AHOM", 1400.0, False, False, 0, True, 0.13),
-    AeroSpeciesMeta("AELHOM", 1400.0, False, False, 0, True, 0.09),
-    AeroSpeciesMeta("APAH1", 1480.0, False, False, 0, True, 0.08),
-    AeroSpeciesMeta("APAH2", 1480.0, False, False, 0, True, 0.06),
-    AeroSpeciesMeta("APAH3", 1550.0, False, False, 0, True, 0.09),
-    AeroSpeciesMeta("AOLGA", 1400.0, False, False, 0, True, 0.18),
-    AeroSpeciesMeta("AOLGB", 1400.0, False, False, 0, True, 0.13),
-    AeroSpeciesMeta("AORGC", 1400.0, False, False, 0, True, 0.12),
-    AeroSpeciesMeta("ASOIL", 2600.0, False, False, 0, False, 0.00),
-    AeroSpeciesMeta("ACORS", 2200.0, False, False, 0, False, 0.00),
-    AeroSpeciesMeta("ASEACAT", 2200.0, False, False, 1, False, 0.00),
-    AeroSpeciesMeta("ASEAST", 2200.0, False, True, -1, False, 0.00),
-    AeroSpeciesMeta("AMTNO3", 1400.0, False, False, 0, True, 0.11),
-    AeroSpeciesMeta("AISOPNN", 1400.0, False, False, 0, True, 0.32),
-    AeroSpeciesMeta("AMTHYD", 1400.0, False, False, 0, True, 0.07),
-    AeroSpeciesMeta("AIETET", 1400.0, False, False, 0, True, 0.15),
-    AeroSpeciesMeta("AIEOS", 1400.0, False, False, 0, True, 0.30),
-    AeroSpeciesMeta("ADIM", 1400.0, False, False, 0, True, 0.13),
-    AeroSpeciesMeta("AIMGA", 1400.0, False, False, 0, True, 0.18),
-    AeroSpeciesMeta("AIMOS", 1400.0, False, False, 0, True, 0.36),
-    AeroSpeciesMeta("AISO3NOS", 1400.0, False, False, 0, True, 0.15),
-    AeroSpeciesMeta("AISO3OS", 1400.0, False, False, 0, True, 0.30),
-    AeroSpeciesMeta("AMT1", 1400.0, False, False, 0, True, 0.08),
-    AeroSpeciesMeta("AMT2", 1400.0, False, False, 0, True, 0.08),
-    AeroSpeciesMeta("AMT3", 1400.0, False, False, 0, True, 0.09),
-    AeroSpeciesMeta("AMT4", 1400.0, False, False, 0, True, 0.07),
-    AeroSpeciesMeta("AMT5", 1400.0, False, False, 0, True, 0.07),
-    AeroSpeciesMeta("AMT6", 1400.0, False, False, 0, True, 0.05),
-    AeroSpeciesMeta("AMT7", 1400.0, False, False, 0, True, 0.06),
-    AeroSpeciesMeta("AGLY", 1400.0, False, False, 0, True, 0.13),
-    AeroSpeciesMeta("ALVPO1", 1400.0, False, False, 0, True, 0.05),
-    AeroSpeciesMeta("ASVPO1", 1400.0, False, False, 0, True, 0.05),
-    AeroSpeciesMeta("ASVPO2", 1400.0, False, False, 0, True, 0.04),
-    AeroSpeciesMeta("ASVPO3", 1400.0, False, False, 0, True, 0.03),
-    AeroSpeciesMeta("AIVPO1", 1400.0, False, False, 0, True, 0.03),
-    AeroSpeciesMeta("ALVOO1", 1400.0, False, False, 0, True, 0.15),
-    AeroSpeciesMeta("ALVOO2", 1400.0, False, False, 0, True, 0.13),
-    AeroSpeciesMeta("ASVOO1", 1400.0, False, False, 0, True, 0.11),
-    AeroSpeciesMeta("ASVOO2", 1400.0, False, False, 0, True, 0.09),
-    AeroSpeciesMeta("ASVOO3", 1400.0, False, False, 0, True, 0.08),
-    AeroSpeciesMeta("APCSO", 1400.0, False, False, 0, True, 0.12),
-    AeroSpeciesMeta("AAVB1", 1400.0, False, False, 0, True, 0.20),
-    AeroSpeciesMeta("AAVB2", 1400.0, False, False, 0, True, 0.15),
-    AeroSpeciesMeta("AAVB3", 1400.0, False, False, 0, True, 0.14),
-    AeroSpeciesMeta("AAVB4", 1400.0, False, False, 0, True, 0.12),
+    AeroSpeciesMeta("ASO4", 1800.0, False, False, -2, False, 0.00, "SOLUTE"),
+    AeroSpeciesMeta("ANO3", 1800.0, False, False, -1, False, 0.00, "SOLUTE"),
+    AeroSpeciesMeta("ACL", 2200.0, False, False, -1, False, 0.00, "SOLUTE"),
+    AeroSpeciesMeta("ANH4", 1800.0, False, False, 1, False, 0.00, "SOLUTE"),
+    AeroSpeciesMeta("ANA", 2200.0, False, False, 1, False, 0.00, "SOLUTE"),
+    AeroSpeciesMeta("AMG", 2200.0, False, False, 2, False, 0.00, "DUST"),
+    AeroSpeciesMeta("AK", 2200.0, False, False, 1, False, 0.00, "DUST"),
+    AeroSpeciesMeta("ACA", 2200.0, False, False, 2, False, 0.00, "DUST"),
+    AeroSpeciesMeta("APOC", 1400.0, False, False, 0, True, 0.00, "DUST"),
+    AeroSpeciesMeta("APNCOM", 1400.0, False, False, 0, True, 0.00, "DUST"),
+    AeroSpeciesMeta("AEC", 2200.0, False, False, 0, False, 0.00, "SOOT"),
+    AeroSpeciesMeta("AFE", 2200.0, False, False, 0, False, 0.00, "DUST"),
+    AeroSpeciesMeta("AOTHR", 2200.0, False, False, 0, False, 0.00, "DUST"),
+    AeroSpeciesMeta("AAL", 2200.0, False, False, 0, False, 0.00, "DUST"),
+    AeroSpeciesMeta("ASI", 2200.0, False, False, 0, False, 0.00, "DUST"),
+    AeroSpeciesMeta("ATI", 2200.0, False, False, 0, False, 0.00, "DUST"),
+    AeroSpeciesMeta("AMN", 2200.0, False, False, 0, False, 0.00, "DUST"),
+    AeroSpeciesMeta("AH2O", 1000.0, True, False, 0, False, 0.00, "WATER"),
+    AeroSpeciesMeta("AORGH2O", 1000.0, True, False, 0, False, 0.00, "WATER"),
+    AeroSpeciesMeta("AH3OP", 1000.0, True, True, 0, False, 0.00, "WATER"),
+    AeroSpeciesMeta("AALK1", 1400.0, False, False, 0, True, 0.07, "DUST"),
+    AeroSpeciesMeta("AALK2", 1400.0, False, False, 0, True, 0.06, "DUST"),
+    AeroSpeciesMeta("AXYL1", 1480.0, False, False, 0, True, 0.17, "DUST"),
+    AeroSpeciesMeta("AXYL2", 1480.0, False, False, 0, True, 0.11, "DUST"),
+    AeroSpeciesMeta("AXYL3", 1330.0, False, False, 0, True, 0.15, "DUST"),
+    AeroSpeciesMeta("ATOL1", 1240.0, False, False, 0, True, 0.15, "DUST"),
+    AeroSpeciesMeta("ATOL2", 1240.0, False, False, 0, True, 0.10, "DUST"),
+    AeroSpeciesMeta("ATOL3", 1450.0, False, False, 0, True, 0.20, "DUST"),
+    AeroSpeciesMeta("ABNZ1", 1400.0, False, False, 0, True, 0.19, "DUST"),
+    AeroSpeciesMeta("ABNZ2", 1400.0, False, False, 0, True, 0.15, "DUST"),
+    AeroSpeciesMeta("ABNZ3", 1400.0, False, False, 0, True, 0.23, "DUST"),
+    AeroSpeciesMeta("ATRP1", 1400.0, False, False, 0, True, 0.10, "DUST"),
+    AeroSpeciesMeta("ATRP2", 1400.0, False, False, 0, True, 0.10, "DUST"),
+    AeroSpeciesMeta("AISO1", 1400.0, False, False, 0, True, 0.14, "DUST"),
+    AeroSpeciesMeta("AISO2", 1400.0, False, False, 0, True, 0.15, "DUST"),
+    AeroSpeciesMeta("AISO3", 1400.0, False, False, 0, True, 0.21, "DUST"),
+    AeroSpeciesMeta("ASQT", 1400.0, False, False, 0, True, 0.07, "DUST"),
+    AeroSpeciesMeta("AHOM", 1400.0, False, False, 0, True, 0.13, "DUST"),
+    AeroSpeciesMeta("AELHOM", 1400.0, False, False, 0, True, 0.09, "DUST"),
+    AeroSpeciesMeta("APAH1", 1480.0, False, False, 0, True, 0.08, "DUST"),
+    AeroSpeciesMeta("APAH2", 1480.0, False, False, 0, True, 0.06, "DUST"),
+    AeroSpeciesMeta("APAH3", 1550.0, False, False, 0, True, 0.09, "DUST"),
+    AeroSpeciesMeta("AOLGA", 1400.0, False, False, 0, True, 0.18, "DUST"),
+    AeroSpeciesMeta("AOLGB", 1400.0, False, False, 0, True, 0.13, "DUST"),
+    AeroSpeciesMeta("AORGC", 1400.0, False, False, 0, True, 0.12, "DUST"),
+    AeroSpeciesMeta("ASOIL", 2600.0, False, False, 0, False, 0.00, "DUST"),
+    AeroSpeciesMeta("ACORS", 2200.0, False, False, 0, False, 0.00, "DUST"),
+    AeroSpeciesMeta("ASEACAT", 2200.0, False, False, 1, False, 0.00, "SOLUTE"),
+    AeroSpeciesMeta("ASEAST", 2200.0, False, True, -1, False, 0.00, "SOLUTE"),
+    AeroSpeciesMeta("AMTNO3", 1400.0, False, False, 0, True, 0.11, "DUST"),
+    AeroSpeciesMeta("AISOPNN", 1400.0, False, False, 0, True, 0.32, "DUST"),
+    AeroSpeciesMeta("AMTHYD", 1400.0, False, False, 0, True, 0.07, "DUST"),
+    AeroSpeciesMeta("AIETET", 1400.0, False, False, 0, True, 0.15, "DUST"),
+    AeroSpeciesMeta("AIEOS", 1400.0, False, False, 0, True, 0.30, "DUST"),
+    AeroSpeciesMeta("ADIM", 1400.0, False, False, 0, True, 0.13, "DUST"),
+    AeroSpeciesMeta("AIMGA", 1400.0, False, False, 0, True, 0.18, "DUST"),
+    AeroSpeciesMeta("AIMOS", 1400.0, False, False, 0, True, 0.36, "DUST"),
+    AeroSpeciesMeta("AISO3NOS", 1400.0, False, False, 0, True, 0.15, "DUST"),
+    AeroSpeciesMeta("AISO3OS", 1400.0, False, False, 0, True, 0.30, "DUST"),
+    AeroSpeciesMeta("AMT1", 1400.0, False, False, 0, True, 0.08, "DUST"),
+    AeroSpeciesMeta("AMT2", 1400.0, False, False, 0, True, 0.08, "DUST"),
+    AeroSpeciesMeta("AMT3", 1400.0, False, False, 0, True, 0.09, "DUST"),
+    AeroSpeciesMeta("AMT4", 1400.0, False, False, 0, True, 0.07, "DUST"),
+    AeroSpeciesMeta("AMT5", 1400.0, False, False, 0, True, 0.07, "DUST"),
+    AeroSpeciesMeta("AMT6", 1400.0, False, False, 0, True, 0.05, "DUST"),
+    AeroSpeciesMeta("AMT7", 1400.0, False, False, 0, True, 0.06, "DUST"),
+    AeroSpeciesMeta("AGLY", 1400.0, False, False, 0, True, 0.13, "DUST"),
+    AeroSpeciesMeta("ALVPO1", 1400.0, False, False, 0, True, 0.05, "DUST"),
+    AeroSpeciesMeta("ASVPO1", 1400.0, False, False, 0, True, 0.05, "DUST"),
+    AeroSpeciesMeta("ASVPO2", 1400.0, False, False, 0, True, 0.04, "DUST"),
+    AeroSpeciesMeta("ASVPO3", 1400.0, False, False, 0, True, 0.03, "DUST"),
+    AeroSpeciesMeta("AIVPO1", 1400.0, False, False, 0, True, 0.03, "DUST"),
+    AeroSpeciesMeta("ALVOO1", 1400.0, False, False, 0, True, 0.15, "DUST"),
+    AeroSpeciesMeta("ALVOO2", 1400.0, False, False, 0, True, 0.13, "DUST"),
+    AeroSpeciesMeta("ASVOO1", 1400.0, False, False, 0, True, 0.11, "DUST"),
+    AeroSpeciesMeta("ASVOO2", 1400.0, False, False, 0, True, 0.09, "DUST"),
+    AeroSpeciesMeta("ASVOO3", 1400.0, False, False, 0, True, 0.08, "DUST"),
+    AeroSpeciesMeta("APCSO", 1400.0, False, False, 0, True, 0.12, "DUST"),
+    AeroSpeciesMeta("AAVB1", 1400.0, False, False, 0, True, 0.20, "DUST"),
+    AeroSpeciesMeta("AAVB2", 1400.0, False, False, 0, True, 0.15, "DUST"),
+    AeroSpeciesMeta("AAVB3", 1400.0, False, False, 0, True, 0.14, "DUST"),
+    AeroSpeciesMeta("AAVB4", 1400.0, False, False, 0, True, 0.12, "DUST"),
     # CRACMM SVOCs and LVOCs (AERO_DATA.F L340-359)
-    AeroSpeciesMeta("AOP3", 1400.0, False, False, 0, True, 0.05),
-    AeroSpeciesMeta("AROCN2ALK", 1400.0, False, False, 0, True, 0.05),
-    AeroSpeciesMeta("AROCN1ALK", 1400.0, False, False, 0, True, 0.05),
-    AeroSpeciesMeta("AROCP0ALK", 1400.0, False, False, 0, True, 0.04),
-    AeroSpeciesMeta("AROCP1ALK", 1400.0, False, False, 0, True, 0.03),
-    AeroSpeciesMeta("AROCP2ALK", 1400.0, False, False, 0, True, 0.03),
-    AeroSpeciesMeta("AROCP3ALK", 1400.0, False, False, 0, True, 0.03),
-    AeroSpeciesMeta("AROCN2OXY2", 1400.0, False, False, 0, True, 0.15),
-    AeroSpeciesMeta("AROCN2OXY4", 1400.0, False, False, 0, True, 0.15),
-    AeroSpeciesMeta("AROCN2OXY8", 1400.0, False, False, 0, True, 0.15),
-    AeroSpeciesMeta("AROCN1OXY1", 1400.0, False, False, 0, True, 0.13),
-    AeroSpeciesMeta("AROCN1OXY3", 1400.0, False, False, 0, True, 0.13),
-    AeroSpeciesMeta("AROCN1OXY6", 1400.0, False, False, 0, True, 0.13),
-    AeroSpeciesMeta("AROCP0OXY2", 1400.0, False, False, 0, True, 0.11),
-    AeroSpeciesMeta("AROCP0OXY4", 1400.0, False, False, 0, True, 0.11),
-    AeroSpeciesMeta("AROCP1OXY1", 1400.0, False, False, 0, True, 0.09),
-    AeroSpeciesMeta("AROCP1OXY3", 1400.0, False, False, 0, True, 0.09),
-    AeroSpeciesMeta("AROCP2OXY2", 1400.0, False, False, 0, True, 0.08),
-    AeroSpeciesMeta("AROCP3OXY2", 1400.0, False, False, 0, True, 0.08),
-    AeroSpeciesMeta("ABR", 2200.0, False, False, -1, False, 0.00),
+    AeroSpeciesMeta("AOP3", 1400.0, False, False, 0, True, 0.05, "DUST"),
+    AeroSpeciesMeta("AROCN2ALK", 1400.0, False, False, 0, True, 0.05, "DUST"),
+    AeroSpeciesMeta("AROCN1ALK", 1400.0, False, False, 0, True, 0.05, "DUST"),
+    AeroSpeciesMeta("AROCP0ALK", 1400.0, False, False, 0, True, 0.04, "DUST"),
+    AeroSpeciesMeta("AROCP1ALK", 1400.0, False, False, 0, True, 0.03, "DUST"),
+    AeroSpeciesMeta("AROCP2ALK", 1400.0, False, False, 0, True, 0.03, "DUST"),
+    AeroSpeciesMeta("AROCP3ALK", 1400.0, False, False, 0, True, 0.03, "DUST"),
+    AeroSpeciesMeta("AROCN2OXY2", 1400.0, False, False, 0, True, 0.15, "DUST"),
+    AeroSpeciesMeta("AROCN2OXY4", 1400.0, False, False, 0, True, 0.15, "DUST"),
+    AeroSpeciesMeta("AROCN2OXY8", 1400.0, False, False, 0, True, 0.15, "DUST"),
+    AeroSpeciesMeta("AROCN1OXY1", 1400.0, False, False, 0, True, 0.13, "DUST"),
+    AeroSpeciesMeta("AROCN1OXY3", 1400.0, False, False, 0, True, 0.13, "DUST"),
+    AeroSpeciesMeta("AROCN1OXY6", 1400.0, False, False, 0, True, 0.13, "DUST"),
+    AeroSpeciesMeta("AROCP0OXY2", 1400.0, False, False, 0, True, 0.11, "DUST"),
+    AeroSpeciesMeta("AROCP0OXY4", 1400.0, False, False, 0, True, 0.11, "DUST"),
+    AeroSpeciesMeta("AROCP1OXY1", 1400.0, False, False, 0, True, 0.09, "DUST"),
+    AeroSpeciesMeta("AROCP1OXY3", 1400.0, False, False, 0, True, 0.09, "DUST"),
+    AeroSpeciesMeta("AROCP2OXY2", 1400.0, False, False, 0, True, 0.08, "DUST"),
+    AeroSpeciesMeta("AROCP3OXY2", 1400.0, False, False, 0, True, 0.08, "DUST"),
+    AeroSpeciesMeta("ABR", 2200.0, False, False, -1, False, 0.00, "SOLUTE"),
     # Species created for CRACMM (AERO_DATA.F L382, L408-413)
-    AeroSpeciesMeta("ASOAT", 1400.0, False, False, 0, True, 0.13),
-    AeroSpeciesMeta("AISO4", 1400.0, False, False, 0, True, 0.21),
-    AeroSpeciesMeta("AISO5", 1400.0, False, False, 0, True, 0.18),
-    AeroSpeciesMeta("ATRPN", 1400.0, False, False, 0, True, 0.10),
-    AeroSpeciesMeta("AHONIT", 1400.0, False, False, 0, True, 0.14),
-    AeroSpeciesMeta("AGLYOLIG", 1400.0, False, False, 0, True, 0.13),
-    AeroSpeciesMeta("AMTN1", 1400.0, False, False, 0, True, 0.17),
-    AeroSpeciesMeta("AHMS", 1800.0, False, False, 0, False, 0.00),
+    AeroSpeciesMeta("ASOAT", 1400.0, False, False, 0, True, 0.13, "DUST"),
+    AeroSpeciesMeta("AISO4", 1400.0, False, False, 0, True, 0.21, "DUST"),
+    AeroSpeciesMeta("AISO5", 1400.0, False, False, 0, True, 0.18, "DUST"),
+    AeroSpeciesMeta("ATRPN", 1400.0, False, False, 0, True, 0.10, "DUST"),
+    AeroSpeciesMeta("AHONIT", 1400.0, False, False, 0, True, 0.14, "DUST"),
+    AeroSpeciesMeta("AGLYOLIG", 1400.0, False, False, 0, True, 0.13, "DUST"),
+    AeroSpeciesMeta("AMTN1", 1400.0, False, False, 0, True, 0.17, "DUST"),
+    AeroSpeciesMeta("AHMS", 1800.0, False, False, 0, False, 0.00, "SOLUTE"),
 )
 
 
@@ -220,6 +221,7 @@ AEROLIST_META: tuple[AeroSpeciesMeta, ...] = (
     ],
     meta_fields=[
         "species",
+        "optic_surr",
         "n_aerospc",
         "aso4_idx",
         "ano3_idx",
@@ -275,6 +277,7 @@ class AeroTable:
     """
 
     species: tuple[str, ...]
+    optic_surr: tuple[str, ...]
     n_aerospc: int
 
     mw: jax.Array
@@ -470,13 +473,13 @@ class AeroState:
 
 
 _AE_LINE_RE = re.compile(
-    r"^\s*'([^']+)'\s*,\s*([+-]?\d+(?:\.\d*)?(?:[eEdD][+-]?\d+)?)\s*,\s*([TFtf])\s*,\s*([TFtf])\s*,\s*([TFtf])"
+    r"^\s*'([^']+)'\s*,\s*([+-]?\d+(?:\.\d*)?(?:[eEdD][+-]?\d+)?)\s*,\s*([TFtf])\s*,\s*([TFtf])\s*,\s*([TFtf])(?:\s*,\s*'([^']*)')?"
 )
 
 
-def _parse_ae_namelist(path: Path) -> dict[str, tuple[float, tuple[bool, bool, bool]]]:
-    """Parse species MW [g/mol] and (Aitken, Accum, Coarse) flags from a CMAQ AE namelist."""
-    parsed: dict[str, tuple[float, tuple[bool, bool, bool]]] = {}
+def _parse_ae_namelist(path: Path) -> dict[str, tuple[float, tuple[bool, bool, bool], str]]:
+    """Parse species MW [g/mol], (Aitken, Accum, Coarse) flags, and OPTICS override from AE namelist."""
+    parsed: dict[str, tuple[float, tuple[bool, bool, bool], str]] = {}
     with path.open("r", encoding="utf-8") as fh:
         for line in fh:
             stripped = line.strip()
@@ -494,7 +497,8 @@ def _parse_ae_namelist(path: Path) -> dict[str, tuple[float, tuple[bool, bool, b
                 m.group(4).upper() == "T",
                 m.group(5).upper() == "T",
             )
-            parsed[name] = (mw, modes)
+            optics_override = (m.group(6) or "").strip().upper()
+            parsed[name] = (mw, modes, optics_override)
     return parsed
 
 
@@ -507,11 +511,12 @@ def load_aero_table(ae_nml_path: str | Path = DEFAULT_AE_NML_PATH) -> AeroTable:
 
     Returns:
         Compiled immutable ``AeroTable`` PyTree with exact CMAQ MWs, densities,
-        charges, and mode-availability masks.
+        charges, optical surrogates, and mode-availability masks.
     """
     nml_map = _parse_ae_namelist(Path(ae_nml_path))
 
     species: list[str] = []
+    optic_surr_list: list[str] = []
     mw_list: list[float] = []
     dens_list: list[float] = []
     min_conc_list: list[tuple[float, float, float]] = []
@@ -527,11 +532,12 @@ def load_aero_table(ae_nml_path: str | Path = DEFAULT_AE_NML_PATH) -> AeroTable:
         key = meta.bulkname.upper()
         if key not in nml_map:
             continue
-        mw, modes = nml_map[key]
+        mw, modes, optics_override = nml_map[key]
         if not any(modes):
             continue
         seen.add(key)
         species.append(key)
+        optic_surr_list.append(optics_override if optics_override else meta.optic_surr.strip().upper())
         mw_list.append(mw)
         dens_list.append(meta.density)
         min_conc_list.append((meta.min_conc, meta.min_conc, meta.min_conc))
@@ -572,6 +578,7 @@ def load_aero_table(ae_nml_path: str | Path = DEFAULT_AE_NML_PATH) -> AeroTable:
 
     return AeroTable(
         species=tuple(species),
+        optic_surr=tuple(optic_surr_list),
         n_aerospc=n_spc,
         mw=jnp.asarray(mw_arr, dtype=jnp.float64),
         mwinv=jnp.asarray(1.0 / mw_arr, dtype=jnp.float64),

@@ -32,6 +32,12 @@ from functools import partial
 import jax
 import jax.numpy as jnp
 
+from .aero_optics import (
+    AeroOpticsOutput,
+    compute_aero_optics,
+    compute_aero_optics_3d,
+    fast_optics,
+)
 from .phot_data import (
     ADJ_ACETALDEHYDE,
     ADJ_ACETONE,

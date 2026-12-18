@@ -260,6 +260,7 @@ def save_aconc_and_aelmo_npz(
     nh3_bidi_emis: np.ndarray | jax.Array | None = None,
     nh3_bidi_emis_ag: np.ndarray | jax.Array | None = None,
     nh3_bidi_emis_bio: np.ndarray | jax.Array | None = None,
+    aod_550: np.ndarray | jax.Array | None = None,
     gas_species: Sequence[str] | None = None,
     nr_species: Sequence[str] | None = None,
     dtype: np.dtype | type = np.float32,
@@ -326,6 +327,8 @@ def save_aconc_and_aelmo_npz(
         payload["nh3_bidi_emis_ag"] = np.asarray(nh3_bidi_emis_ag, dtype=dtype)
     if nh3_bidi_emis_bio is not None:
         payload["nh3_bidi_emis_bio"] = np.asarray(nh3_bidi_emis_bio, dtype=dtype)
+    if aod_550 is not None:
+        payload["aod_550"] = np.asarray(aod_550, dtype=dtype)
     if aelmo is not None:
         for k, v in aelmo.items():
             payload[f"aelmo_{k}"] = np.asarray(v, dtype=dtype)
