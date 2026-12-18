@@ -38,7 +38,7 @@ qsub -v STEPS="0" runs/h200/submit_pbs.sh    # PBS / Torque
 If step 0 finishes cleanly, submit the rest:
 
 ```bash
-sbatch runs/h200/submit_slurm.sh         # Slurm: steps 0-5 (step 0 is skipped, already done)
+sbatch runs/h200/submit_slurm.sh         # Slurm: steps 0-5 and 7 (step 0 is skipped, already done)
 qsub runs/h200/submit_pbs.sh             # PBS
 ```
 
@@ -60,9 +60,10 @@ Before the first submission, open `submit_slurm.sh` or `submit_pbs.sh` and fill 
 | **3** | 23-h adjoint: Atlanta afternoon surface O3, emission footprints for 10 species. Then five 23-h forward runs with NOx scaled by 0.95/1.00/1.05 and isoprene by 0.90/1.10 | First-order sensitivity maps, checked against brute-force differences of the full model |
 | **4** | 8-h Hessian-vector product along domain-wide NOx, then a brute-force NOx/ISOP forward sweep | Second-order sensitivities, checked against real perturbed runs |
 | **5** | 8-h DDM and HDDM along the same NOx direction, cross-checked against step 4. Then a 2-h finite-difference and Taylor check | Independent AD paths agree |
+| **7** | Three daytime hours from the step-2 restart with EBI and with ROS3, the middle hour traced with the JAX profiler (about 15 min) | Where the GPU time goes, by model operator (chemistry, aerosol, clouds, transport...), for the performance section. Needs the GPU to itself |
 | 6 (optional) | Step 2 again with a 4× larger ROS3 step budget (`ros3_max_steps: 512`), compared with step 2 | Results don't depend on the ROS3 budget |
 
-Steps 4, 5 and 6 need step 2 to have finished. Step 6 isn't part of the default run; ask for it with `run_all.sh 6`.
+Steps 4, 5, 6 and 7 need step 2 to have finished. Step 6 isn't part of the default run; ask for it with `run_all.sh 6`. Step 7 must not share the GPU with another job, or its timings are meaningless.
 
 Run times measured on one A100 80 GB (Colab), with the H200 expected to be roughly 2.5–3.5× faster:
 

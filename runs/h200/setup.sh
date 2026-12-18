@@ -15,6 +15,9 @@ say "repo      : ${REPO_DIR}"
 say "git commit: $(git -C "${REPO_DIR}" rev-parse HEAD 2>/dev/null || echo unknown)"
 say "git dirty : $(git -C "${REPO_DIR}" status --porcelain 2>/dev/null | grep -v '^??' | wc -l | tr -d ' ') modified tracked files"
 say "host      : $(hostname)"
+say "cpu       : $( (lscpu 2>/dev/null | sed -n 's/^Model name: *//p' | head -1) || sysctl -n machdep.cpu.brand_string 2>/dev/null ) ($(nproc 2>/dev/null || echo ?) cores visible)"
+say "memory    : $(free -g 2>/dev/null | awk '/^Mem:/ {print $2 " GiB total"}')"
+say "slurm/pbs : ${SLURM_JOB_ID:-${PBS_JOBID:-none}}"
 
 # ---------------------------------------------------------------- 1. Python env
 if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
@@ -80,4 +83,4 @@ if [[ "${fail}" -ne 0 ]]; then
   say "SETUP INCOMPLETE: fix the MISSING items above (paths in runs/h200/paths.env)."
   exit 1
 fi
-say "SETUP OK. Next: bash runs/h200/run_all.sh 0   (about 15-30 min on one H200)"
+say "SETUP OK. Next: bash runs/h200/run_all.sh 0   (about 30-40 min; most of it is compiling the adjoint)"

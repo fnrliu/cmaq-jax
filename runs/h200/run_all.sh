@@ -25,7 +25,7 @@ activate_venv
 cd "${REPO_DIR}"
 
 STEPS=("$@")
-[[ ${#STEPS[@]} -eq 0 ]] && STEPS=(0 1 2 3 4 5)
+[[ ${#STEPS[@]} -eq 0 ]] && STEPS=(0 1 2 3 4 5 7)
 
 CFG="${OUT_ROOT}/configs"
 LOGS="${OUT_ROOT}/logs"
@@ -129,6 +129,10 @@ for step in "${STEPS[@]}"; do
       python runs/h200/tools/check_sensitivities.py "${OUT_ROOT}" | tee "${LOGS}/05_crosscheck.log"
       part 05c_verify_ad python scripts/verify_12se1_sensitivities.py "${CFG}/05c_verify_ad_2h.yaml"
       ;;
+    7)
+      need "${OUT_ROOT}/02_ros3_forward_48h/restart_hour_0015.npz" 2
+      part 07_operator_profile python runs/h200/tools/operator_profile.py "${OUT_ROOT}"
+      ;;
     6)
       need "${OUT_ROOT}/02_ros3_forward_48h/run_summary.json" 2
       part 06_ros3_maxsteps512 run_model 06_ros3_maxsteps512_48h.yaml
@@ -137,7 +141,7 @@ for step in "${STEPS[@]}"; do
         "${OUT_ROOT}/06_maxsteps_compare.json"
       ;;
     *)
-      echo "unknown step '${step}' (use 0-6)" >&2
+      echo "unknown step '${step}' (use 0-7)" >&2
       exit 2
       ;;
   esac
