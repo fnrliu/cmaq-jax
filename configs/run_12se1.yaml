@@ -40,6 +40,7 @@ physics:
   cldproc: true                    # ACM_AE7 resolved + convective clouds & AQCHEM
   phot_cloud_optics: true          # PHOT QR/QS/QG cloud optics + CAL_CFRAC_3D
   phot_acm_cloud: true             # USE_ACM_CLOUD=Y (2-pass subgrid convective attenuation)
+  phot_aero_optics: true           # CMAQ v6.0 inline aerosol optics (GET_AERO_DATA + FAST_OPTICS)
   online_aero_depv: true           # Online STAGE Emerson (2020) aerosol Vd
   abflux: true                     # CTM_ABFLUX=Y (if present in bundle)
   sfc_hono: true                   # CTM_SFC_HONO=Y (coupled surface 2 NO2 -> HONO + HNO3)

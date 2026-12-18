@@ -1150,6 +1150,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Disable 2-pass subgrid USE_ACM_CLOUD convective attenuation inside PHOT while keeping QR/QS/QG & CAL_CFRAC_3D.",
     )
     p.add_argument(
+        "--phot-aero-optics",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable CMAQ v6.0 inline aerosol optical properties (GET_AERO_DATA + FAST_OPTICS) inside PHOT (default: True).",
+    )
+    p.add_argument(
         "--disable-online-aero-depv",
         action="store_true",
         help="Ignore StageAeroDepMet2D even when present in bundle, falling back to precomputed offline aero_vd.",
@@ -1688,6 +1694,11 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         and (met_peek.cloud_met is not None)
     )
     phot_use_acm_cloud = phot_cloud_optics_enabled and (not args.disable_phot_acm_cloud)
+    phot_aero_optics_enabled = (
+        bool(args.phot_aero_optics)
+        and aero_enabled
+        and (met_peek.phot_met is not None)
+    )
     online_aero_depv_enabled = (
         aero_enabled
         and (not args.disable_online_aero_depv)
@@ -1825,6 +1836,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "bc_aero_m2use": bool(args.bc_aero_m2use),
         "enable_phot_cloud_optics": bool(phot_cloud_optics_enabled),
         "phot_use_acm_cloud": bool(phot_use_acm_cloud),
+        "enable_phot_aero_optics": bool(phot_aero_optics_enabled),
         "enable_online_aero_depv": bool(online_aero_depv_enabled),
         "enable_abflux": bool(abflux_enabled),
         "rtol": float(args.rtol),
@@ -1925,6 +1937,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             enable_inline_phot=(met_s.phot_met is not None),
             enable_phot_cloud_optics=phot_cloud_optics_enabled,
             phot_use_acm_cloud=phot_use_acm_cloud,
+            enable_phot_aero_optics=phot_aero_optics_enabled,
             phot_chunk_y=phot_chunk,
             phot_checkpoint_chunks=ckpt_chunks,
             aq_table=aq_table if cldproc_enabled else None,
@@ -1972,6 +1985,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         f"Grid         : nz={nz}, ny={ny}, nx={nx} ({n_cells:,} cells, "
         f"aero={aero_enabled}, grav_setl={grav_setl_enabled}, cldproc={cldproc_enabled}, "
         f"phot_cld={phot_cloud_optics_enabled}[acm={phot_use_acm_cloud}], "
+        f"phot_aero={phot_aero_optics_enabled}, "
         f"online_aero_depv={online_aero_depv_enabled}, abflux={abflux_enabled}, "
         f"pvo3={pvo3_enabled}, sfc_hono={sfc_hono_enabled}, isorropia_reverse_bugfix={args.isorropia_reverse_bugfix}, "
         f"isorropia_sulfate_poor={args.isorropia_sulfate_poor}, "
@@ -2029,6 +2043,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "cldproc_enabled": cldproc_enabled,
         "phot_cloud_optics_enabled": phot_cloud_optics_enabled,
         "phot_use_acm_cloud": phot_use_acm_cloud,
+        "phot_aero_optics_enabled": phot_aero_optics_enabled,
         "online_aero_depv_enabled": online_aero_depv_enabled,
         "abflux_enabled": abflux_enabled,
         "pvo3_enabled": pvo3_enabled,
@@ -2183,6 +2198,9 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                     )
                     o3_ppb = float(jnp.mean(hr_out.aconc[0, :, :, o3_idx]) * 1.0e3)
                     pm25_ug = float(jnp.mean(aelmo["PM25_TOT"][0])) if aelmo is not None else 0.0
+                    aod_550_mean_h: float | None = (
+                        float(jnp.mean(hr_out.aod_550)) if hr_out.aod_550 is not None else None
+                    )
                     vram_gb = _peak_vram_gb()
 
                     # Materialize host NumPy copies via jax.device_get BEFORE handing to
@@ -2203,6 +2221,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                             hr_out.nh3_bidi_emis_hour,
                             hr_out.nh3_bidi_emis_ag_hour,
                             hr_out.nh3_bidi_emis_bio_hour,
+                            hr_out.aod_550,
                         )
                     )
                     pending_io.append(
@@ -2222,6 +2241,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                             nh3_bidi_emis=io_payload[10],
                             nh3_bidi_emis_ag=io_payload[11],
                             nh3_bidi_emis_bio=io_payload[12],
+                            aod_550=io_payload[13],
                             gas_species=model.mech.species,
                             nr_species=aero_map.nr_names,
                         )
@@ -2232,6 +2252,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                         "wall_s": elapsed,
                         "o3_sfc_ppb": o3_ppb,
                         "pm25_sfc_ugm3": pm25_ug,
+                        "aod_550_mean": aod_550_mean_h,
                         "ros3_unfinished_cells": ros3_unfin_h,
                         "ros3_max_shortfall_s": ros3_short_h,
                         "ros3_max_steps_used": ros3_steps_h,
@@ -2264,9 +2285,10 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                             if (ros3_unfin_h or 0) > 0
                             else ""
                         )
+                    aod_str = f" | AOD550={aod_550_mean_h:.4f}" if aod_550_mean_h is not None else ""
                     print(
                         f"[Hour {h:04d}] wall={elapsed:6.2f}s | sfc O3={o3_ppb:6.2f} ppb | "
-                        f"sfc PM2.5={pm25_ug:6.2f} ug/m3{vram_str}{solver_str}",
+                        f"sfc PM2.5={pm25_ug:6.2f} ug/m3{aod_str}{vram_str}{solver_str}",
                         flush=True,
                     )
                     _report_hour_sanity(
@@ -2388,6 +2410,12 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
 
         total_wall = time.perf_counter() - t_run_start
         warm_times = hour_times[1:] if len(hour_times) > 1 else hour_times
+        aod_vals = [
+            float(rec["aod_550_mean"])
+            for rec in hourly_diag
+            if rec.get("aod_550_mean") is not None
+        ]
+        aod_550_domain_mean: float | None = float(np.mean(aod_vals)) if aod_vals else None
         is_ebi_run = args.chem_solver == "ebi"
         if is_ebi_run:
             ebi_sum = _summarize_ebi_diag(ebi_diag_total) or {
@@ -2406,6 +2434,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                     "mean_warm_hour_s": float(np.mean(warm_times)),
                     "total_wall_s": total_wall,
                     "peak_vram_gb": _peak_vram_gb(),
+                    "aod_550_mean": aod_550_domain_mean,
                     "ros3_unfinished_cells_total": None,
                     "ros3_max_shortfall_s": None,
                     "ros3_max_steps_used": None,
@@ -2445,6 +2474,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                     "mean_warm_hour_s": float(np.mean(warm_times)),
                     "total_wall_s": total_wall,
                     "peak_vram_gb": _peak_vram_gb(),
+                    "aod_550_mean": aod_550_domain_mean,
                     "ros3_unfinished_cells_total": ros3_unfinished_total,
                     "ros3_max_shortfall_s": ros3_max_shortfall_s_all,
                     "ros3_max_steps_used": ros3_max_steps_all,
