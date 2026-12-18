@@ -811,3 +811,68 @@ def test_isorropia_sulfate_poor_yaml_config(tmp_path: Path):
             mod.build_arg_parser(), [str(root / cfg_rel)], section=section, required_fields=("bundle_dir", "output_dir")
         )
         assert a.isorropia_sulfate_poor == "cmaq"
+
+
+def test_aero_icbc_check_yaml_config(tmp_path: Path):
+    """`physics.aero_icbc_check` / `bc_aero_m2wet` / `bc_aero_m2use` default to EPA values and validate booleans."""
+    run_mod = _load_script_module("scripts/run_12se1_gpu.py", "_test_run_aero_icbc")
+
+    cfg_min = tmp_path / "min.yaml"
+    cfg_min.write_text("bundle_dir: ./b\noutput_dir: ./o\n", encoding="utf-8")
+    dflt = parse_yaml_only_config(
+        run_mod.build_arg_parser(),
+        [str(cfg_min)],
+        section="run",
+        required_fields=("bundle_dir", "output_dir"),
+    )
+    assert dflt.aero_icbc_check is True
+    assert dflt.bc_aero_m2wet is False
+    assert dflt.bc_aero_m2use is True
+
+    cfg_ovr = tmp_path / "ovr.yaml"
+    cfg_ovr.write_text(
+        "bundle_dir: ./b\noutput_dir: ./o\nphysics:\n"
+        "  aero_icbc_check: false\n  bc_aero_m2wet: true\n  bc_aero_m2use: false\n",
+        encoding="utf-8",
+    )
+    ovr = parse_yaml_only_config(
+        run_mod.build_arg_parser(),
+        [str(cfg_ovr)],
+        section="run",
+        required_fields=("bundle_dir", "output_dir"),
+    )
+    assert ovr.aero_icbc_check is False
+    assert ovr.bc_aero_m2wet is True
+    assert ovr.bc_aero_m2use is False
+
+    cfg_bad = tmp_path / "bad.yaml"
+    cfg_bad.write_text(
+        "bundle_dir: ./b\noutput_dir: ./o\nphysics:\n  aero_icbc_check: maybe\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="aero_icbc_check"):
+        parse_yaml_only_config(
+            run_mod.build_arg_parser(),
+            [str(cfg_bad)],
+            section="run",
+            required_fields=("bundle_dir", "output_dir"),
+        )
+
+    root = Path(__file__).resolve().parents[1]
+    for cfg_rel in (
+        "configs/12se1_cmaq_v6.0_benchmark_parity.yaml",
+        "configs/run_12se1.yaml",
+        "configs/12se1_atlanta_o3_adjoint.yaml",
+        "configs/12se1_atlanta_o3_hvp.yaml",
+        "configs/cracmm3_template.yaml",
+    ):
+        a = parse_yaml_only_config(
+            run_mod.build_arg_parser(),
+            [str(root / cfg_rel)],
+            section="run",
+            required_fields=("bundle_dir", "output_dir"),
+        )
+        assert a.aero_icbc_check is True
+        assert a.bc_aero_m2wet is False
+        assert a.bc_aero_m2use is True
+

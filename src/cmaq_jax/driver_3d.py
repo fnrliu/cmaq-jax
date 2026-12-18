@@ -70,7 +70,7 @@ from .aero import (
     hetchem_update_aero_srf,
     inject_aero_into_chem_conc,
 )
-from .aero_data import N_MODE, AeroState, AeroTable, load_aero_table
+from .aero_data import N_MODE, AeroState, AeroTable, check_aero_icbc, load_aero_table
 from .aq_data import AqDataTable
 from .box import ChemSolver, chem_step
 from .cldproc import (
@@ -752,6 +752,11 @@ def _pack_bcon(
     aero: AeroState | None,
     rhoj: jax.Array,
     airdens: jax.Array | None,
+    *,
+    aero_table: AeroTable | None = None,
+    aero_icbc_check: bool = True,
+    bc_aero_m2wet: bool = False,
+    bc_aero_m2use: bool = True,
 ) -> HadvBcon | None:
     """Assemble a combined ``HadvBcon`` across packed gas, ``NR``, and aerosol channels."""
     has_nr = nr_conc is not None
@@ -784,12 +789,67 @@ def _pack_bcon(
 
     if has_aero:
         assert aero is not None and airdens is not None
-        aero_bc = (
-            met.aero_bcon
-            if met.aero_bcon is not None
-            else AeroBcon.from_interior(aero)
-        )
         rho_bc = jnp.asarray(airdens, dtype=dtype)
+        if met.aero_bcon is not None:
+            aero_bc = met.aero_bcon
+            if aero_icbc_check and aero_table is not None:
+                rho_f64 = jnp.asarray(airdens, dtype=jnp.float64)
+                rhoj_w = (
+                    jnp.asarray(gas_bcon.rhoj_west, dtype=jnp.float64)
+                    if gas_bcon.rhoj_west is not None
+                    else jnp.asarray(rhoj[:, :, 0], dtype=jnp.float64)
+                )
+                rhoj_e = (
+                    jnp.asarray(gas_bcon.rhoj_east, dtype=jnp.float64)
+                    if gas_bcon.rhoj_east is not None
+                    else jnp.asarray(rhoj[:, :, -1], dtype=jnp.float64)
+                )
+                rhoj_s = (
+                    jnp.asarray(gas_bcon.rhoj_south, dtype=jnp.float64)
+                    if gas_bcon.rhoj_south is not None
+                    else jnp.asarray(rhoj[:, 0, :], dtype=jnp.float64)
+                )
+                rhoj_n = (
+                    jnp.asarray(gas_bcon.rhoj_north, dtype=jnp.float64)
+                    if gas_bcon.rhoj_north is not None
+                    else jnp.asarray(rhoj[:, -1, :], dtype=jnp.float64)
+                )
+                aero_bc = AeroBcon(
+                    west=check_aero_icbc(
+                        aero_bc.west,
+                        aero_table,
+                        lm2wet=bc_aero_m2wet,
+                        use_m2=bc_aero_m2use,
+                        is_bc=True,
+                        jacobm=rhoj_w / rho_f64[:, :, 0],
+                    ),
+                    east=check_aero_icbc(
+                        aero_bc.east,
+                        aero_table,
+                        lm2wet=bc_aero_m2wet,
+                        use_m2=bc_aero_m2use,
+                        is_bc=True,
+                        jacobm=rhoj_e / rho_f64[:, :, -1],
+                    ),
+                    south=check_aero_icbc(
+                        aero_bc.south,
+                        aero_table,
+                        lm2wet=bc_aero_m2wet,
+                        use_m2=bc_aero_m2use,
+                        is_bc=True,
+                        jacobm=rhoj_s / rho_f64[:, 0, :],
+                    ),
+                    north=check_aero_icbc(
+                        aero_bc.north,
+                        aero_table,
+                        lm2wet=bc_aero_m2wet,
+                        use_m2=bc_aero_m2use,
+                        is_bc=True,
+                        jacobm=rhoj_n / rho_f64[:, -1, :],
+                    ),
+                )
+        else:
+            aero_bc = AeroBcon.from_interior(aero)
         west_parts.append(jnp.asarray(pack_aero_fields(aero_bc.west), dtype=dtype) / rho_bc[:, :, 0, None])
         east_parts.append(jnp.asarray(pack_aero_fields(aero_bc.east), dtype=dtype) / rho_bc[:, :, -1, None])
         south_parts.append(jnp.asarray(pack_aero_fields(aero_bc.south), dtype=dtype) / rho_bc[:, 0, :, None])
@@ -2063,6 +2123,10 @@ def _transport_forward_block(
     zadv_max_vel_iter: int,
     zadv_max_cfl_iter: int,
     zadv_zero_top_flux: bool,
+    aero_table: AeroTable | None = None,
+    aero_icbc_check: bool = True,
+    bc_aero_m2wet: bool = False,
+    bc_aero_m2use: bool = True,
     density_bounds: TransportDensityBounds | None = None,
     return_sanity: bool = False,
 ) -> (
@@ -2102,7 +2166,18 @@ def _transport_forward_block(
 
     # COUPLE: gases/NR q = DENSA_J * C; aerosols q = (DENSA_J / DENS) * A = JACOBM * A
     c_packed = pack_transport_state(conc, nr_conc, aero, rho_cpl)
-    bcon_packed = _pack_bcon(met, conc, nr_conc, aero, rhoj0, rho)
+    bcon_packed = _pack_bcon(
+        met,
+        conc,
+        nr_conc,
+        aero,
+        rhoj0,
+        rho,
+        aero_table=aero_table,
+        aero_icbc_check=aero_icbc_check,
+        bc_aero_m2wet=bc_aero_m2wet,
+        bc_aero_m2use=bc_aero_m2use,
+    )
 
     q0 = rhoj_cpl[..., None] * c_packed
     q1, rhoj1, xy1 = hadv_coupled_step(
@@ -2231,6 +2306,10 @@ def _transport_mirrored_block(
     zadv_max_vel_iter: int,
     zadv_max_cfl_iter: int,
     zadv_zero_top_flux: bool,
+    aero_table: AeroTable | None = None,
+    aero_icbc_check: bool = True,
+    bc_aero_m2wet: bool = False,
+    bc_aero_m2use: bool = True,
     return_sanity: bool = False,
 ) -> (
     tuple[jax.Array, jax.Array | None, AeroState | None, jax.Array]
@@ -2252,7 +2331,18 @@ def _transport_mirrored_block(
     n_aerospc = aero.mass.shape[3] if has_aero else 0
 
     c_packed = pack_transport_state(conc, nr_conc, aero, rho)
-    bcon_packed = _pack_bcon(met, conc, nr_conc, aero, rhoj_mid, rho)
+    bcon_packed = _pack_bcon(
+        met,
+        conc,
+        nr_conc,
+        aero,
+        rhoj_mid,
+        rho,
+        aero_table=aero_table,
+        aero_icbc_check=aero_icbc_check,
+        bc_aero_m2wet=bc_aero_m2wet,
+        bc_aero_m2use=bc_aero_m2use,
+    )
 
     q4 = rhoj_mid[..., None] * c_packed
     jac_mid = (rhoj_mid / rho) if (return_sanity and has_aero and rho is not None) else None
@@ -2970,6 +3060,9 @@ def step_3d(
     aero_coag_moments: int = 2,
     aero_do_modemerge: bool = True,
     aero_minchk: bool = True,
+    aero_icbc_check: bool = True,
+    bc_aero_m2wet: bool = False,
+    bc_aero_m2use: bool = True,
     isorropia_compat: IsorropiaCompat | bool = IsorropiaCompat(),
     volinorg_stop_grad_coarse_rev: bool = False,
     phot_table: PhotTable | None = None,
@@ -3140,6 +3233,10 @@ def step_3d(
         zadv_max_vel_iter=zadv_max_vel_iter,
         zadv_max_cfl_iter=zadv_max_cfl_iter,
         zadv_zero_top_flux=zadv_zero_top_flux,
+        aero_table=aero_map.aero_table if aero_map is not None else None,
+        aero_icbc_check=aero_icbc_check,
+        bc_aero_m2wet=bc_aero_m2wet,
+        bc_aero_m2use=bc_aero_m2use,
     )
     chem_aero_kwargs = dict(
         ros3_config=ros3_config,
@@ -3565,6 +3662,9 @@ def run_3d_trajectory(
     aero_coag_moments: int = 2,
     aero_do_modemerge: bool = True,
     aero_minchk: bool = True,
+    aero_icbc_check: bool = True,
+    bc_aero_m2wet: bool = False,
+    bc_aero_m2use: bool = True,
     isorropia_compat: IsorropiaCompat | bool = IsorropiaCompat(),
     volinorg_stop_grad_coarse_rev: bool = False,
     phot_table: PhotTable | None = None,
@@ -3708,6 +3808,9 @@ def run_3d_trajectory(
         aero_coag_moments=aero_coag_moments,
         aero_do_modemerge=aero_do_modemerge,
         aero_minchk=aero_minchk,
+        aero_icbc_check=aero_icbc_check,
+        bc_aero_m2wet=bc_aero_m2wet,
+        bc_aero_m2use=bc_aero_m2use,
         isorropia_compat=isorropia_compat,
         volinorg_stop_grad_coarse_rev=volinorg_stop_grad_coarse_rev,
         phot_table=phot_table,
@@ -4228,6 +4331,9 @@ def run_3d_hour(
     aero_coag_moments: int = 2,
     aero_do_modemerge: bool = True,
     aero_minchk: bool = True,
+    aero_icbc_check: bool = True,
+    bc_aero_m2wet: bool = False,
+    bc_aero_m2use: bool = True,
     isorropia_compat: IsorropiaCompat | bool = IsorropiaCompat(),
     volinorg_stop_grad_coarse_rev: bool = False,
     phot_table: PhotTable | None = None,
@@ -4403,6 +4509,9 @@ def run_3d_hour(
         aero_coag_moments=aero_coag_moments,
         aero_do_modemerge=aero_do_modemerge,
         aero_minchk=aero_minchk,
+        aero_icbc_check=aero_icbc_check,
+        bc_aero_m2wet=bc_aero_m2wet,
+        bc_aero_m2use=bc_aero_m2use,
         isorropia_compat=isorropia_compat,
         volinorg_stop_grad_coarse_rev=volinorg_stop_grad_coarse_rev,
         phot_table=phot_table,

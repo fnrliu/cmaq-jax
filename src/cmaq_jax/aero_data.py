@@ -609,3 +609,229 @@ def load_aero_table(ae_nml_path: str | Path = DEFAULT_AE_NML_PATH) -> AeroTable:
         ahms_idx=_opt("AHMS"),
         abr_idx=_opt("ABR"),
     )
+
+
+_ICBC_MOMENT_FLOOR: float = 1.1e-30
+_ONE_THIRD: float = 1.0 / 3.0
+_TWO_THIRDS: float = 2.0 / 3.0
+_KGPMG: float = 1.0e-9
+
+
+def check_aero_icbc(
+    aero: AeroState,
+    table: AeroTable,
+    *,
+    lm2wet: bool = False,
+    use_m2: bool = True,
+    is_bc: bool = False,
+    jacobm: jax.Array | float | None = None,
+    return_lstat: bool = False,
+) -> AeroState | tuple[AeroState, jax.Array]:
+    """Check and repair aerosol IC/BC modal size distributions (CMAQ ``CHECK_AERO_ICBC``).
+
+    Direct differentiable JAX port of ``SUBROUTINE CHECK_AERO_ICBC`` in CMAQ v6.0
+    ``CCTM/src/aero/aero6/AERO_DATA.F`` (L1788-2215). For each mode (Aitken,
+    Accumulation, Coarse), diagnoses ``ln^2(sigma_g)`` and dry geometric mean
+    diameter ``D_g,dry`` from ``(num, M2 = srf / pi, M3_dry, M3_wet)`` and enforces
+    moment floors and ``[MIN_L2SG, MAX_L2SG]`` / ``[MIN_DG_DRY, MAX_DG_DRY]`` limits:
+
+    - ``LSTAT = 0``: All parameters within limits (bitwise unchanged).
+    - ``LSTAT = 4 / 14``: ``l2sg`` barely / strongly out of ``[MIN_L2SG, MAX_L2SG]``;
+      clamps ``l2sg`` and recomputes ``srf`` (and ``num`` via ``D_g,dry``).
+    - ``LSTAT = 5 / 15``: ``D_g,dry`` barely / strongly out of ``[MIN_DG_DRY, MAX_DG_DRY]``;
+      clamps ``D_g,dry`` and recomputes ``num`` and ``srf``.
+    - ``LSTAT = 6 / 16``: Both ``l2sg`` and ``D_g,dry`` out of bounds; clamps both
+      and recomputes ``num`` and ``srf``.
+    - ``LSTAT = 11``: ``M3_dry < 1.1e-30`` or ``M3_wet < 1.1e-30``; computes moments
+      from ``max(mass, CONMIN)`` with ``DEF_DIAM`` / ``DEF_L2SG`` (leaves output
+      ``mass`` untouched, matching CMAQ ``AERO_DATA.F``).
+    - ``LSTAT = 12``: ``num < 1.1e-30``; resets to ``DEF_DIAM`` / ``DEF_L2SG`` and
+      recomputes ``num`` and ``srf``.
+    - ``LSTAT = 13``: ``M2 < 1.1e-30`` or ``not use_m2``; keeps ``num``, sets
+      ``l2sg = DEF_L2SG``, and recomputes ``srf``.
+
+    Uses double-``where`` guards on every ``log`` and fractional power so reverse-mode
+    adjoints and HVPs remain finite (no ``NaN`` gradients) even on degenerate inputs.
+
+    Args:
+        aero: Modal aerosol state with ``mass: (*batch, n_aerospc, 3)`` ``[ug m^-3]``,
+            ``num: (*batch, 3)`` ``[# m^-3]``, ``srf: (*batch, 3)`` ``[m^2 m^-3]``.
+        table: Static :class:`AeroTable` providing species densities and dry/wet masks.
+        lm2wet: If ``False`` (CMAQ default), input/output ``srf`` corresponds to dry
+            second moment ``M2_dry``; if ``True``, wet second moment ``M2_wet``
+            (``BC_AERO_M2WET``).
+        use_m2: If ``True`` (CMAQ default), diagnose ``sigma_g`` from input ``srf``;
+            if ``False``, overwrite ``srf`` using ``DEF_L2SG`` (``BC_AERO_M2USE``).
+        is_bc: ``True`` when checking lateral boundary conditions (``rdbcon.F`` path,
+            mass in ``kg m^-3`` or coupled ``kg m^-2`` when ``jacobm`` is given);
+            ``False`` when checking initial conditions (``load_cgrid.F`` path,
+            ``ug m^-3``).
+        jacobm: Optional boundary vertical Jacobian ``JACOBM_BND`` ``[m]`` of shape
+            ``(*batch,)`` used only when ``is_bc=True`` to match ``rdbcon.F``'s
+            post-coupling threshold/floor scaling. ``None`` uses ``1.0``.
+        return_lstat: If ``True``, also return integer ``LSTAT`` codes of shape
+            ``(*batch, 3)`` ``[int32]``.
+
+    Returns:
+        Checked :class:`AeroState` (or ``(checked_aero, lstat)`` when
+        ``return_lstat=True``).
+    """
+    num_orig = jnp.asarray(aero.num)
+    srf_orig = jnp.asarray(aero.srf)
+    mass_in = jnp.asarray(aero.mass, dtype=jnp.float64)
+    num_in = jnp.asarray(num_orig, dtype=jnp.float64)
+    srf_in = jnp.asarray(srf_orig, dtype=jnp.float64)
+
+    has_jac = is_bc and (jacobm is not None)
+    if is_bc:
+        if jacobm is not None:
+            jac_arr = jnp.asarray(jacobm, dtype=jnp.float64)
+            jac_m = jac_arr[..., None, None]
+            jac_s = jac_arr[..., None]
+            mass_work = mass_in * (_KGPMG * jac_m)
+            num_work = num_in * jac_s
+            srf_work = srf_in * jac_s
+        else:
+            jac_s = None
+            mass_work = mass_in * _KGPMG
+            num_work = num_in
+            srf_work = srf_in
+    else:
+        jac_s = None
+        mass_work = mass_in
+        num_work = num_in
+        srf_work = srf_in
+
+    f1pi = 1.0 / PI
+    m2_work = srf_work * f1pi
+
+    rhoinv_f6pi = (F6PI / jnp.asarray(table.density, dtype=jnp.float64))[:, None]
+    dry_mask = jnp.asarray(table.dry_mass_mask, dtype=jnp.bool_)
+    wet_mask = jnp.asarray(table.wet_mass_mask, dtype=jnp.bool_)
+
+    m3dry_raw = jnp.sum(jnp.where(dry_mask, mass_work * rhoinv_f6pi, 0.0), axis=-2)
+    m3wet_raw = jnp.sum(jnp.where(wet_mask, mass_work * rhoinv_f6pi, 0.0), axis=-2)
+    if is_bc:
+        m3dry = m3dry_raw
+        m3wet = m3wet_raw
+    else:
+        m3dry = m3dry_raw * _KGPMG
+        m3wet = m3wet_raw * _KGPMG
+
+    cond_11 = (m3dry < _ICBC_MOMENT_FLOOR) | (m3wet < _ICBC_MOMENT_FLOOR)
+    cond_12 = (~cond_11) & (num_work < _ICBC_MOMENT_FLOOR)
+    cond_13 = (~cond_11) & (~cond_12) & ((m2_work < _ICBC_MOMENT_FLOOR) | (not use_m2))
+    cond_else = (~cond_11) & (~cond_12) & (~cond_13)
+
+    # Double-where guards so log/pow never see <= 0 on inactive branches
+    safe_m3dry = jnp.where(m3dry >= _ICBC_MOMENT_FLOOR, m3dry, 1.0)
+    safe_m3wet = jnp.where(m3wet >= _ICBC_MOMENT_FLOOR, m3wet, 1.0)
+    safe_num = jnp.where(num_work >= _ICBC_MOMENT_FLOOR, num_work, 1.0)
+    safe_m2 = jnp.where(m2_work >= _ICBC_MOMENT_FLOOR, m2_work, 1.0)
+
+    def_l2sg = jnp.asarray(DEF_L2SG, dtype=jnp.float64)
+    def_diam = jnp.asarray(DEF_DIAM, dtype=jnp.float64)
+    min_dg_dry = jnp.asarray(MIN_DG_DRY, dtype=jnp.float64)
+    max_dg_dry = jnp.asarray(MAX_DG_DRY, dtype=jnp.float64)
+    min_l2sg = jnp.asarray(MIN_L2SG, dtype=jnp.float64)
+    max_l2sg = jnp.asarray(MAX_L2SG, dtype=jnp.float64)
+
+    # Branch 11: dry or wet M3 below limit (AERO_DATA.F L2031-2068)
+    # Note: CMAQ floors local IBCON to CONMIND and recomputes M3 without multiplying
+    # by KGPMG (and never writes floored masses back to IBCON0).
+    mass_11 = jnp.where(wet_mask, jnp.maximum(mass_work, CONMIN), mass_work)
+    m3dry_11 = jnp.sum(jnp.where(dry_mask, mass_11 * rhoinv_f6pi, 0.0), axis=-2)
+    m3wet_11 = jnp.sum(jnp.where(wet_mask, mass_11 * rhoinv_f6pi, 0.0), axis=-2)
+    safe_m3dry_11 = jnp.where(m3dry_11 > 0.0, m3dry_11, 1.0)
+    safe_m3wet_11 = jnp.where(m3wet_11 > 0.0, m3wet_11, 1.0)
+    num_11 = safe_m3dry_11 * jnp.exp(-4.5 * def_l2sg) / (def_diam**3)
+    m3_11_sel = safe_m3wet_11 if lm2wet else safe_m3dry_11
+    m2_11 = jnp.exp(_ONE_THIRD * jnp.log(num_11) + _TWO_THIRDS * jnp.log(m3_11_sel) - def_l2sg)
+
+    # Branch 12: number below limit (AERO_DATA.F L2069-2083)
+    num_12 = safe_m3dry * jnp.exp(-4.5 * def_l2sg) / (def_diam**3)
+    m3_ref = safe_m3wet if lm2wet else safe_m3dry
+    m2_12 = jnp.exp(_ONE_THIRD * jnp.log(num_12) + _TWO_THIRDS * jnp.log(m3_ref) - def_l2sg)
+
+    # Branch 13: M2 below limit or USE_M2=False (AERO_DATA.F L2084-2100)
+    num_13 = safe_num
+    m2_13 = jnp.exp(_ONE_THIRD * jnp.log(safe_num) + _TWO_THIRDS * jnp.log(m3_ref) - def_l2sg)
+
+    # Branch ELSE: diagnose L2SG and DGDRY against limits (AERO_DATA.F L2101-2161)
+    l2sg_raw = _ONE_THIRD * jnp.log(safe_num) + _TWO_THIRDS * jnp.log(m3_ref) - jnp.log(safe_m2)
+    sg_barely = ((l2sg_raw < min_l2sg) & (l2sg_raw > 0.95 * min_l2sg)) | (
+        (l2sg_raw > max_l2sg) & (l2sg_raw < 1.05 * max_l2sg)
+    )
+    sg_bad = (l2sg_raw < 0.95 * min_l2sg) | (l2sg_raw > 1.05 * max_l2sg)
+    lstat_sg = jnp.where(sg_barely, 4, jnp.where(sg_bad, 14, 0))
+    l2sg_c = jnp.clip(l2sg_raw, min_l2sg, max_l2sg)
+
+    dgdry_raw = (safe_m3dry / safe_num * jnp.exp(-4.5 * l2sg_c)) ** _ONE_THIRD
+    dg_barely = ((dgdry_raw > 0.95 * min_dg_dry) & (dgdry_raw < min_dg_dry)) | (
+        (dgdry_raw > max_dg_dry) & (dgdry_raw < 1.05 * max_dg_dry)
+    )
+    dg_bad = (dgdry_raw < 0.95 * min_dg_dry) | (dgdry_raw > 1.05 * max_dg_dry)
+    # Matches AERO_DATA.F L2130-2147 verbatim (L2142 tests LSTAT .EQ. 4 .OR. .EQ. 12,
+    # so LSTAT=14 stays 14 when DGDRY is also strongly out of bounds; NUM/M2 are identical
+    # because both satisfy LSTAT > 0).
+    lstat_else = jnp.where(
+        dg_barely,
+        jnp.where(lstat_sg == 4, 6, jnp.where(lstat_sg == 0, 5, lstat_sg)),
+        jnp.where(
+            dg_bad,
+            jnp.where(lstat_sg == 4, 16, jnp.where(lstat_sg == 0, 15, lstat_sg)),
+            lstat_sg,
+        ),
+    )
+    dgdry_c = jnp.clip(dgdry_raw, min_dg_dry, max_dg_dry)
+
+    num_else = jnp.where(
+        lstat_else > 0,
+        safe_m3dry * jnp.exp(-4.5 * l2sg_c) / (dgdry_c**3),
+        safe_num,
+    )
+    m2_else = jnp.exp(_ONE_THIRD * jnp.log(num_else) + _TWO_THIRDS * jnp.log(m3_ref) - l2sg_c)
+
+    lstat = jnp.where(
+        cond_11,
+        11,
+        jnp.where(cond_12, 12, jnp.where(cond_13, 13, lstat_else)),
+    ).astype(jnp.int32)
+
+    num_work_fixed = jnp.where(
+        cond_11,
+        num_11,
+        jnp.where(cond_12, num_12, jnp.where(cond_13, num_13, num_else)),
+    )
+    m2_work_fixed = jnp.where(
+        cond_11,
+        m2_11,
+        jnp.where(cond_12, m2_12, jnp.where(cond_13, m2_13, m2_else)),
+    )
+    srf_work_fixed = m2_work_fixed * PI
+
+    if has_jac:
+        assert jac_s is not None
+        safe_jac = jnp.where(jac_s > 0.0, jac_s, 1.0)
+        num_fixed = num_work_fixed / safe_jac
+        srf_fixed = srf_work_fixed / safe_jac
+    else:
+        num_fixed = num_work_fixed
+        srf_fixed = srf_work_fixed
+
+    # Bitwise identity for distributions already within limits
+    in_limits = (
+        cond_else
+        & (l2sg_raw >= min_l2sg)
+        & (l2sg_raw <= max_l2sg)
+        & (dgdry_raw >= min_dg_dry)
+        & (dgdry_raw <= max_dg_dry)
+    )
+    num_out = jnp.where(in_limits, num_orig, num_fixed.astype(num_orig.dtype))
+    srf_out = jnp.where(in_limits, srf_orig, srf_fixed.astype(srf_orig.dtype))
+
+    aero_out = AeroState(mass=aero.mass, num=num_out, srf=srf_out)
+    if return_lstat:
+        return aero_out, lstat
+    return aero_out
+

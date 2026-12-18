@@ -40,6 +40,7 @@ import numpy as np
 
 from cmaq_jax.aelmo import compute_aelmo, save_aconc_and_aelmo_npz
 from cmaq_jax.aero import build_aero_mech_map, compute_pm25
+from cmaq_jax.aero_data import check_aero_icbc
 from cmaq_jax.isorropia import isorropia_compat_from_config
 from cmaq_jax.aq_data import build_aq_data_table
 from cmaq_jax.box import CB6r5Model
@@ -1168,6 +1169,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--aero-icbc-check",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Apply CMAQ v6.0 CHECK_AERO_ICBC (AERO_DATA.F) modal size-distribution check to "
+            "initial conditions at new start and lateral boundary conditions each sync step (default: True)."
+        ),
+    )
+    p.add_argument(
+        "--bc-aero-m2wet",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "CMAQ BC_AERO_M2WET flag: False (default, EPA) treats boundary-condition M2 as dry; "
+            "True treats it as wet."
+        ),
+    )
+    p.add_argument(
+        "--bc-aero-m2use",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "CMAQ BC_AERO_M2USE flag: True (default, EPA) uses boundary-condition M2 to diagnose "
+            "sigma_g; False overwrites M2 using default sigma_g."
+        ),
+    )
+    p.add_argument(
         "--isorropia-sulfate-poor",
         type=str,
         choices=("cmaq", "exact"),
@@ -1451,6 +1479,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             flush=True,
         )
     force_abflux_fert_h0 = False
+    is_new_start = False
     if resolved_resume_path is not None:
         resume_p = resolved_resume_path
         if resume_p.suffix.lower() in (".nc", ".ncf"):
@@ -1569,6 +1598,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                 force_abflux_fert_h0 = True
     else:
         state0 = loader.init_state
+        init_meta = load_init_state_metadata(args.bundle_dir / "init_state.npz")
+        is_new_start = bool(init_meta.get("new_start", True))
         if args.media_conc is not None:
             g1_mc, g2_mc = load_media_conc(
                 args.media_conc,
@@ -1587,6 +1618,17 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                 force_abflux_fert_h0 = True
     if args.disable_aero:
         state0 = dataclasses.replace(state0, aero=None, nr_conc=None, aero_ddep=None, nr_ddep=None)
+    elif state0.aero is not None and is_new_start and args.aero_icbc_check:
+        state0 = dataclasses.replace(
+            state0,
+            aero=check_aero_icbc(
+                state0.aero,
+                aero_table,
+                lm2wet=False,
+                use_m2=True,
+                is_bc=False,
+            ),
+        )
     state0_fp = _fingerprint_state3d(state0)
 
     hour_duration_s = float(args.dt_sec) * int(args.steps_per_hour)
@@ -1778,6 +1820,9 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "enable_sfc_hono": bool(sfc_hono_enabled),
         "isorropia_reverse_bugfix": bool(args.isorropia_reverse_bugfix),
         "isorropia_sulfate_poor": str(args.isorropia_sulfate_poor),
+        "aero_icbc_check": bool(args.aero_icbc_check),
+        "bc_aero_m2wet": bool(args.bc_aero_m2wet),
+        "bc_aero_m2use": bool(args.bc_aero_m2use),
         "enable_phot_cloud_optics": bool(phot_cloud_optics_enabled),
         "phot_use_acm_cloud": bool(phot_use_acm_cloud),
         "enable_online_aero_depv": bool(online_aero_depv_enabled),
@@ -1861,6 +1906,9 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             aero_chunk_z=aero_chunk,
             aero_checkpoint_chunks=ckpt_chunks,
             volinorg_n_substeps=args.volinorg_n_substeps,
+            aero_icbc_check=args.aero_icbc_check,
+            bc_aero_m2wet=args.bc_aero_m2wet,
+            bc_aero_m2use=args.bc_aero_m2use,
             isorropia_compat=iso_compat,
             volinorg_stop_grad_coarse_rev=volinorg_stop_grad_coarse_rev,
             enable_grav_setl=grav_setl_enabled,
@@ -1987,6 +2035,9 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "sfc_hono_enabled": sfc_hono_enabled,
         "isorropia_reverse_bugfix": bool(args.isorropia_reverse_bugfix),
         "isorropia_sulfate_poor": str(args.isorropia_sulfate_poor),
+        "aero_icbc_check": bool(args.aero_icbc_check),
+        "bc_aero_m2wet": bool(args.bc_aero_m2wet),
+        "bc_aero_m2use": bool(args.bc_aero_m2use),
         "aqchem_smooth_ph": bool(aqchem_smooth_ph),
         "volinorg_stop_grad_coarse_rev": bool(volinorg_stop_grad_coarse_rev),
         "chunking": {
