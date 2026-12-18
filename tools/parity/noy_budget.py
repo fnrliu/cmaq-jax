@@ -33,5 +33,29 @@ for c in sorted(glob.glob(str(ref_dir / '**' / '*CGRID*'), recursive=True)):
             rows[k] = (np.asarray(ds.variables[k][0], float), r['conc'][..., spc.index(k)])
     for k, (e, j) in rows.items():
         print(f'{k:8s}' + ''.join(f'{(j[a:b] * mair[a:b]).sum() / max((e[a:b] * mair[a:b]).sum(), 1e-300):9.3f}' for a, b in BANDS))
+    # Gas/particle partitioning of total nitrate and total chloride by band. If the totals match EPA and
+    # only the split differs, the difference is in ISORROPIA's equilibrium, not in production or transport.
+    def _ppm(ug, mw):  # aerosol [ug m-3] -> [ppmV] equivalent
+        return ug * 1e-6 / mw / (rho / 0.0289628) * 1e6
+    def _ep(sp):
+        return sum(np.asarray(ds.variables[f'{sp}{m}'][0], float) for m in 'IJK' if f'{sp}{m}' in ds.variables)
+    def _jp(sp):
+        return r['aero_mass'][..., aspc.index(sp), :].sum(-1)
+    part = {}
+    if 'HNO3' in spc and 'HNO3' in ds.variables:
+        part['nitrate'] = (np.asarray(ds.variables['HNO3'][0], float), r['conc'][..., spc.index('HNO3')],
+                           _ppm(_ep('ANO3'), 62.0), _ppm(_jp('ANO3'), 62.0))
+    if 'HCL' in spc and 'HCL' in ds.variables and 'ACL' in aspc:
+        part['chloride'] = (np.asarray(ds.variables['HCL'][0], float), r['conc'][..., spc.index('HCL')],
+                            _ppm(_ep('ACL'), 35.45), _ppm(_jp('ACL'), 35.45))
+    for name, (eg, jg, ep, jp) in part.items():
+        def band(x, a, b):
+            return (x[a:b] * mair[a:b]).sum()
+        print(f'--- total {name} (gas + particle): JAX/EPA, and particle fraction EPA -> JAX')
+        print(f'{"total":8s}' + ''.join(f'{band(jg + jp, a, b) / max(band(eg + ep, a, b), 1e-300):9.3f}' for a, b in BANDS))
+        print(f'{"particle":8s}' + ''.join(f'{band(jp, a, b) / max(band(ep, a, b), 1e-300):9.3f}' for a, b in BANDS))
+        print(f'{"p-frac":8s}' + ''.join(
+            f' {band(ep, a, b) / max(band(eg + ep, a, b), 1e-300):.2f}->{band(jp, a, b) / max(band(jg + jp, a, b), 1e-300):.2f}'
+            for a, b in BANDS))
     eb = [(eN[a:b] * mair[a:b]).sum() for a, b in BANDS]
     print('EPA NOy share by band: ' + ', '.join(f'L{a:02d}-{b - 1:02d} {100 * x / sum(eb):.1f}%' for (a, b), x in zip(BANDS, eb)))
