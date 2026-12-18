@@ -5,10 +5,17 @@ This folder runs every simulation needed for the cmaq-jax papers on **one** NVID
 ## What you need
 
 - One H200 GPU node with an NVIDIA driver, plus Python 3.11 or newer. The pip-installed JAX ships its own CUDA, so no CUDA module is needed.
-- About **200 GB of free disk** for outputs. The adjoint and HVP runs write large checkpoints, so use scratch if you have it.
+- About **300 GB of free disk** for outputs. The adjoint and HVP runs write a 3.4 GB state checkpoint for every model hour (about 80 GB for the 23-h adjoint alone), so use scratch if you have it.
 - About **128 GB of RAM** on the node.
-- The preprocessed **12SE1 bundle**: the folder with `grid.npz`, `init_state.npz` and `hourly/`.
-- The **EPA CMAQ v6.0 12SE1 reference output**: the folder with `CCTM_ACONC_*.nc`, `CCTM_DRYDEP_*.nc`, `CCTM_WETDEP1_*.nc` and the ELMO files.
+- The preprocessed **12SE1 bundle** (about 12 GB): the folder `bundle_12se1_48h_v2` with `grid.npz`, `init_state.npz`, `beis_soilout.npz` and `hourly/`. Jiachen shares it as a Google Drive folder. Use this v2 bundle, not an older one: it includes the marine DMS emissions and the formaldehyde surface exchange, and `BUNDLE_MANIFEST.txt` inside it records how it was made.
+- The **EPA CMAQ v6.0 12SE1 reference output**: the folder with `CCTM_ACONC_*.nc`, `CCTM_DRYDEP_*.nc`, `CCTM_WETDEP1_*.nc`, `CCTM_CGRID_*.nc` and the ELMO files. It is public on the CMAS AWS bucket and needs no account:
+
+  ```bash
+  aws s3 sync --no-sign-request \
+    s3://cmas-cmaq/CMAQv6.0_2022_12SE1_Benchmark_2day/benchmark_outputs/output_CCTM_v6_gcc_Bench_2022_12SE1_cb6r5_ae7_aq/ \
+    "$REF_DIR" --exclude '*' --include '*CCTM_ACONC*' --include '*CCTM_ELMO*' --include '*CCTM_AELMO*' \
+    --include '*CCTM_DRYDEP*' --include '*CCTM_WETDEP1*' --include '*CCTM_CGRID*'
+  ```
 
 ## Quick start
 
@@ -21,7 +28,7 @@ nano runs/h200/paths.env                 # set BUNDLE_DIR, REF_DIR, OUT_ROOT
 bash runs/h200/setup.sh                  # on a GPU node: installs, checks GPU and inputs
 ```
 
-Then submit **step 0 first** (the smoke test, roughly 15–30 minutes). Use whichever scheduler your cluster has:
+Then submit **step 0 first** (the smoke test, about 40 minutes on an A100, most of it compiling the adjoint). Use whichever scheduler your cluster has:
 
 ```bash
 sbatch runs/h200/submit_slurm.sh 0       # Slurm
@@ -57,7 +64,16 @@ Before the first submission, open `submit_slurm.sh` or `submit_pbs.sh` and fill 
 
 Steps 4, 5 and 6 need step 2 to have finished. Step 6 isn't part of the default run; ask for it with `run_all.sh 6`.
 
-We haven't measured run times on an H200 yet. Each hour of model time prints a line like `[Hour 0012] wall= 95.31s | ...` in the logs, so the step 0 log gives a first estimate. Expect the forward runs (steps 1, 2) to take a few hours each, and the adjoint and HVP (steps 3, 4) to take several times a forward run of the same length.
+Run times measured on one A100 80 GB (Colab), with the H200 expected to be roughly 2.5–3.5× faster:
+
+| Part | A100 80 GB, measured | Notes |
+| :--- | :--- | :--- |
+| Step 0 | ~40 min | pytest ~10 min; the 2-h smoke adjoint spends ~17 min compiling its reverse pass |
+| Step 1, 48-h EBI forward | 26 min + 3 min compile | 29 s per model hour on average (21 s at night, 38 s by day) |
+| Step 2, 48-h ROS3 forward | 40 min | 46 s per model hour |
+| Step 3, 23-h adjoint | ~3.5 h | forward sweep ~63 s per hour (includes writing the hourly checkpoint), reverse ~8.4 min per hour after a ~15-min compile; peak GPU memory 43 GB |
+
+The brute-force runs of steps 3 and 4 cost about as much as the forward runs of the same length. Each hour of model time prints a line like `[Hour 0012] wall= 95.31s | ...` (or `[adjoint bwd 05/23] ...` in the reverse sweep), so the step 0 log gives a first estimate on your GPU. The compile times run on the CPU and don't get faster with a bigger GPU.
 
 ## If something stops
 
