@@ -126,3 +126,30 @@ See the full parity table, figures, and JSON summaries in [docs/EVALUATION_12SE1
   - `scripts/export_netcdf.py --cgrid [--media-conc-out]` exports IOAPI `CCTM_CGRID`/`CCTM_MEDIA_CONC` NetCDFs, and `run.restart.resume_from` accepts a prior run directory (auto-selecting the latest `restart_hour_*.npz` and auto-inferring `start_hour`), a specific `.npz` (same-bundle or timestamp-verified cross-bundle), or an EPA `CCTM_CGRID*.nc`.
   - `HourlyBundleLoader`, disk checkpoint resume (`checkpoint_meta.json`), and `scripts/evaluate_12se1.py` enforce strict metadata, grid-shape, and non-finite validation.
 - **Hardware auto-chunking:** `advanced:` chunking and rematerialization options default to `auto`, using a continuous single-device memory-budget model with balanced `jax.lax.scan` tightening (`src/cmaq_jax/hardware.py`) to minimize padding waste across GPUs (T4/L4/A100/H100/H200/B200) and CPU.
+
+---
+
+## 7. Observation Operators & Observation Cost (`src/cmaq_jax/obs/`)
+
+Observation operators map model outputs (`HourlyStepOutput`) to surface-monitor and satellite-retrieval spaces via precomputed, static-shaped sparse operators (`ObsBatch`, padded to uniform `(n_obs_max, n_nnz_max)` per product across all hours so GPU JIT kernels compile once). Observation arrays are constants wrapped in `jax.lax.stop_gradient` so gradients flow strictly with respect to model fields.
+
+### Operator Equations (Phase 1: Surface AQS & TROPOMI NO2)
+
+- **Horizontal projection (`obs/grid_map.py`):** Spherical Lambert Conformal Conic (`GDTYP=2`, $R = 6{,}370{,}000\;\text{m}$) implemented in pure NumPy. Surface monitors use nearest-cell or 4-cell bilinear weights (excluding `boundary_cells`, default `3`). Satellite footprints project pixel corners into grid coordinates and integrate cell-overlap fractions on an $n \times n$ bilinear-quad lattice (default $n=5$) weighted by the exact bilinear Jacobian $|\det J(u, v)|$, with optional cell-level super-observations (`superobs: true`).
+- **Model air columns & vertical mapping (`obs/vertical.py`):** Layer air mass $m_l = \rho_l (z_{f,l} - z_{f,l-1})\;[\text{kg m}^{-2}]$ (fallback/cross-check via `DENSA_J * |diff(x3face)| * msfx2`), integrated hydrostatically downward from `vgtop` ($g = 9.80622\;\text{m s}^{-2}$) to obtain interface pressures. Model partial columns are $c_l = x_l\,[\text{ppmV}] \times 10^{-6}\, m_l / M_{\text{air}}$ with $M_{\text{air}} = 0.0289644\;\text{kg mol}^{-1}$. Model layers map conservatively onto retrieval hybrid-pressure layers $p = a + b\,p_s$ via a pressure-overlap matrix $P$; surface-pressure differences default to `surface_handling: stretch` (linear $\sigma$-stretch of model interfaces between `vgtop` and $p_{s,\text{ret}}$ so boundary-layer NO2 is never clipped when $p_{s,\text{mod}} > p_{s,\text{ret}}$ and retrieval layers above `vgtop` remain strictly zero), with `clip` available for literal shared-pressure overlap.
+- **Surface AQS (`obs/readers/aqs.py`):** Gases (O3, NO2, CO, SO2) map layer-0 `aconc` via $h = 10^3 \sum_c w_c\,\text{aconc}[0, j_c, i_c, s]\;[\text{ppbV}]$ (converting AQS ppm inputs such as O3 and CO to ppbV; surface NO2 monitor $\text{NO}_z$ interference is left unmodeled). PM2.5 maps `compute_pm25(aero_table, aero_aconc[0])` $[\mu\text{g m}^{-3}]$.
+- **TROPOMI NO2 (`obs/readers/tropomi.py`, S5P NO2 PUM `S5P-KNMI-L2-0021-MA` §8.6):** Tropospheric averaging kernel $A_{\text{trop}, l} = A_l \cdot (M / M_{\text{trop}})$ for $0 \le l \le l_{\text{TM5, tp}}$ (0-based inclusive) and $0$ above; model equivalent $N_{v,\text{trop}}^{\text{model}} = \sum_{l=0}^{l_{\text{tp}}} A_{\text{trop}, l}\,(P c)_l\;[\text{mol m}^{-2}]$, assembled into COO weights $w = (\sum_r A_{\text{trop}, r}\,P_{r,k})\,\text{frac}_{\text{cell}}\,m_k \times 10^{-6} / M_{\text{air}}$ and evaluated on GPU via `jax.ops.segment_sum`.
+- **CrIS NH3 log-space kernel (`obs/operators.py:apply_cris_log`):** Nonlinear optimal-estimation operator $\ln \hat{x} = \ln x_a + A(\ln(\max(L x_{\text{model}}, \epsilon)) - \ln x_a)$ with differentiable floor $\epsilon = 10^{-6}\;\text{ppbV}$ (implemented and AD-verified; CrIS reader scheduled for Phase 2).
+
+### Hourly-Mean vs. Instantaneous Time Matching
+
+- **Surface AQS:** Hour-beginning Local Standard Time stamps convert to UTC via the site GMT offset (e.g., `14:00 LST` at `GMT-5` maps to `19:00 UTC`) and match the model hour covering $[t_h, t_h + 3600\;\text{s})$ UTC (`aconc`).
+- **Satellites (v1):** Each pixel's UTC timestamp maps to model hour $\lfloor (t - t_0) / 3600\;\text{s} \rfloor$ and compares against that hour's trapezoid-averaged `aconc` rather than an instantaneous state interpolated to the overpass second (recorded explicitly in `obs_bundle/MANIFEST.txt` and `resolved_config.json`). Instantaneous overpass interpolation is deferred to a later phase.
+
+### Observation Cost & Error Model (`obs/cost.py`)
+
+$$J_{\text{obs}} = \sum_{h} \sum_{p} w_p \cdot \frac{1}{2} \sum_{i} \text{mask}_{p,i} \left(\frac{h_{p,i} - y_{p,i}}{\sigma_{p,i}}\right)^2$$
+
+with diagonal observation error $\mathbf{R}$:
+- **Surface:** $\sigma = \max(\sigma_{\text{floor}},\, r_{\text{rel}} |y|)$ (default $r_{\text{rel}} = 0.1$; species floors: O3 `2 ppb`, NO2 `1 ppb`, CO `20 ppb`, SO2 `0.5 ppb`, PM2.5 `1 µg m⁻³`).
+- **Satellite:** $\sigma^2 = \sigma_{\text{prec}}^2 + (r_{\text{repr}}\, y)^2$ (default $r_{\text{repr}} = 0.1$). For a super-observation of $n$ pixels, $\sigma^2 = \overline{\sigma_{\text{prec}}^2}/n + (r_{\text{repr}}\, \bar{y})^2$ so random retrieval precision averages down as $1/n$ while representation error does not.

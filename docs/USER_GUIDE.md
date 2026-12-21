@@ -260,7 +260,7 @@ See annotated templates in [`configs/12se1_cmaq_v6.0_benchmark_parity.yaml`](../
 | `rtol`, `atol`, `ros3_dt_min`, `ros3_max_steps` | `ROS3` tolerances & step budget | `1e-3`, `1e-7`, `1e-15`, `128` | Stiff gas solver tolerances (`atol` in ppm, `ros3_dt_min` in minutes) and step budget per sync step. Check `ros3_unfinished_cells_total` in `run_summary.json` before lowering `ros3_max_steps`. |
 | `*_max_substeps` / `*_n_substeps` | Substep limits | `64/16/32/11` | Bounded CFL budgets (set `*_n_substeps` for fixed jump-free AD). |
 | `hadv_cfl` | `CTM_ADV_CFL` | `0.95` | Courant limit for the per-layer horizontal advection substeps. `0.95` as in the EPA run scripts (CMAQ's code default is `0.75`). |
-| `objective` | Sensitivity metric `J` | `"o3_pm25"` | Objective: `o3` `[ppbV]`, `pm25` `[ug m^-3]`, `o3_pm25`, `species`, `ddep`, or `wdep`. |
+| `objective` | Sensitivity metric `J` | `"o3_pm25"` | Objective: `o3` `[ppbV]`, `pm25` `[ug m^-3]`, `o3_pm25`, `species`, `ddep`, `wdep`, or `obs` (observation cost from `observations:` block). |
 | `objective_species` | Target species | `null` | Comma-separated species for `objective: species|ddep|wdep` (e.g. `"NO2"`, `"NH3"`, `"ASO4"`, `"PM25"`). |
 | `vertical_layer` / `vertical_weights` | Column / AK weights | `null` / `null` | Single layer `k` or vertical/3D averaging kernel (`.npy`/`.npz`/CSV) for satellite columns (e.g. TEMPO/TROPOMI). |
 | `ctrl_species` | `DDM` emission controls | `["NO","NO2","SO2","NH3"]` | Gas, NR, `aero_table` species (e.g. `AEC,APOC,ASO4`), or `AERO_ALL` scaled by `u` (nominal `1.0`). |
@@ -349,6 +349,47 @@ with np.load("outputs/adj_atlanta_o3/adjoint_sensitivities.npz") as d:
     plt.title("Atlanta Surface O3 Adjoint Sensitivity to Local NO Emissions")
     plt.show()
 ```
+
+---
+
+## 5b. Observations (Surface Monitors & Satellites)
+
+Observations are **off by default** and never change model physics or `aconc` outputs. To evaluate a forward run in observation space or differentiate the observation cost $J_{\text{obs}}$ in sensitivity modes (`objective: obs`), add an `observations:` block to your YAML config (see [`configs/obs_12se1.yaml`](../configs/obs_12se1.yaml) and the commented example in [`configs/12se1_cmaq_v6.0_benchmark_parity.yaml`](../configs/12se1_cmaq_v6.0_benchmark_parity.yaml)):
+
+```yaml
+observations:
+  obs_bundle_dir: ./data/obs_12se1           # written by scripts/preprocess_obs.py, read by the run
+  products:
+    - type: surface_aqs                      # Phase 1: surface_aqs | tropomi_no2
+      input_dir: ~/cmaq_obs/aqs
+      species: [O3, NO2, CO, SO2, PM25]
+      horizontal: nearest                    # nearest | bilinear
+      boundary_cells: 3
+      error: {rel: 0.1}
+    - type: tropomi_no2
+      input_dir: ~/cmaq_obs/tropomi_no2
+      qa_min: 0.75
+      footprint: subsample                   # subsample | center
+      subsample_n: 5
+      superobs: true
+      error: {rel_repr: 0.1}
+  write_obs_equiv: true                      # forward mode: obs_equiv_hour_*.npz + obs_summary.json
+```
+
+### Preprocessing Command (CPU)
+
+Precompute static-padded sparse observation operators once on CPU (NumPy + stdlib `csv`; `netCDF4` for TROPOMI):
+
+```bash
+python scripts/preprocess_obs.py configs/obs_12se1.yaml
+```
+
+This writes `<obs_bundle_dir>/<product>/hour_XXXX.npz`, `<obs_bundle_dir>/MANIFEST.txt`, and `<obs_bundle_dir>/resolved_config.json` (recording the model bundle path, grid name, `sdate`, `n_hours`, and `BUNDLE_MANIFEST.txt` SHA-256 hash; runs refuse an observation bundle built for a different model bundle). Raw downloaded observations should stay outside the repository (e.g. `~/cmaq_obs/`).
+
+### Output Files
+
+- **Forward mode** (`write_obs_equiv: true`): writes `<output_dir>/obs_equiv/<product>/obs_equiv_hour_XXXX.npz` (unmasked `y`, `h`, `sigma`, `lat`, `lon`, `time_utc`, `cell_j`, `cell_i`, `n_pixels`, `site_id`) and `<output_dir>/obs_summary.json` (`n`, `mean_obs`, `mean_model`, `mb`, `nmb_pct`, `nme_pct`, `r`, `rmse`, `cost` per product, plus `day`/`night` splits for surface products).
+- **Sensitivity modes** (`objective: obs`): passes `obs_hour_loss` and per-hour padded `ObsBatch` tuples into `run_hourly_adjoint` / `run_hourly_hvp` / `ddm` / `hddm`, differentiating $J_{\text{obs}}$ with respect to the existing emission scale controls (`ctrl_species`, `emis_layer_mode`, `spatial_controls`).
 
 ---
 
