@@ -69,10 +69,12 @@ For Google Colab, see [`notebooks/cmaq_jax_12se1_colab.ipynb`](notebooks/cmaq_ja
 cmaq-jax/
 ├── configs/        # Unified YAML/JSON run configurations (forward parity, 23h adjoint, matched 8h HVP, CRACMM3)
 ├── docs/           # User guide, technical/AD details, CMAQ parity overview, Atlanta sensitivities & 12SE1 results/
-├── notebooks/      # Public Google Colab walkthrough notebook
+├── notebooks/      # Google Colab notebooks (12SE1 walkthrough, L4 v3 bundle build and parity runs, HVP brute-force sweep)
+├── runs/h200/      # One-command 12SE1 runs on a single 80 GB+ GPU (EBI/ROS3 forward, adjoint, HVP, DDM/HDDM, profiling)
 ├── scripts/        # Workflow CLIs (preprocess_cmaq/12se1, run_12se1_gpu, export_netcdf, view_npz, evaluate, verify AD/HVP)
 ├── src/cmaq_jax/   # Core 3D JAX library + bundled CB6r5/CRACMM2/CRACMM3 runtime tables (data/)
-└── tests/          # Standalone pytest suite (kinetics, ROS3, aerosol, cloud, transport, mixed precision, 1st/2nd-order AD)
+├── tests/          # Standalone pytest suite (kinetics, ROS3/EBI, aerosol, cloud, transport, mixed precision, 1st/2nd-order AD)
+└── tools/          # CMAQ v6.0 Fortran harnesses (*_harness/), parity audits vs. EPA 12SE1 (parity/), operator profiling
 ```
 
 ---
@@ -85,6 +87,8 @@ cmaq-jax/
 - **[docs/TECHNICAL_DETAILS.md](docs/TECHNICAL_DETAILS.md)** — `sciproc.F` operator map, DAG+Schur Markowitz sparse-LU & implicit AD architecture, operator-stratified mixed precision, and exact differences vs. EPA CMAQ v6.0.
 - **[docs/CMAQ_PARITY_OVERVIEW.md](docs/CMAQ_PARITY_OVERVIEW.md)** — High-level comparison and folder-by-folder parity table covering all 33 directories in [USEPA/CMAQ `CCTM/src`](https://github.com/USEPA/CMAQ/tree/main/CCTM/src).
 - **[configs/README.md](configs/README.md)** — Configuration file format, precedence rules, and templates.
+- **[runs/h200/README.md](runs/h200/README.md)** — Step-by-step plan for reproducing every 12SE1 run (forward parity, adjoint, HVP, DDM/HDDM, profiling) on one large GPU.
+- **[tools/parity/README.md](tools/parity/README.md)** — 3D parity audits and Fortran-vs-JAX replays against the EPA 12SE1 benchmark.
 
 ---
 
