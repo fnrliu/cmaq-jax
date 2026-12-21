@@ -2,7 +2,7 @@
 
 This guide explains how **CMAQ-JAX** is structured and operated end-to-end: how [U.S. EPA CMAQ](https://github.com/USEPA/CMAQ) I/O API NetCDF inputs are preprocessed into compact `.npz` bundles, how to configure and execute simulations on **Linux HPC GPUs, local workstations, Google Colab, or CPU** using unified YAML/JSON configs, how options map to EPA CMAQ `run_cctm.csh`, and how to interpret the output files.
 
-> **Release `v1.0.0` Scope:** CMAQ-JAX is verified against untouched [U.S. EPA CMAQ v6.0](https://github.com/USEPA/CMAQ) Fortran across 26 module-level harnesses (maintained in the development archive), the official 48-hour Southeast US (`12SE1`, summer) `cb6r5_ae7_aq` benchmark, and full 3D coupled `cracmm2`/`cracmm3` gas + aerosol + 1st/2nd-order AD tests. **Broader testing is still underway**—including additional domains, winter/multi-week episodes, and multi-GPU HPC scaling.
+> **Release `v1.0.0` Scope:** CMAQ-JAX is verified against untouched [U.S. EPA CMAQ v6.0](https://github.com/USEPA/CMAQ) Fortran across module-level harnesses (several in [`tools/`](../tools/), the rest in the development archive), the official 48-hour Southeast US (`12SE1`, summer) `cb6r5_ae7_aq` benchmark, and full 3D coupled `cracmm2`/`cracmm3` gas + aerosol + 1st/2nd-order AD tests. **Broader testing is still underway**—including additional domains, winter/multi-week episodes, and multi-GPU HPC scaling.
 
 ---
 
@@ -39,9 +39,9 @@ Simulation & Sensitivity Outputs
 ```
 
 ### Why `.npz` Bundles?
-1. **Clean CPU/GPU split:** Heavy I/O API NetCDF parsing, `DESID` emission stream mapping, `PT3D` Briggs plume rise, `BEIS4`/`HRNO`, `SSEMIS`, `LTNG`, and `WBDUST` run once on a CPU node; GPU nodes only stream lightweight NumPy arrays (`~35 MB/hour` for `12SE1`) with background prefetching.
+1. **Clean CPU/GPU split:** Heavy I/O API NetCDF parsing, `DESID` emission stream mapping, `PT3D` Briggs plume rise, `HRNO` soil NO, `SSEMIS`, `MGEMIS` marine DMS, `LTNG`, and `WBDUST` run once on a CPU node; GPU nodes only stream lightweight NumPy arrays (`~35 MB/hour` for `12SE1`) with background prefetching.
 2. **Differentiable control exposure:** Preprocessed hourly emissions (`emis`, `nr_emis`, `aero_emis`) enter `driver_3d.py` as clean JAX arrays, enabling exact 1st- and 2nd-order sensitivities w.r.t. domain-wide or 2D spatially resolved emissions.
-3. **Online feedbacks kept live on GPU:** Inline photolysis (`PHOT` + `PHOT_CLD`), `STAGE` Emerson (2020) aerosol `Vd`, `ABFLUX` EPIC `NH3` bidirectional soil-canopy exchange, `CLDPROC`/`AQCHEM`, `HETCHEM`, `ROS3`, and `AERO7` all run **online** inside the differentiable GPU step.
+3. **Online feedbacks kept live on GPU:** Inline photolysis (`PHOT` + `PHOT_CLD` + aerosol optics), `BEIS4` BVOCs and `STAGE` gas `Vd` every sync step (as CMAQ's `GET_BEIS`/`GET_DEPV`), `STAGE` Emerson (2020) aerosol `Vd`, `ABFLUX` EPIC `NH3` bidirectional soil-canopy exchange, `CLDPROC`/`AQCHEM`, `HETCHEM`, `ROS3`, and `AERO7` all run **online** inside the differentiable GPU step.
 
 ---
 
@@ -54,10 +54,10 @@ Simulation & Sensitivity Outputs
 | Category | CMAQ File(s) | Required? | Notes |
 | :--- | :--- | :---: | :--- |
 | **Meteorology (MCIP)** | `METCRO3D`, `METCRO2D`, `METDOT3D`, `GRIDCRO2D`, `LUFRAC_CRO` | Yes | Staggered winds (`UWINDC`/`VWINDC`), `DENSA_J`, `TA`, `PRES`, `QV`, `QC`/`QR`/`QS`/`QG`, PBL/surface met, land use. |
-| **Initial & Boundary** | `ICON`, `BCON`, `OCEAN` | Yes | 3D initial state, lateral perimeter `BCON`, surf/open ocean fraction. |
+| **Initial & Boundary** | `ICON`, `BCON`, `OCEAN` | Yes | 3D initial state, lateral perimeter `BCON`, surf/open ocean fraction (`OCEAN` also drives `SSEMIS` and `MGEMIS` DMS). |
 | **Surface Emissions** | Gridded `EMIS` + `CMAQ_Control_DESID*.nml` | Yes | Mapped via CMAQ `DESID` rules; `NH3_FERT` auto-subtracted when `ABFLUX` is active (`CTM_BIDI_FERT_NH3=Y`). |
 | **Elevated Point / Fire** | Inline `PT3D` stack groups & hourly streams | Optional | Enabled by default (`pt3d: true`); Briggs plume rise vertically distributes into 3D emissions. |
-| **Biogenics (`BEIS4`)** | `BEIS_NORM_EMIS` (+ optional `BEIS_SOILINP`) | Optional | Computes BVOCs + `HRNO` soil NO. |
+| **Biogenics (`BEIS4`)** | `BEIS_NORM_EMIS` (+ optional `BEIS_SOILINP`) | Optional | Computes BVOCs (per sync step on the GPU by default) + `HRNO` soil NO. |
 | **Lightning & Dust** | `LTNG` / `LTNG_AllParms`, `pv_avg.dat` / `npv_avg.dat` | Optional | Controlled by `ltng`, `wbdust` and `brown_veg`. |
 | **EPIC `NH3` Bidi** | `E2C_SOIL`, daily `E2C_CHEM`, `E2C_LU` | Optional | Required when `abflux: true` (`depv_scheme: stage`). |
 | **Photolysis OMI** | `OMI_1979_to_*.dat` | Bundled / Override | Defaults to CMAQ OMI table; override via `omi`. |
@@ -69,6 +69,8 @@ bundle_12se1_48h/
 ├── grid.npz                # dx1, dx2 [m], x3face (nz+1,), msfd2 (ny+1, nx+1)
 ├── init_state.npz          # Initial State3D (conc, aero mass/num/srf, nr_conc, abflux_state)
 ├── resolved_config.json    # Exact preprocessing options recorded automatically
+├── BUNDLE_MANIFEST.txt     # Human-readable summary of inputs and physics (e.g. MGEMIS, per-step BEIS4/STAGE)
+├── beis_soilout.npz        # Soil NO restart state (when soil NO is enabled)
 └── hourly/
     ├── hour_0000.npz       # Met3D arrays for hour 0 (winds, rhoj, T, P, emis, vd, phot_met, cloud_met, ...)
     ├── hour_0001.npz
@@ -181,7 +183,7 @@ Keep Colab's preinstalled CUDA `jax` intact by installing with `--no-deps`:
 pip install --no-deps git+https://github.com/fnrliu/cmaq-jax.git
 pip install equinox netCDF4 pyyaml
 ```
-See [`notebooks/cmaq_jax_12se1_colab.ipynb`](../notebooks/cmaq_jax_12se1_colab.ipynb) for an end-to-end walkthrough (bundled 48h `12SE1` evaluation figures and optional live `12SE1` execution).
+See [`notebooks/cmaq_jax_12se1_colab.ipynb`](../notebooks/cmaq_jax_12se1_colab.ipynb) for an end-to-end walkthrough (bundled 48h `12SE1` evaluation figures and optional live `12SE1` execution). For an L4, [`notebooks/cmaq_jax_l4_bundle_v3_colab.ipynb`](../notebooks/cmaq_jax_l4_bundle_v3_colab.ipynb) builds the current v3 `12SE1` bundle from the public EPA inputs, copies it to Google Drive and runs a 2-hour smoke forward and the 48-hour `EBI` forward; the `cmaq_jax_l4_*_parity_colab.ipynb` notebooks run the parity checks.
 
 #### C. Local CPU (macOS / Linux)
 - Run the standalone pytest verification suite (`pytest tests/test_higher_order_ad.py tests/test_ros3_and_ad.py`) to verify installation and sparse-LU 1st/2nd-order AD.
@@ -216,16 +218,17 @@ See annotated templates in [`configs/12se1_cmaq_v6.0_benchmark_parity.yaml`](../
 | `input_dir`, `output_dir` | `INPDIR`, bundle output | *(required)* | Raw CMAQ input tree and output `.npz` bundle directory. |
 | `dates` | `START_DATE`..`END_DATE` | `["2022-07-01", "2022-07-02"]` | List or comma-separated `YYYY-MM-DD` dates to stitch. |
 | `mech` | `MECH` | `"cb6r5_ae7_aq"` | Mechanism name: `cb6r5_ae7_aq`, `cracmm2`, or `cracmm3` (auto-detected from `grid.npz` at runtime). |
-| `depv_scheme` | `M3DRY` vs `STAGE` | `"m3dry"` | Dry deposition module (`"stage"` recommended for CMAQ v6.0 parity). |
-| `online_aero_depv` | `STAGE` Emerson (2020) | `false` | Pack `StageAeroDepMet2D` so aerosol `Vd` updates online on GPU. |
-| `abflux` | `CTM_ABFLUX` | `false` | Enable STAGE EPIC `NH3` bidirectional exchange (requires `depv_scheme: stage`). |
+| `depv_scheme` | `M3DRY` vs `STAGE` | `"stage"` | Dry deposition module (`"stage"`, as in the EPA run scripts, or `"m3dry"`). |
+| `online_aero_depv` | `STAGE` Emerson (2020) (`CTM_STAGE_E20`) | `true` | Pack `StageAeroDepMet2D` so aerosol `Vd` updates online on GPU (forced on when `abflux` is on). |
+| `abflux` | `CTM_ABFLUX` | `true` | Enable STAGE EPIC `NH3` bidirectional exchange (requires `depv_scheme: stage`). |
 | `bidi_fert_nh3` | `CTM_BIDI_FERT_NH3` | `true` | When `true`, subtracts DESID `NH3_FERT` if `ABFLUX` is on. |
 | `beis4` / `soil_no` | `CTM_BIOGEMIS_BE` | `true` / `true` | Inline `BEIS4` BVOCs and `HRNO` soil NO. |
 | `beis4_per_step` | (CMAQ `GET_BEIS` timing) | `true` | Evaluate BEIS4 BVOCs every sync step at the step midpoint from time-interpolated met and `CZANGLE`, as CMAQ does. `false` restores the legacy hourly BEIS folded into `emis`. Soil NO stays hourly either way. |
 | `stage_gas_per_step` | (CMAQ `GET_DEPV` timing) | `true` | With STAGE, recompute gas/NR deposition velocities and the stomatal HCHO bidi flux every sync step at the step midpoint from time-interpolated met (`RADYNI`/`RSTOMI` as conductances), as CMAQ does. `false` restores hourly `Vd` interpolated in time. |
 | `pt3d` / `pt3d_ipvert` | `CTM_PT3DEMIS` / `IPVERT` | `true` / `0` | Elevated point/fire plumes (`0`=Turner, `1`=Gillani). |
 | `ssemis` / `ltng` | Sea-spray / `CTM_LTNG_NO` | `true` / `true` | Inline sea-spray aerosols and lightning `NO`. |
-| `wbdust` / `brown_veg` | `CTM_WB_DUST` / `CTM_BROWN_VEG` | `false` / `true` | Windblown dust and PV/NPV brown-vegetation scaling. |
+| `mgemis` | Marine gas emissions (`MGEMIS.F`) | `true` | Inline marine DMS emissions (used only when an `OCEAN` file is found). |
+| `wbdust` / `brown_veg` | `CTM_WB_DUST` / `CTM_BROWN_VEG` | `true` / `true` | Windblown dust and PV/NPV brown-vegetation scaling. |
 | `pvo3` | `CTM_PVO3` | `false` | Pack potential vorticity fields for upper-tropospheric `O3` scaling. |
 | `cldproc` | `CTM_CLD_PROC` | `true` | Pack `CloudMet3D` fields (`false` disables both `CLDPROC` and `PHOT_CLD`). |
 
@@ -244,8 +247,12 @@ See annotated templates in [`configs/12se1_cmaq_v6.0_benchmark_parity.yaml`](../
 | `aero` / `grav_setl` | `AERO7` / `CTM_GRAV_SETL` | `true` / `true` | Modal aerosol dynamics and gravitational settling. |
 | `cldproc` / `pvo3` | `ACM_AE7` / `CTM_PVO3` | `true` / `false` | Cloud processing (used when the bundle contains its inputs) and upper-tropospheric `PVO3` scaling. `PVO3` is off by default, as in the EPA run scripts (`CTM_PVO3 N`); with `pvo3: true` it runs when the bundle contains PV. |
 | `phot_cloud_optics` / `phot_acm_cloud` | `PHOT_CLD` / `USE_ACM_CLOUD` | `true` / `true` | `QR`/`QS`/`QG` cloud optics and 2-pass convective attenuation. |
+| `phot_aero_optics` | `GET_AERO_DATA` + `FAST_OPTICS` (inline `PHOT`) | `true` | Aerosol optical depth, single-scattering albedo and asymmetry factor from the live modal aerosol state attenuate photolysis (requires `aero`). |
+| `aero_icbc_check` | `CHECK_AERO_ICBC` (`AERO_DATA.F`) | `true` | CMAQ's modal size-distribution check on the initial conditions at a new start and on the lateral boundary conditions every sync step. |
+| `bc_aero_m2wet` / `bc_aero_m2use` | `BC_AERO_M2WET` / `BC_AERO_M2USE` | `false` / `true` | Treat boundary-condition second moments as dry (EPA default), and use them to diagnose `sigma_g`. |
 | `online_aero_depv` / `abflux` | `STAGE` aero `Vd` / `CTM_ABFLUX` | `true` / `true` | Online `STAGE` aerosol `Vd` and `NH3` bidi (used only when the bundle contains their inputs). |
 | `isorropia_reverse_bugfix` | ISORROPIA II `ISRP4R` (reverse, coarse mode) | `false` | `false` reproduces CMAQ v6.0 exactly, including a bug: in the sulfate-poor branches (`CALCV7`/`CALCU8`/`CALCW13`) the liquid composition `W` is never set, so activity coefficients fall back to `CALCACT1` with `GAMA = 0.1`. Against a patched Fortran build, this lowers equilibrium HNO3 and HCl over sulfate-poor coarse particles by about 100x. `true` applies the fix (`CALCACT4` in all regimes). ISORROPIA II's `CALCM8` sequential sodium allocation (NaNO3, then NaCl) is always used, as in CMAQ v6.0 and GEOS-Chem; its clamp is non-smooth, so derivatives change abruptly where it binds in coastal cells. The old `cmaq_iso_compat` key was removed. |
+| `isorropia_sulfate_poor` | ISORROPIA II forward `CALCO7` | `"cmaq"` | `"cmaq"` reproduces CMAQ v6.0's `CALCO7` in sulfate-poor subcase O7; `"exact"` solves the exact simultaneous gas-aerosol equilibrium there. |
 | `sfc_hono` | `CTM_SFC_HONO` | `auto` | Coupled surface heterogeneous `2 NO2 -> HONO + HNO3` reaction in `VDIFF`. `auto` turns it on, as in the EPA run scripts, whenever the bundle has `PURB` and `LAI` (every MCIP-derived bundle does) and prints a note otherwise; `true` requires those inputs; `false` turns it off (CMAQ's code default). |
 | `chem_solver` | `EBI` vs. `ROS3` | `"ros3"` | Gas-phase chemistry solver: `"ros3"` (default, mechanism-agnostic, differentiable) or `"ebi"` (CMAQ v6.0 EBI for `cb6r5_ae7_aq`, forward-only for EPA parity). |
 | `rtol`, `atol`, `ros3_dt_min`, `ros3_max_steps` | `ROS3` tolerances & step budget | `1e-3`, `1e-7`, `1e-15`, `128` | Stiff gas solver tolerances (`atol` in ppm, `ros3_dt_min` in minutes) and step budget per sync step. Check `ros3_unfinished_cells_total` in `run_summary.json` before lowering `ros3_max_steps`. |
@@ -272,7 +279,8 @@ See annotated templates in [`configs/12se1_cmaq_v6.0_benchmark_parity.yaml`](../
 | `track_ros3_clamped_mass` | `auto` | Record per-species mass added by the ROS3 positivity clamp. `auto` = on for `forward`/`ddm`/`hddm`, off for `adjoint`/`hvp` (saves reverse-checkpoint memory). |
 | `vram_headroom_gb` | `0.0` | Extra memory [GiB] reserved before auto-chunking. |
 | `max_vram_gb` | `null` | Cap on the GPU memory assumed by auto-chunking (useful on shared GPUs); `null` = detected. |
-| `profile_dir` | `null` | Write a `jax.profiler` trace of the first warm hour to this directory. |
+| `profile_dir` | `null` | Write a `jax.profiler` trace of the first warm hour to this directory (break it down by operator with `tools/profiling/operator_breakdown.py`). |
+| `sanity` (block under `advanced:`) | enabled | Warning-only runtime checks of each hour's state against thresholds about 10x the EPA 12SE1 maxima; never stops the run. See the commented block in [`configs/run_12se1.yaml`](../configs/run_12se1.yaml). |
 | `aqchem_smooth_ph` | `auto` | `auto` = smooth coupled cloud-pH root in sensitivity modes, exact bisection in `forward`. |
 | `checkpoint_chunks` / `checkpoint_operators` | `auto` / `auto` | Rematerialize chemistry chunks / operators to bound reverse-mode memory. |
 | `prefetch` | `true` | Load the next hourly bundle frame in the background. |
@@ -347,3 +355,5 @@ with np.load("outputs/adj_atlanta_o3/adjoint_sensitivities.npz") as d:
 - **[docs/EVALUATION_12SE1.md](EVALUATION_12SE1.md)** — Full 48-hour EPA CMAQ v6.0 `12SE1` parity metrics and AD verification results.
 - **[docs/TECHNICAL_DETAILS.md](TECHNICAL_DETAILS.md)** — `sciproc.F` operator map, Markowitz sparse-LU & implicit AD engineering, exact differences vs. EPA CMAQ v6.0, and CRACMM roadmap.
 - **[configs/README.md](../configs/README.md)** — Ready-to-use YAML config templates and override conventions.
+- **[runs/h200/README.md](../runs/h200/README.md)** — One-command reproduction of all 12SE1 runs on a single 80 GB+ GPU.
+- **[tools/parity/README.md](../tools/parity/README.md)** — 3D parity audits vs. the EPA 12SE1 `CCTM_CGRID` output.

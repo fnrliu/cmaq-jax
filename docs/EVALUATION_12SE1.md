@@ -2,7 +2,7 @@
 
 This document records the end-to-end 3D parity and GPU performance results of **CMAQ-JAX (`cmaq-jax`) v1.0.0** against official **[U.S. EPA CMAQ v6.0](https://github.com/USEPA/CMAQ)** (`CB6r5_AE7_AQ`) on the 48-hour Southeast US (`12SE1`) benchmark.
 
-> **Validation Scope & Ongoing Testing:** These results cover the official 2-day summer `12SE1` benchmark (`2022-07-01` to `2022-07-03`) alongside automated unit, AD, and mass-conservation tests (and 26 module-level Fortran parity harnesses verified against untouched EPA CMAQ v6.0 during development). **Additional testing is actively underway** for other seasons (e.g., winter nitrate regimes), multi-week simulations, additional domains, alternative mechanisms (`CRACMM2`/`CRACMM3`), and multi-GPU HPC runs.
+> **Validation Scope & Ongoing Testing:** These results cover the official 2-day summer `12SE1` benchmark (`2022-07-01` to `2022-07-03`) alongside automated unit, AD, and mass-conservation tests (and module-level Fortran parity harnesses against untouched EPA CMAQ v6.0, several of them in [`tools/`](../tools/)). **Additional testing is actively underway** for other seasons (e.g., winter nitrate regimes), multi-week simulations, additional domains, alternative mechanisms (`CRACMM2`/`CRACMM3`), and multi-GPU HPC runs.
 
 ---
 
@@ -24,7 +24,13 @@ This document records the end-to-end 3D parity and GPU performance results of **
   - Pure `fp64` 48h parity: [`docs/results/eval_summary.json`](results/eval_summary.json)
   - Mixed-precision (`precision: mixed`) 48h parity: [`docs/results/eval_summary_mixed.json`](results/eval_summary_mixed.json)
 
-> **Provenance note:** these archived results were produced before run provenance (`git_sha`, `git_dirty`, `rtol`, `atol`, `ros3_max_steps`) was recorded in `run_summary.json`, and with the coarse-mode ISORROPIA reverse bug fixed (`isorropia_reverse_bugfix: true`), while the current default reproduces CMAQ v6.0 (`false`). They will be regenerated from a tagged release.
+> **Provenance note:** these archived `v1.0.0` results predate several changes, so they do not describe the current code's defaults:
+> - They were produced before run provenance (`git_sha`, `git_dirty`, `rtol`, `atol`, `ros3_max_steps`) was recorded in `run_summary.json`.
+> - They used the `ROS3` solver; the parity config now uses CMAQ's own `EBI` solver (`chem_solver: ebi`), as in the EPA reference run.
+> - They had the coarse-mode ISORROPIA reverse bug fixed (`isorropia_reverse_bugfix: true`); the current default reproduces CMAQ v6.0 (`false`).
+> - They predate per-step `BEIS4` and `STAGE` gas deposition (`beis4_per_step`, `stage_gas_per_step`), inline aerosol optics in photolysis (`phot_aero_optics`), marine DMS emissions (`MGEMIS`), the `CHECK_AERO_ICBC` IC/BC check, and the switch of preprocessing and run defaults to the EPA run scripts (e.g. `PVO3` now off).
+>
+> They will be regenerated with the v3 bundle via [`runs/h200/`](../runs/h200/README.md) and published from a tagged release.
 
 ![H100 NVL 48-Hour Throughput and Precision Parity](results/h100nvl_48h_benchmark.png)
 
@@ -87,9 +93,9 @@ This document records the end-to-end 3D parity and GPU performance results of **
 ### Main Contributors to Remaining Differences
 
 See [docs/TECHNICAL_DETAILS.md](TECHNICAL_DETAILS.md#3-exact-differences-vs-official-epa-cmaq-v60) for details:
-- **Known upstream EPA CMAQ v6.0 Reverse-ISORROPIA II bug (`HCL` `+68.4%`, `HNO3` `+11.5%`, `ACLJ` wet dep `+54.3%`):** In EPA CMAQ v6.0's untouched Fortran `ISRP4R` (`CCTM/src/aero/aero6/isorev.f`, lines 590–740), the Sulfate-Poor reverse-mode branches (`CALCU8`, `CALCV7`, `CALCW13`—which cover nearly all coarse-mode sea-salt and dust cells) never copy `W(I) = WAER(I)` before calling `CALCACT` (unlike the Sulfate-Rich branches at lines 745–747 and 798–800). Because `W(1..8)` remains `0.0`, `CALCACT` (`isocom.f`, line 4758) mistakenly dispatches to `CALCACT1` (pure ammonium–sulfate only) instead of `CALCACT4` (full Na–Ca–K–Mg–Cl–NO₃–SO₄–NH₄), leaving $\gamma_{\text{HNO}_3}$ (`GAMA(10)`), $\gamma_{\text{HCl}}$ (`GAMA(11)`), and $\gamma_{\text{NH}_4\text{NO}_3}$ (`GAMA(5)`) frozen at their `0.1` initialization value instead of $\sim 0.9$–$1.3$. Since $A_4 \propto (\text{WATER}/\gamma_{\text{HCl}})^2$, this artificially suppresses EPA CMAQ's coarse-mode `HCl` equilibrium vapor pressure by $\sim 170$–$275\times$ (and `HNO3` by $\sim 85$–$140\times$). CMAQ-JAX evaluates the physically consistent multi-component `CALCACT4` activity coefficients in coarse-mode reverse ISORROPIA II, while fine-mode `PM25_CL` (`+0.00%`, $R^2 = 0.9974$) and `PM25_NA` (`+1.22%`, $R^2 = 0.9996$) match EPA CMAQ closely.
-- `float64` + `ROS3` gas solver vs. EPA CMAQ v6.0 default `float32` + `EBI`.
-- Inline `PHOT` aerosol optical attenuation (`tau_aero` currently zero) and hourly precomputation + linear interpolation of nonlinear boundary-layer/surface fields (`Kz`, `STAGE` `Vd`, `BEIS4`, `cos_sza`) vs. sub-hourly online evaluation in EPA CMAQ.
+- **Known upstream EPA CMAQ v6.0 Reverse-ISORROPIA II bug (`HCL` `+68.4%`, `HNO3` `+11.5%`, `ACLJ` wet dep `+54.3%` in the archived run, which had the bug fixed; the current default `isorropia_reverse_bugfix: false` reproduces it):** In EPA CMAQ v6.0's untouched Fortran `ISRP4R` (`CCTM/src/aero/aero6/isorev.f`, lines 590–740), the Sulfate-Poor reverse-mode branches (`CALCU8`, `CALCV7`, `CALCW13`—which cover nearly all coarse-mode sea-salt and dust cells) never copy `W(I) = WAER(I)` before calling `CALCACT` (unlike the Sulfate-Rich branches at lines 745–747 and 798–800). Because `W(1..8)` remains `0.0`, `CALCACT` (`isocom.f`, line 4758) mistakenly dispatches to `CALCACT1` (pure ammonium–sulfate only) instead of `CALCACT4` (full Na–Ca–K–Mg–Cl–NO₃–SO₄–NH₄), leaving $\gamma_{\text{HNO}_3}$ (`GAMA(10)`), $\gamma_{\text{HCl}}$ (`GAMA(11)`), and $\gamma_{\text{NH}_4\text{NO}_3}$ (`GAMA(5)`) frozen at their `0.1` initialization value instead of $\sim 0.9$–$1.3$. Since $A_4 \propto (\text{WATER}/\gamma_{\text{HCl}})^2$, this artificially suppresses EPA CMAQ's coarse-mode `HCl` equilibrium vapor pressure by $\sim 170$–$275\times$ (and `HNO3` by $\sim 85$–$140\times$). The archived run evaluated the physically consistent multi-component `CALCACT4` activity coefficients in coarse-mode reverse ISORROPIA II (now opt-in via `isorropia_reverse_bugfix: true`), while fine-mode `PM25_CL` (`+0.00%`, $R^2 = 0.9974$) and `PM25_NA` (`+1.22%`, $R^2 = 0.9996$) match EPA CMAQ closely.
+- `float64` + `ROS3` gas solver (archived run) vs. EPA CMAQ v6.0 default `float32` + `EBI`. `chem_solver: ebi` now reproduces CMAQ's `EBI` for forward parity.
+- In the archived run: no aerosol attenuation in inline `PHOT` (now on by default, `phot_aero_optics: true`) and hourly precomputation + linear interpolation of `STAGE` `Vd` and `BEIS4` (now evaluated every sync step, as in CMAQ). `Kz` is still interpolated in time from hourly fields.
 
 ---
 
@@ -101,7 +107,8 @@ Download the official 2-day `12SE1` benchmark input and reference output dataset
 # 1. Preprocess raw EPA 12SE1 NetCDF inputs (CPU)
 python scripts/preprocess_12se1.py --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 
-# 2. Run 48-hour forward simulation (NVIDIA GPU; set run.precision: mixed on 24 GB GPUs)
+# 2. Run 48-hour forward simulation (NVIDIA GPU; set run.precision: mixed on 24 GB GPUs).
+#    The parity config uses chem_solver: ebi (CMAQ's solver); set ros3 to match the archived tables.
 XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py \
   --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 
