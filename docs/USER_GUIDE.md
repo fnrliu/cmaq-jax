@@ -2,7 +2,7 @@
 
 This guide explains how **CMAQ-JAX** is structured and operated end-to-end: how [U.S. EPA CMAQ](https://github.com/USEPA/CMAQ) I/O API NetCDF inputs are preprocessed into compact `.npz` bundles, how to configure and execute simulations on **Linux HPC GPUs, local workstations, Google Colab, or CPU** using unified YAML/JSON configs, how options map to EPA CMAQ `run_cctm.csh`, and how to interpret the output files.
 
-> **Release `v1.0.0` Scope:** CMAQ-JAX is verified against untouched [U.S. EPA CMAQ v6.0](https://github.com/USEPA/CMAQ) Fortran across module-level harnesses (several in [`tools/`](../tools/), the rest in the development archive), the official 48-hour Southeast US (`12SE1`, summer) `cb6r5_ae7_aq` benchmark, and full 3D coupled `cracmm2`/`cracmm3` gas + aerosol + 1st/2nd-order AD tests. **Broader testing is still underway**—including additional domains, winter/multi-week episodes, and multi-GPU HPC scaling.
+> **Scope:** CMAQ-JAX is verified against untouched [U.S. EPA CMAQ v6.0](https://github.com/USEPA/CMAQ) Fortran across module-level harnesses (several in [`tools/`](../tools/), the rest in the development archive), the official 48-hour Southeast US (`12SE1`, summer) `cb6r5_ae7_aq` benchmark, and full 3D coupled `cracmm2`/`cracmm3` gas + aerosol + 1st/2nd-order AD tests. **Broader testing is still underway**—including additional domains, winter/multi-week episodes, and multi-GPU HPC scaling.
 
 ---
 
@@ -39,7 +39,7 @@ Simulation & Sensitivity Outputs
 ```
 
 ### Why `.npz` Bundles?
-1. **Clean CPU/GPU split:** Heavy I/O API NetCDF parsing, `DESID` emission stream mapping, `PT3D` Briggs plume rise, `HRNO` soil NO, `SSEMIS`, `MGEMIS` marine DMS, `LTNG`, and `WBDUST` run once on a CPU node; GPU nodes only stream lightweight NumPy arrays (`~35 MB/hour` for `12SE1`) with background prefetching.
+1. **Clean CPU/GPU split:** Heavy I/O API NetCDF parsing, `DESID` emission stream mapping, `PT3D` Briggs plume rise, `HRNO` soil NO, `SSEMIS`, `MGEMIS` marine DMS, `LTNG`, and `WBDUST` run once on a CPU node; GPU nodes only stream NumPy arrays (about `230 MB/hour` for the v3 `12SE1` bundle: `11.3 GB` over 49 hourly files) with background prefetching.
 2. **Differentiable control exposure:** Preprocessed hourly emissions (`emis`, `nr_emis`, `aero_emis`) enter `driver_3d.py` as clean JAX arrays, enabling exact 1st- and 2nd-order sensitivities w.r.t. domain-wide or 2D spatially resolved emissions.
 3. **Online feedbacks kept live on GPU:** Inline photolysis (`PHOT` + `PHOT_CLD` + aerosol optics), `BEIS4` BVOCs and `STAGE` gas `Vd` every sync step (as CMAQ's `GET_BEIS`/`GET_DEPV`), `STAGE` Emerson (2020) aerosol `Vd`, `ABFLUX` EPIC `NH3` bidirectional soil-canopy exchange, `CLDPROC`/`AQCHEM`, `HETCHEM`, `ROS3`, and `AERO7` all run **online** inside the differentiable GPU step.
 
@@ -63,6 +63,8 @@ Simulation & Sensitivity Outputs
 | **Photolysis OMI** | `OMI_1979_to_*.dat` | Bundled / Override | Defaults to CMAQ OMI table; override via `omi`. |
 
 ### Structure of the Generated `.npz` Bundle
+
+A bundle built by the current preprocessor is the v3 bundle; check its `BUNDLE_MANIFEST.txt` (`Marine DMS (MGEMIS) : True`, `beis4_per_step=True, stage_gas_per_step=True`). Rebuild bundles made before those changes; the configs' default `./data/bundle_12se1_48h` path does not tell the versions apart.
 
 ```text
 bundle_12se1_48h/
@@ -201,8 +203,8 @@ With `chem_chunk_size: auto` (the default), the chemistry chunk is the smaller o
 | GPU / Device | Recommended Precision | Forward `chem_chunk_size` | Adjoint / HVP `chem_chunk_size` | Notes |
 | :--- | :---: | ---: | ---: | :--- |
 | **NVIDIA H100 / H200** | `fp64` | `auto` (`2368`, not yet measured) | `auto` | Archived H100 NVL run: `28.1 s/hr` warm `fp64` on 12SE1 with chem `16384`; a chunk-size sweep is pending. The 12SE1 reverse hour needs about 55 GB. |
-| **NVIDIA A100 40–80 GB** | `fp64` | `auto` (`1920`) | `auto` | |
-| **NVIDIA L4 24 GB** | `mixed` | `1024` (measured best) | not feasible for 12SE1 | About `140 s/hr` warm, `6.7 GB` peak. The 12SE1 adjoint/HVP reverse hour (about 55 GB) does not fit. |
+| **NVIDIA A100 40–80 GB** | `fp64` | `auto` (`1920`) | `auto` | Measured on A100 80 GB, 48h 12SE1 `fp64` forward: `28.8 s/hr` with `EBI`, `46.3 s/hr` with `ROS3`. |
+| **NVIDIA L4 24 GB** | `fp64` | `1024` (measured best) | not feasible for 12SE1 | 48h 12SE1 `fp64` `EBI` forward: `126 s/hr`, `12.5 GB` peak, run with `XLA_PYTHON_CLIENT_MEM_FRACTION=0.92`. `mixed` remains an option to save memory. The 12SE1 adjoint/HVP reverse hour (about 55 GB) does not fit. |
 | **CPU (testing)** | `fp64` | `auto` (`1024`) | `auto` | Small bundles only. |
 
 ---

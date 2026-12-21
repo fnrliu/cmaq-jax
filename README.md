@@ -59,6 +59,8 @@ BUNDLE_DIR=./data/bundle_12se1_48h OUT_ROOT=./outputs \
   bash scripts/run_atlanta_hvp_matched.sh
 ```
 
+> **Bundle version:** the commands use `./data/bundle_12se1_48h`, the `output_dir` of the 12SE1 preprocess configs. The current preprocessor builds the v3 bundle there (marine DMS, per-step `BEIS4`/`STAGE` inputs; its `BUNDLE_MANIFEST.txt` says `Marine DMS (MGEMIS) : True` and `beis4_per_step=True, stage_gas_per_step=True`). A bundle at that path built before these changes has no manifest or lacks those lines: rebuild it, or set `bundle_dir` to the shared `bundle_12se1_48h_v3` (see [`runs/h200/README.md`](runs/h200/README.md)).
+
 For Google Colab, see [`notebooks/cmaq_jax_12se1_colab.ipynb`](notebooks/cmaq_jax_12se1_colab.ipynb).
 
 ---

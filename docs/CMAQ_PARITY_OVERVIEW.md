@@ -1,6 +1,6 @@
 # CMAQ-JAX Project Overview & EPA CMAQ v6.0 Module Parity
 
-This document provides a high-level overview of **CMAQ-JAX (`cmaq-jax`) v1.0.0** compared against official **[U.S. EPA CMAQ v6.0](https://github.com/USEPA/CMAQ)** (`CCTM/src`), followed by a complete folder-by-folder parity table covering all **33 top-level directories** in [`USEPA/CMAQ/CCTM/src`](https://github.com/USEPA/CMAQ/tree/main/CCTM/src).
+This document provides a high-level overview of **CMAQ-JAX (`cmaq-jax`)** compared against official **[U.S. EPA CMAQ v6.0](https://github.com/USEPA/CMAQ)** (`CCTM/src`), followed by a complete folder-by-folder parity table covering all **33 top-level directories** in [`USEPA/CMAQ/CCTM/src`](https://github.com/USEPA/CMAQ/tree/main/CCTM/src).
 
 ---
 

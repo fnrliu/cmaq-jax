@@ -1,6 +1,6 @@
 # CMAQ-JAX Technical Details & Differences from EPA CMAQ v6.0
 
-This document summarizes the numerical architecture of **CMAQ-JAX (`cmaq-jax`) v1.0.0**, how end-to-end 1st- and 2nd-order automatic differentiation (`DDM`, `Adjoint`, `HDDM`, `HVP`) is achieved without NaNs or GPU OOM, how every operator maps to **[U.S. EPA CMAQ v6.0](https://github.com/USEPA/CMAQ)** Fortran source code, and the exact known differences relative to official EPA CMAQ v6.0.
+This document summarizes the numerical architecture of **CMAQ-JAX (`cmaq-jax`)**, how end-to-end 1st- and 2nd-order automatic differentiation (`DDM`, `Adjoint`, `HDDM`, `HVP`) is achieved without NaNs or GPU OOM, how every operator maps to **[U.S. EPA CMAQ v6.0](https://github.com/USEPA/CMAQ)** Fortran source code, and the exact known differences relative to official EPA CMAQ v6.0.
 
 ---
 
@@ -71,7 +71,7 @@ Porting a legacy atmospheric CTM to end-to-end 1st- and 2nd-order automatic diff
 
 ## 3. Exact Differences vs. Official EPA CMAQ v6.0
 
-| Aspect | Official EPA CMAQ v6.0 Default | CMAQ-JAX (`cmaq-jax`) v1.0.0 | Impact / Rationale |
+| Aspect | Official EPA CMAQ v6.0 Default | CMAQ-JAX (`cmaq-jax`) | Impact / Rationale |
 | :--- | :--- | :--- | :--- |
 | **Floating-point precision** | `float32` (`REAL`) in most transport/chem/aerosol arrays | `float64` default (`precision: fp64`), or opt-in operator-stratified `precision: mixed` | `float64` in stiff physics is required for `ROS3` stability and accurate 1st/2nd-order AD & finite-difference checks. |
 | **Gas-phase ODE solver** | `EBI` (Euler Backward Iterative, default for `cb6r5_ae7_aq`) or `ROS3` | `ROS3` default (Markowitz DAG+Schur sparse LU, `rtol=1e-3`, `atol=1e-7`); optional `chem_solver: ebi` for `cb6r5_ae7_aq` forward parity only | `ROS3` is mechanism-agnostic and supports clean implicit 1st/2nd-order AD. `chem_solver: ebi` faithfully reproduces CMAQ v6.0 `ebi_cb6r5_ae7_aq` (forward-only, rejected in sensitivity modes), including the confirmed `hrsolver.F` L243/L404–410 substep-restart quirk where a failure on substep `NINR > 1` restarts a full `EBI_TMSTEP` from that substep's start and integrates extra chemistry minutes (tracked in `run_summary.json` via `ebi_extra_minutes_total`). |
