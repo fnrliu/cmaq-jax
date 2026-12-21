@@ -148,6 +148,26 @@ run:
     max_vram_gb: null                   # Cap assumed GPU memory on shared GPUs (null = detected)
     profile_dir: null                   # Directory for a jax.profiler trace of the first warm hour
 
+  # Optional observation operators (off by default; preprocess first with scripts/preprocess_obs.py).
+  # In sensitivity modes, set `objective: obs` to differentiate the observation cost J_obs.
+  # observations:
+  #   obs_bundle_dir: ./data/obs_12se1
+  #   products:
+  #     - type: surface_aqs
+  #       input_dir: ~/cmaq_obs/aqs
+  #       species: [O3, NO2, CO, SO2, PM25]
+  #       horizontal: nearest              # nearest | bilinear
+  #       boundary_cells: 3
+  #       error: {rel: 0.1}
+  #     - type: tropomi_no2
+  #       input_dir: ~/cmaq_obs/tropomi_no2
+  #       qa_min: 0.75
+  #       footprint: subsample             # subsample | center
+  #       subsample_n: 5
+  #       superobs: true
+  #       error: {rel_repr: 0.1}
+  #   write_obs_equiv: true                # forward mode: obs_equiv_hour_*.npz + obs_summary.json
+
 # -----------------------------------------------------------------------------
 # Stage 3: Evaluation Against Official EPA CMAQ v6.0 NetCDF Reference (CPU)
 # -----------------------------------------------------------------------------

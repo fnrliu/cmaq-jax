@@ -1,0 +1,30 @@
+# =============================================================================
+# CMAQ-JAX Observation Operator Preprocessing Config — 12SE1 (Phase 1: AQS + TROPOMI NO2)
+# =============================================================================
+# Usage (CPU, NumPy + stdlib csv + optional netCDF4):
+#   python scripts/preprocess_obs.py configs/obs_12se1.yaml
+#
+# Downloaded raw observations stay outside the repository (e.g. ~/cmaq_obs/)
+# and are never committed.
+# =============================================================================
+
+bundle_dir: ./data/bundle_12se1_48h
+
+observations:
+  obs_bundle_dir: ./data/obs_12se1           # written by scripts/preprocess_obs.py, read by the run
+  products:
+    - type: surface_aqs                      # EPA AQS hourly CSVs (.csv, .csv.gz, or .zip)
+      input_dir: ~/cmaq_obs/aqs
+      species: [O3, NO2, CO, SO2, PM25]
+      horizontal: nearest                    # nearest | bilinear
+      boundary_cells: 3                      # drop sites within N cells of domain perimeter
+      error: {rel: 0.1}                      # sigma = max(abs_floor, rel * |y|)
+    - type: tropomi_no2                      # Sentinel-5P TROPOMI L2 NO2 NetCDF-4 orbits
+      input_dir: ~/cmaq_obs/tropomi_no2
+      qa_min: 0.75                           # S5P PUM recommended cloud-free threshold
+      footprint: subsample                   # subsample | center
+      subsample_n: 5                         # 5x5 lattice inside pixel quadrilateral
+      superobs: true                         # cell-averaged super-observations per hour
+      surface_handling: stretch              # stretch (align surface-to-surface) | clip
+      error: {rel_repr: 0.1}                 # sigma^2 = precision^2/n + (rel_repr * y)^2
+  write_obs_equiv: true                      # forward mode: obs_equiv_hour_*.npz + obs_summary.json

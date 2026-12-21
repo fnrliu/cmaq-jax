@@ -1232,9 +1232,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--objective",
         type=str,
-        choices=("o3_pm25", "o3", "pm25", "species", "ddep", "wdep"),
+        choices=("o3_pm25", "o3", "pm25", "species", "ddep", "wdep", "obs"),
         default="o3_pm25",
-        help="Scalar objective for sensitivity modes (default: o3_pm25).",
+        help="Scalar objective for sensitivity modes (default: o3_pm25; 'obs' uses the YAML observations: block).",
     )
     p.add_argument(
         "--objective-species",
@@ -2007,6 +2007,29 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
     if args.cache_dir is not None:
         print(f"XLA cache    : {args.cache_dir}", flush=True)
 
+    # Optional observation bundle loader (YAML-only `observations:` block)
+    obs_cfg = getattr(args, "observations", None)
+    obs_loader = None
+    if obs_cfg is not None and bool(getattr(obs_cfg, "enabled", True)):
+        from cmaq_jax.obs.batch import ObsBundleLoader
+
+        obs_loader = ObsBundleLoader(
+            obs_cfg.obs_bundle_dir,
+            model_bundle_dir=args.bundle_dir,
+            products=obs_cfg.resolved_product_names(),
+            product_weights=obs_cfg.product_weight_map(),
+            expected_grid_shape=(nz, ny, nx),
+        )
+        print(
+            f"Observations : {obs_cfg.obs_bundle_dir} | products={list(obs_loader.products)} "
+            f"| write_obs_equiv={obs_cfg.write_obs_equiv}",
+            flush=True,
+        )
+    elif args.objective == "obs":
+        raise ValueError(
+            "objective: 'obs' requires an enabled 'observations:' block in the YAML config."
+        )
+
     git_sha, git_dirty = _get_git_provenance()
     summary: dict[str, object] = {
         "mode": args.mode,
@@ -2119,6 +2142,11 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
 
         t_run_start = time.perf_counter()
         met_curr = _strip_disabled_met(met_peek, hour_idx=args.start_hour)
+        obs_eval_acc = None
+        if obs_loader is not None and bool(getattr(obs_cfg, "write_obs_equiv", True)):
+            from cmaq_jax.obs.cost import ObsEvalAccumulator, compute_obs_equivalents, save_obs_equiv_hour
+
+            obs_eval_acc = ObsEvalAccumulator()
         pending_io: list[Future[object]] = []
         _MAX_PENDING_IO = 3
 
@@ -2304,6 +2332,30 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                         het_names=aero_map.het_names if aero_enabled else (),
                         hour_rec=hour_rec,
                     )
+                    if obs_eval_acc is not None and obs_loader is not None:
+                        obs_batches_h, obs_metas_h = obs_loader.load_hour_with_meta(h)
+                        h_equiv_map = compute_obs_equivalents(
+                            hr_out,
+                            obs_batches_h,
+                            aero_table=aero_table if aero_enabled else None,
+                        )
+                        for ob_b, ob_m in zip(obs_batches_h, obs_metas_h):
+                            h_np = h_equiv_map[ob_b.product]
+                            obs_eval_acc.add_hour(ob_b, ob_m, h_np)
+                            pending_io.append(
+                                io_pool.submit(
+                                    save_obs_equiv_hour,
+                                    out_dir,
+                                    ob_b.product,
+                                    h,
+                                    y=np.asarray(jax.device_get(ob_b.y), dtype=np.float64),
+                                    h=h_np,
+                                    sigma=np.asarray(jax.device_get(ob_b.sigma), dtype=np.float64),
+                                    mask=np.asarray(jax.device_get(ob_b.mask), dtype=np.bool_),
+                                    meta=ob_m,
+                                    units=ob_b.units,
+                                )
+                            )
 
                     # Fail fast BEFORE queuing restart or forward checkpoints for a truncated/failed hour
                     if (not is_ebi) and args.fail_on_ros3_unfinished and (ros3_unfin_h or 0) > 0:
@@ -2414,6 +2466,11 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                     fut.result()
 
         total_wall = time.perf_counter() - t_run_start
+        obs_summary_path: Path | None = None
+        if obs_eval_acc is not None:
+            obs_summary_path = obs_eval_acc.write_summary(out_dir)
+            summary["obs_summary_file"] = str(obs_summary_path)
+            print(f"Obs summary  : {obs_summary_path}", flush=True)
         warm_times = hour_times[1:] if len(hour_times) > 1 else hour_times
         aod_vals = [
             float(rec["aod_550_mean"])
@@ -2631,13 +2688,26 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
     hour_weights_np, active_obj_hours = _parse_objective_hours(
         args.objective_hours, args.start_hour, n_hours
     )
-    hour_loss_aux = [jnp.asarray(w, dtype=jnp.float64) for w in hour_weights_np]
+    if args.objective == "obs":
+        assert obs_loader is not None
+        from cmaq_jax.obs.cost import obs_hour_loss as _obs_hour_loss_fn
+
+        hour_loss_aux = [
+            (
+                jnp.asarray(hour_weights_np[off], dtype=jnp.float64),
+                obs_loader.load_hour_batches(args.start_hour + off),
+            )
+            for off in range(n_hours)
+        ]
+    else:
+        hour_loss_aux = [jnp.asarray(w, dtype=jnp.float64) for w in hour_weights_np]
     run_hours_np = np.arange(args.start_hour, args.start_hour + n_hours, dtype=np.int32)
     ctrl_shape = (ny, nx, n_ctrl) if args.spatial_controls else (n_ctrl,)
 
     print(
         f"Objective    : {args.objective}"
         + (f" ({','.join(obj_species_names)})" if obj_species_names else "")
+        + (f" ({','.join(obs_loader.products)})" if (args.objective == "obs" and obs_loader is not None) else "")
         + f" | receptor={receptor_meta or 'full_domain'} | vertical={vertical_meta or 'surface'}"
         + f" | obj_hours={active_obj_hours[0]}..{active_obj_hours[-1]} ({len(active_obj_hours)}h)",
         flush=True,
@@ -2707,8 +2777,15 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         )
         return _run_hour_core(st, ms_s, me_s)
 
-    def _hour_loss(hr_out: HourlyStepOutput, weight: jax.Array) -> jax.Array:
-        return weight * _compute_objective(
+    def _hour_loss(hr_out: HourlyStepOutput, aux_h) -> jax.Array:
+        if args.objective == "obs":
+            weight_h, batches_h = aux_h
+            return weight_h * _obs_hour_loss_fn(
+                hr_out,
+                batches_h,
+                aero_table=aero_table if aero_enabled else None,
+            )
+        return aux_h * _compute_objective(
             hr_out,
             objective=args.objective,
             o3_idx=o3_idx,
@@ -2767,6 +2844,14 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             "spatial_controls": bool(args.spatial_controls),
             "emis_layer_mode": args.emis_layer_mode,
             "aero_emis_scale_moments": bool(args.aero_emis_scale_moments),
+            **(
+                {
+                    "obs_bundle_dir": str(obs_cfg.obs_bundle_dir),
+                    "obs_products": list(obs_loader.products),
+                }
+                if (args.objective == "obs" and obs_cfg is not None and obs_loader is not None)
+                else {}
+            ),
         }
     )
     ckpt_meta.update(
@@ -2782,6 +2867,14 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             "spatial_controls": bool(args.spatial_controls),
             "emis_layer_mode": args.emis_layer_mode,
             "aero_emis_scale_moments": bool(args.aero_emis_scale_moments),
+            **(
+                {
+                    "obs_bundle_dir": str(obs_cfg.obs_bundle_dir),
+                    "obs_products": list(obs_loader.products),
+                }
+                if (args.objective == "obs" and obs_cfg is not None and obs_loader is not None)
+                else {}
+            ),
         }
     )
 

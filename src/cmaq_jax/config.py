@@ -21,12 +21,13 @@ import json
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from .obs.batch import ObservationsConfig
 from .sanity import SanityConfig
 
 KNOWN_SECTIONS: tuple[str, ...] = ("preprocess", "run", "evaluate", "verify")
 _SHARED_KEYS: tuple[str, ...] = ("shared", "common")
 # Structured nested YAML blocks preserved as mappings (not flattened into top-level keys)
-_NESTED_STRUCTURED_KEYS: frozenset[str] = frozenset({"sanity"})
+_NESTED_STRUCTURED_KEYS: frozenset[str] = frozenset({"sanity", "observations"})
 
 # Section-scoped positive/legacy YAML key aliases:
 #   alias_key -> (canonical_dest, invert_bool)
@@ -300,6 +301,49 @@ def _extract_run_sanity_config(
     return SanityConfig()
 
 
+def _extract_run_observations_config(
+    raw: Mapping[str, Any],
+    shared_flat: dict[str, Any],
+    sec_flat: dict[str, Any],
+    *,
+    section: str,
+) -> ObservationsConfig | None:
+    """Pop and validate YAML-only ``observations:`` block for ``section == 'run'``.
+
+    When ``section != 'run'``, silently ignores a ``shared.observations`` block so
+    unified multi-stage configs can share ``observations:`` cleanly while still
+    rejecting ``observations:`` placed inside unrelated sections.
+    """
+    if section != "run":
+        shared_flat.pop("observations", None)
+        return None
+    has_shared = "observations" in shared_flat
+    has_sec = "observations" in sec_flat
+    shared_val = shared_flat.pop("observations", None) if has_shared else None
+    sec_val = sec_flat.pop("observations", None) if has_sec else None
+    top_val = None
+    if not has_sec and not has_shared and "observations" in raw:
+        is_multi_stage = any(k in raw for k in (*KNOWN_SECTIONS, *_SHARED_KEYS))
+        if is_multi_stage:
+            top_val = raw.get("observations")
+
+    for label, val in (("shared.observations", shared_val), ("run.observations", sec_val), ("observations", top_val)):
+        if val is not None and not isinstance(val, Mapping):
+            raise ValueError(f"Config block {label!r} must be a mapping, got {type(val).__name__}.")
+
+    if shared_val is not None and sec_val is not None:
+        merged = dict(shared_val)
+        merged.update(sec_val)
+        return ObservationsConfig.from_mapping(merged)
+    if sec_val is not None:
+        return ObservationsConfig.from_mapping(sec_val)
+    if shared_val is not None:
+        return ObservationsConfig.from_mapping(shared_val)
+    if top_val is not None:
+        return ObservationsConfig.from_mapping(top_val)
+    return None
+
+
 def extract_section_config(raw: Mapping[str, Any], section: str) -> dict[str, Any]:
     """Extract and flatten config values for a workflow ``section``.
 
@@ -440,6 +484,7 @@ def parse_args_with_config(
     known, _ = pre.parse_known_args(argv)
 
     sanity_cfg: SanityConfig | None = SanityConfig() if section == "run" else None
+    obs_cfg: ObservationsConfig | None = None
 
     if known.config is not None:
         raw = load_config_file(known.config)
@@ -450,6 +495,9 @@ def parse_args_with_config(
         shared_extracted = _extract_shared_config(raw)
         sec_extracted = extract_section_config(raw, section)
         sanity_cfg = _extract_run_sanity_config(shared_extracted, sec_extracted, section=section)
+        obs_cfg = _extract_run_observations_config(
+            raw, shared_extracted, sec_extracted, section=section
+        )
 
         # Apply matching shared keys first (non-matching shared keys are ignored so
         # one unified config can share paths like bundle_dir/cache_dir across stages)
@@ -485,6 +533,8 @@ def parse_args_with_config(
     args = parser.parse_args(argv)
     if sanity_cfg is not None:
         args.sanity = sanity_cfg
+    if section == "run":
+        args.observations = obs_cfg
 
     missing = [f for f in required_fields if getattr(args, f, None) is None]
     if missing:
@@ -553,6 +603,11 @@ def load_config_namespace(
     sanity_cfg = _extract_run_sanity_config(shared_extracted, sec_extracted, section=section)
     if sanity_cfg is not None:
         values["sanity"] = sanity_cfg
+    obs_cfg = _extract_run_observations_config(
+        raw, shared_extracted, sec_extracted, section=section
+    )
+    if section == "run":
+        values["observations"] = obs_cfg
 
     # Apply matching shared keys first (for unified multi-stage configs)
     shared_raw = _resolve_section_aliases(
