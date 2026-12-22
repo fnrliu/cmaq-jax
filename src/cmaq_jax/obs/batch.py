@@ -40,9 +40,7 @@ SUPPORTED_PRODUCT_TYPES: tuple[str, ...] = (
     "tempo_hcho",
 )
 PHASE1_PRODUCT_TYPES: frozenset[str] = frozenset({"surface_aqs", "tropomi_no2"})
-IMPLEMENTED_PRODUCT_TYPES: frozenset[str] = frozenset(
-    {"surface_aqs", "tropomi_no2", "tropomi_hcho", "aod", "cris_nh3"}
-)
+IMPLEMENTED_PRODUCT_TYPES: frozenset[str] = frozenset(SUPPORTED_PRODUCT_TYPES)
 
 
 @dataclass(frozen=True)
