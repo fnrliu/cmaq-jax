@@ -181,14 +181,21 @@ def extract_model_field(
             raise ValueError(f"ObsBatch {batch.product!r} has invalid species_index={batch.species_index}.")
         return hr_out.nr_aconc[:, :, :, batch.species_index]
     if src == "pm25":
-        if hr_out.aero_aconc is None or aero_table is None:
-            raise ValueError(
-                f"ObsBatch {batch.product!r} requires aero_aconc and aero_table for compute_pm25."
-            )
-        if batch.operator_kind == "point":
-            # Layer-0 flat_idx = j * nx + i; slicing surface avoids 35x unnecessary aero work
-            return compute_pm25(aero_table, _slice_aero_layer0(hr_out.aero_aconc))
-        return compute_pm25(aero_table, hr_out.aero_aconc)
+        if hr_out.aero_aconc is not None and aero_table is not None:
+            if batch.operator_kind == "point":
+                # Layer-0 flat_idx = j * nx + i; slicing surface avoids 35x unnecessary aero work
+                return compute_pm25(aero_table, _slice_aero_layer0(hr_out.aero_aconc))
+            return compute_pm25(aero_table, hr_out.aero_aconc)
+        pm25_pre = getattr(hr_out, "pm25_tot", None)
+        if pm25_pre is not None:
+            pm25_arr = jnp.asarray(pm25_pre, dtype=jnp.float64)
+            if batch.operator_kind == "point" and pm25_arr.ndim == 3:
+                return pm25_arr[0]
+            return pm25_arr
+        raise ValueError(
+            f"ObsBatch {batch.product!r} requires aero_aconc and aero_table for compute_pm25 "
+            "(or precomputed pm25_tot in offline evaluation)."
+        )
     if src == "aod_550":
         if hr_out.aod_550 is None:
             raise ValueError(f"ObsBatch {batch.product!r} requires hr_out.aod_550, which is None.")

@@ -2241,3 +2241,209 @@ def test_evaluate_only_diagnostics_cost_gradient_and_persistence(tmp_path: Path)
     assert b_loaded.evaluate_only is True
     b_override, _ = load_obs_hour_npz(npz_path, evaluate_only_override=False, as_jax=False)
     assert b_override.evaluate_only is False
+
+
+def test_obs_equiv_offline_matches_online_operators(tmp_path: Path) -> None:
+    """Verify scripts/obs_equiv_offline.py matches online compute_obs_equivalents across all field sources."""
+    import importlib.util
+    import json
+    from types import SimpleNamespace
+
+    from cmaq_jax.obs.batch import save_obs_hour_npz, write_obs_bundle_manifest
+    from cmaq_jax.obs.cost import ObsEvalAccumulator, compute_obs_equivalents
+
+    nz, ny, nx, ns, n_nr = 3, 4, 4, 2, 1
+    rng = np.random.default_rng(123)
+    gas_f64 = rng.uniform(0.01, 0.10, size=(nz, ny, nx, ns))
+    nr_f64 = rng.uniform(0.001, 0.010, size=(nz, ny, nx, n_nr))
+    aod_f64 = rng.uniform(0.05, 0.40, size=(ny, nx))
+    pm25_f64 = rng.uniform(2.0, 15.0, size=(nz, ny, nx))
+
+    # Build a synthetic obs bundle with 4 products covering aconc, pm25, aod_550, nr_aconc (cris_log evaluate_only)
+    obs_dir = tmp_path / "obs_bundle"
+    b_o3, m_o3 = pad_obs_batch(
+        y=np.array([45.0]),
+        sigma=np.array([4.5]),
+        row=np.array([0], dtype=np.int32),
+        flat_idx=np.array([1 * nx + 2], dtype=np.int32),
+        w=np.array([1000.0]),
+        n_obs_max=1,
+        n_nnz_max=1,
+        product="surface_aqs_O3",
+        species_index=0,
+        field_source="aconc",
+        operator_kind="point",
+        weight=1.0,
+        units="ppbV",
+        lat=np.array([35.0]),
+        lon=np.array([-84.0]),
+        time_utc=np.array([1_656_698_400.0]),
+        is_surface=True,
+        as_jax=False,
+    )
+    b_pm, m_pm = pad_obs_batch(
+        y=np.array([8.0]),
+        sigma=np.array([1.0]),
+        row=np.array([0], dtype=np.int32),
+        flat_idx=np.array([2 * nx + 1], dtype=np.int32),
+        w=np.array([1.0]),
+        n_obs_max=1,
+        n_nnz_max=1,
+        product="surface_aqs_PM25",
+        species_index=-1,
+        field_source="pm25",
+        operator_kind="point",
+        weight=1.0,
+        units="ug m^-3",
+        lat=np.array([35.0]),
+        lon=np.array([-84.0]),
+        time_utc=np.array([1_656_698_400.0]),
+        is_surface=True,
+        as_jax=False,
+    )
+    b_aod, m_aod = pad_obs_batch(
+        y=np.array([0.20]),
+        sigma=np.array([0.03]),
+        row=np.array([0, 0], dtype=np.int32),
+        flat_idx=np.array([1 * nx + 1, 1 * nx + 2], dtype=np.int32),
+        w=np.array([0.4, 0.6]),
+        n_obs_max=1,
+        n_nnz_max=2,
+        product="aod",
+        species_index=-1,
+        field_source="aod_550",
+        operator_kind="aod",
+        weight=1.0,
+        units="1",
+        lat=np.array([35.0]),
+        lon=np.array([-84.0]),
+        time_utc=np.array([1_656_698_400.0]),
+        as_jax=False,
+    )
+    b_cris, m_cris = pad_obs_batch(
+        y=np.array([-19.0]),
+        sigma=np.array([2.5]),
+        row=np.array([0, 1], dtype=np.int32),
+        flat_idx=np.array([0 * ny * nx + 5, 1 * ny * nx + 5], dtype=np.int32),
+        w=np.array([1.0e-6, 1.0e-6]),
+        n_obs_max=1,
+        n_nnz_max=2,
+        product="cris_nh3",
+        species_index=0,
+        field_source="nr_aconc",
+        operator_kind="cris_log",
+        weight=1.0,
+        units="ln(VMR)",
+        cris_ln_xa=np.array([[-19.5, -20.5]]),
+        cris_ak=np.array([[[0.7, 0.1], [0.1, 0.5]]]),
+        cris_col_w=np.array([[0.6, 0.4]]),
+        cris_floor=1.0e-15,
+        evaluate_only=True,
+        lat=np.array([35.0]),
+        lon=np.array([-84.0]),
+        time_utc=np.array([1_656_698_400.0]),
+        as_jax=False,
+    )
+    prods_info = []
+    for b, m, ptype in (
+        (b_o3, m_o3, "surface_aqs"),
+        (b_pm, m_pm, "surface_aqs"),
+        (b_aod, m_aod, "aod"),
+        (b_cris, m_cris, "cris_nh3"),
+    ):
+        save_obs_hour_npz(obs_dir / b.product / "hour_0000.npz", b, m)
+        prods_info.append(
+            {
+                "product": b.product,
+                "type": ptype,
+                "units": b.units,
+                "weight": b.weight,
+                "evaluate_only": b.evaluate_only,
+                "counts_per_hour": [1],
+                "total_obs": 1,
+                "n_obs_max": 1,
+                "n_nnz_max": int(b.row.size),
+            }
+        )
+    write_obs_bundle_manifest(
+        obs_dir,
+        model_bundle_dir=tmp_path / "dummy_model",
+        grid_meta={"gdnam": "TEST", "sdate": 2022182, "stime": 0, "mech_name": "cb6r5_ae7_aq"},
+        grid_shape=(nz, ny, nx),
+        n_hours=1,
+        products_info=prods_info,
+    )
+
+    # Save float32 aconc_aelmo_hour_0000.npz just like run_12se1_gpu.py
+    aconc_dir = tmp_path / "aconc"
+    aconc_dir.mkdir()
+    np.savez(
+        aconc_dir / "aconc_aelmo_hour_0000.npz",
+        gas_aconc=gas_f64.astype(np.float32),
+        nr_aconc=nr_f64.astype(np.float32),
+        aod_550=aod_f64.astype(np.float32),
+        aelmo_PM25_TOT=pm25_f64.astype(np.float32),
+    )
+
+    # Run scripts/obs_equiv_offline.py via YAML config
+    out_dir = tmp_path / "offline_out"
+    cfg_path = tmp_path / "offline.yaml"
+    cfg_path.write_text(
+        f"aconc_dir: {aconc_dir}\n"
+        f"obs_bundle_dir: {obs_dir}\n"
+        f"output_dir: {out_dir}\n"
+        "write_obs_equiv: true\n",
+        encoding="utf-8",
+    )
+    import sys
+
+    spec_o = importlib.util.spec_from_file_location(
+        "_obs_equiv_offline_test",
+        Path(__file__).resolve().parents[1] / "scripts" / "obs_equiv_offline.py",
+    )
+    mod_o = importlib.util.module_from_spec(spec_o)  # type: ignore[arg-type]
+    sys.modules[spec_o.name] = mod_o  # type: ignore[union-attr]
+    try:
+        spec_o.loader.exec_module(mod_o)  # type: ignore[union-attr]
+    finally:
+        sys.modules.pop(spec_o.name, None)  # type: ignore[union-attr]
+    res = mod_o.main([str(cfg_path)])
+    assert res["hours_evaluated"] == [0]
+    assert res["equiv_files_written"] == 4
+
+    # Online reference on exact float64 state
+    hr_online = SimpleNamespace(
+        aconc=jnp.asarray(gas_f64, dtype=jnp.float64),
+        nr_aconc=jnp.asarray(nr_f64, dtype=jnp.float64),
+        aero_aconc=None,
+        aod_550=jnp.asarray(aod_f64, dtype=jnp.float64),
+        pm25_tot=jnp.asarray(pm25_f64, dtype=jnp.float64),
+    )
+    batches_jax = tuple(
+        pad_obs_batch(
+            y=b.y, sigma=b.sigma, row=b.row, flat_idx=b.flat_idx, w=b.w,
+            n_obs_max=1, n_nnz_max=int(b.row.size), product=b.product,
+            species_index=b.species_index, field_source=b.field_source,
+            operator_kind=b.operator_kind, weight=b.weight, units=b.units,
+            cris_ln_xa=b.cris_ln_xa, cris_ak=b.cris_ak, cris_col_w=b.cris_col_w,
+            cris_floor=b.cris_floor, evaluate_only=b.evaluate_only, as_jax=True,
+        )[0]
+        for b in (b_o3, b_pm, b_aod, b_cris)
+    )
+    h_online = compute_obs_equivalents(hr_online, batches_jax)
+    for b in (b_o3, b_pm, b_aod, b_cris):
+        eq_p = out_dir / "obs_equiv" / b.product / "obs_equiv_hour_0000.npz"
+        assert eq_p.is_file()
+        with np.load(eq_p) as d:
+            np.testing.assert_allclose(d["h"], h_online[b.product], rtol=1.0e-6, atol=1.0e-6)
+
+    summ = json.loads((out_dir / "obs_summary.json").read_text())
+    assert summ["products"]["cris_nh3"]["evaluate_only"] is True
+    assert summ["products"]["cris_nh3"]["cost"] == 0.0
+    assert summ["products"]["cris_nh3"]["n"] == 1
+    assert summ["total_cost"] > 0.0
+    assert summ["total_cost"] == pytest.approx(
+        summ["products"]["surface_aqs_O3"]["cost"]
+        + summ["products"]["surface_aqs_PM25"]["cost"]
+        + summ["products"]["aod"]["cost"]
+    )
