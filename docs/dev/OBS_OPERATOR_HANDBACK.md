@@ -28,7 +28,10 @@ Commits on `feat/obs-operator` (above spec commit `22342b6`):
 8. `35c05b7` — `obs(vertical): include water vapor in hydrostatic pressure integration`
 9. `2ebc4c7` — `obs(tropomi): check PRODUCT/nitrogendioxide_tropospheric_column_precision_kernel (v2.4.0)`
 10. `a9e01b8` — `obs(aqs): speed up full-year CSV parsing with indexed csv.reader and GMT date prefilter`
-11. *(next commit)* — `docs(obs): record real-file TROPOMI/AQS verification, 12SE1 §6.11 counts, and surface v3 stats`
+11. `00cdfab` — `docs(obs): record real-file TROPOMI/AQS verification, 12SE1 §6.11 counts, and surface v3 stats`
+12. `4251a07` — `obs(run): pass observation batches via per-hour loader callable instead of prebuilt list`
+13. `ccf2959` — `notebooks: add Colab L4 12SE1 observation-operator forward check notebook`
+14. *(this commit)* — document CMAQ dry-air `ppmV` convention and Colab L4 check hand-off in `docs/dev/OBS_OPERATOR_HANDBACK.md`
 
 ### Running the Validation Tests
 
@@ -114,31 +117,47 @@ Commits on `feat/obs-operator` (above spec commit `22342b6`):
 ### Model Bundle Fields Used (`grid.npz` and `hourly/hour_XXXX.npz`)
 
 - `grid.npz`: `gdtyp`, `p_alp`, `p_bet`, `p_gam`, `xcent`, `ycent`, `xorig`, `yorig`, `xcell`, `ycell`, `x3face`, `vgtop`, `msfd2`, `sdate`, `stime`, `tstep`, `n_hours`, `hour_jdate`, `hour_jtime`, `gdnam`, `mech_name`, `species_names`.
-- `hourly/hour_XXXX.npz`: `zf` [m], `airdens` [kg m⁻³] (fallback `rhoj` [kg m⁻²]), `pres` [atm], surface pressure `prsfc` checked in order `prsfc`, `sgas_prsfc`, `beis_prsfc`, `stage_ae_prsfc` [Pa].
+- `hourly/hour_XXXX.npz`: `zf` [m], `airdens` [kg m⁻³] (fallback `rhoj` [kg m⁻²]), `pres` [atm], `h2o` [ppmV], surface pressure `prsfc` checked in order `prsfc`, `sgas_prsfc`, `beis_prsfc`, `stage_ae_prsfc` [Pa].
+
+### Dry vs. Moist Air Convention for `cmaq-jax` `ppmV` and Partial Columns
+
+**Answer: `cmaq-jax` / WRF-driven CMAQ v6.0 `aconc` in `ppmV` is per mole of DRY air ($\mu\text{mol species} / \text{mol dry air}$), so the partial-column formula `c_l = x_l * 1e-6 * m_l_dry / M_air` is already exact and requires NO moisture adjustment.**
+
+Evidence from CMAQ v6.0 Fortran and `cmaq-jax` conversion code:
+1. **WRF/MCIP `DENS` (`airdens`) and `DENSA_J` (`rhoj`) are dry-air mass density** $\rho_d$ [kg dry air m⁻³]. Empirically on `bundle_12se1_48h_v3/hourly/hour_0018.npz`, `mean(airdens / rho_dry_ideal) = 1.00020` (where $\rho_{d,\text{ideal}} = P / [R_d T (1 + 1.6078\,q_v)]$), whereas `mean(airdens / rho_moist_ideal) = 0.99127` (`-0.87%`), and `airdens * dz` matches `DENSA_J * |diff(x3face)| * msfx2` to `2.90e-6`.
+2. **Water vapor `H2O`:** `external/CMAQ/CCTM/src/gas/ebi_cb6r5_ae7_aq/hrdriver.F:106,390` (`MAOMV = 1.0E6 * MWAIR / MWWAT`; `H2O = MAOMV * QV`, matched by `src/cmaq_jax/io_cmaq.py:266`) converts WRF dry-air mass mixing ratio `QV` [kg H₂O / kg dry air] directly to dry-air molar mixing ratio `ppmV` ($n_{\text{H2O}} / n_{\text{dry air}} \times 10^6$).
+3. **Emissions (`desid_module.F` L152–154 & L1296–1311; `src/cmaq_jax/io_cmaq.py:381–433`):** `n_air_mol = (DENSA_J * |dx3| * 1e3 / MWAIR) * dx1 * dx2`, `VDEMIS_DIFF = 1e6 * emis_mol_s / n_air_mol` — divides emitted moles by **dry air moles** (`DENSA_J / MWAIR`, `MWAIR = 28.9628 g mol⁻¹`).
+4. **Transport coupling (`couplewrf.F`; `src/cmaq_jax/driver_3d.py:2185`):** Gases couple via `q = DENSA_J * C` = $\rho_d J \cdot C$, conserving dry-air mixing ratio `C`.
+5. **Gas $\leftrightarrow$ aerosol mass & dry deposition (`hrinit.F:117–118`, `hrdriver.F:379,449`, `PRECURSOR_DATA.F`, `DEPV_DEFN.F` L244; `src/cmaq_jax/aero.py:84–85,964,999,1180`, `hetchem.py:1044`, `vdiff.py:60,162`):** Every conversion uses `GASCONV = DENS * (1e3 / MWAIR)` [mol dry air m⁻³] (`FORWARD_CONV = 1e-3 * MWAIR / MW`, `REVERSE_CONV = 1e3 / MWAIR * MW`, `DD_CONV = (1e4 / 1e6 / MWAIR) * MW`).
+6. **Implication for `obs/vertical.py`:**
+   - **Partial columns (`partial_column_mol_m2`):** $c_l = x_l\,[\text{ppmV}] \times 10^{-6}\, m_{l,\text{dry}} / M_{\text{air}}$ with dry $m_l = \text{airdens}_l \Delta z_l$ and dry $M_{\text{air}}$ gives the exact species moles per m² (no adjustment needed; note spec §4.1 uses `0.0289644 kg mol⁻¹` vs CMAQ `MWAIR = 0.0289628 kg mol⁻¹`, a negligible `0.0055%` difference).
+   - **Hydrostatic interface pressures (`compute_interface_pressures`):** Total atmospheric pressure is the weight of dry air **plus** water vapor, so passing `h2o_ppmv` multiplies dry `air_mass` by $(1 + q_v)$ solely for the pressure edges (reducing max surface-pressure discrepancy vs `PRSFC` from `1.19%` to `0.52%`, mean `0.04%`).
+
+> *(Minor side note in CMAQ itself: gas-phase kinetics `CFACTOR` and `phot.py` compute air number density from total pressure $P/(k_B T)$ rather than dry pressure, which is an internal ~1% rate-constant approximation in CMAQ, not the mass-balance definition of `CGRID`/`ACONC`.)*
 
 ---
 
 ## 3. Deviations from `OBS_OPERATOR_SPEC.md` & Rationale
 
-1. **12SE1 GPU forward checks (§6.12–13) pending Colab run; real-file verification & §6.11 completed locally on Mac:**
-   Real AQS and TROPOMI files were downloaded to `~/cmaq_obs/`, verified against the product schemas, preprocessed against `bundle_12se1_48h_v3` (§6.11), and evaluated against `outputs_v4cmp/surface_v3bundle.npz` on CPU. Full 3D forward EBI evaluation (including TROPOMI NO2 column equivalents) and bitwise-identity check (§6.12–13) will run next on Colab.
+1. **12SE1 GPU forward checks (§6.12–13) prepared for Colab run; real-file verification & §6.11 completed locally on Mac:**
+   Real AQS and TROPOMI files were downloaded to `~/cmaq_obs/`, verified against the product schemas, preprocessed against `bundle_12se1_48h_v3` (§6.11), copied to Google Drive (`cmaq_jax/obs_12se1_v3`), and evaluated against `outputs_v4cmp/surface_v3bundle.npz` on CPU. The Colab L4 notebook [`notebooks/cmaq_jax_l4_obs_check_colab.ipynb`](../../notebooks/cmaq_jax_l4_obs_check_colab.ipynb) is ready to run §6.12–13 (2-h bitwise check + 48-h forward with `obs_summary.json` and `obs_equiv/`).
 2. **Moist hydrostatic pressure integration (`vertical.py`):**
    On `bundle_12se1_48h_v3`, MCIP `airdens` (`DENS`) was confirmed to be dry-air density (within `0.02%` of $\rho_d$ and `2.9e-6` of `rhoj * |dx3| * msfx2`). Integrating dry `airdens` alone underpredicted total moist surface pressure `PRSFC` by `0.5–1.2%` due to summer humidity. `compute_interface_pressures` now includes water vapor (`h2o_ppmv` from `hour_XXXX.npz["h2o"]`) in the hydrostatic weight so `p_edge[0]` matches `PRSFC` within `~0.5%` (mean `0.04%`), while keeping dry `air_mass` exact for dry-air `aconc` partial columns.
-2. **Default `surface_handling="stretch"` in `build_pressure_overlap_matrix` (§4.2):**
+3. **Default `surface_handling="stretch"` in `build_pressure_overlap_matrix` (§4.2):**
    Spec allows stretching or clipping when retrieval surface pressure differs from model surface pressure and asks to document the choice. We default to `stretch` (linear $\sigma$-rescaling of model interfaces between `vgtop` and $p_{s,\text{ret}}$) so near-surface NO2 in mountain/valley cells is not silently truncated when $p_{s,\text{mod}} > p_{s,\text{ret}}$, while keeping retrieval layers above `vgtop` strictly zero. `surface_handling: clip` is available as a YAML option and both modes are unit-tested.
-3. **Jacobian-weighted bilinear quad sub-sampling (§3.3):**
+4. **Jacobian-weighted bilinear quad sub-sampling (§3.3):**
    The `n x n` footprint lattice weights each sub-point by the exact bilinear quadrilateral Jacobian $|\det J(u, v)|$ (reducing to uniform `1/n^2` on rectangles/parallelograms while staying area-accurate on trapezoidal swath-edge pixels) and sorts the 4 corners counter-clockwise around their projected centroid to guard against corner permutation.
-4. **Gravity constant `GRAV = 9.80622 m s^-2` (§4.1):**
+5. **Gravity constant `GRAV = 9.80622 m s^-2` (§4.1):**
    Uses CMAQ's `CONST%GRAV` matching all other modules in `cmaq_jax` (`0.004%` from `9.80665`), while dry-air molar mass uses `M_AIR_KG_MOL = 0.0289644 kg mol^-1` exactly as specified in §4.1.
-5. **Product directory naming & `obs_equiv` subfolder (§4.3, §5.2):**
+6. **Product directory naming & `obs_equiv` subfolder (§4.3, §5.2):**
    `surface_aqs` expands into per-species products (`surface_aqs_O3`, `surface_aqs_NO2`, `surface_aqs_CO`, `surface_aqs_SO2`, `surface_aqs_PM25`) under `obs_bundle/<product>/hour_XXXX.npz`. Forward diagnostics are written to `<output_dir>/obs_equiv/<product>/obs_equiv_hour_XXXX.npz` (preventing filename collisions across products) and `<output_dir>/obs_summary.json`.
-6. **Minimum padded dimensions (`>= 1`) & `sigma` pad value `1.0` (§4.3):**
+7. **Minimum padded dimensions (`>= 1`) & `sigma` pad value `1.0` (§4.3):**
    Hours/products with zero observations still pad to `n_obs_max >= 1`, `n_nnz_max >= 1` with `mask=False`, `w=0`, `flat_idx=0`, `row=0`, `sigma=1.0`, plus double-`jnp.where` guards in `obs_batch_cost`, ensuring zero NaNs in forward and reverse passes.
-7. **Super-observation random precision variance (§5.3):**
+8. **Super-observation random precision variance (§5.3):**
    Computes $\sigma^2 = (\sum_{p=1}^n \sigma_{\text{prec},p}^2) / n^2 + (r_{\text{repr}}\,\bar{y})^2$, generalizing `precision^2 / n + (rel_repr * y)^2` cleanly when pixels within a cell have differing retrieval precisions.
-8. **Layer-0 slice for surface `pm25` point operators (§4.4):**
+9. **Layer-0 slice for surface `pm25` point operators (§4.4):**
    `extract_model_field` slices layer `0` of `aero_aconc` before calling `compute_pm25` when `operator_kind == "point"`, producing identical values while avoiding 35× redundant aerosol computations.
-9. **Phase 2 items not yet included:**
+10. **Phase 2 items not yet included:**
    Readers for P3 (`tropomi_hcho`), P4 (`cris_nh3`), P5 (`aod`), and P6 (`tempo_no2`/`tempo_hcho`) are deferred to Phase 2 (and raise `NotImplementedError` if selected in `preprocess_obs.py`). The core `apply_cris_log`, `apply_aod`, and `build_logp_interp_matrix` operators are already implemented and AD-tested.
 
 ---
