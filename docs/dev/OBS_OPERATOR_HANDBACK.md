@@ -39,7 +39,9 @@ Commits on `feat/obs-operator` (above spec commit `22342b6`):
 16. `669faf3` — `obs(aod): add P5 VIIRS Deep Blue 550 nm reader, return_aod_550 option, and tests`
 17. `c97eddb` — `obs(cris): add P4 NASA TROPESS CrIS NH3 V1 reader, log-OE RVMR operator, and tests`
 18. `2bee9f7` — `obs(tempo): add P6 TEMPO L2 NO2/HCHO scattering-weight reader and synthetic tests`
-19. *(this commit)* — update `configs/obs_12se1.yaml`, `docs/USER_GUIDE.md`, `docs/TECHNICAL_DETAILS.md`, and Phase 2 hand-back in `docs/dev/OBS_OPERATOR_HANDBACK.md`
+19. `7b9d674` — `docs(obs): update obs_12se1.yaml, user/technical docs, and Phase 2 hand-back`
+20. `df93093` — `obs(cris): add SZA daytime_only filter, optional quality flag check, and sigma/ln(VMR) tests`
+21. *(following commits)* — switch `notebooks/cmaq_jax_l4_obs_check_colab.ipynb` to combined `obs_12se1_v3_all` with `return_aod_550: true`, and record combined bundle + CrIS day/night counts in `docs/dev/OBS_OPERATOR_HANDBACK.md`
 
 ### Running the Validation Tests
 
@@ -220,7 +222,7 @@ Evidence from CMAQ v6.0 Fortran and `cmaq-jax` conversion code:
 ## 3. Deviations from `OBS_OPERATOR_SPEC.md` & Rationale
 
 1. **12SE1 GPU forward checks (§6.12–13) prepared for Colab run; real-file verification & §6.11 completed locally on Mac:**
-   Real AQS and TROPOMI files were downloaded to `~/cmaq_obs/`, verified against the product schemas, preprocessed against `bundle_12se1_48h_v3` (§6.11), copied to Google Drive (`cmaq_jax/obs_12se1_v3`), and evaluated against `outputs_v4cmp/surface_v3bundle.npz` on CPU. The Colab L4 notebook [`notebooks/cmaq_jax_l4_obs_check_colab.ipynb`](../../notebooks/cmaq_jax_l4_obs_check_colab.ipynb) is ready to run §6.12–13 (2-h bitwise check + 48-h forward with `obs_summary.json` and `obs_equiv/`).
+   Real AQS, TROPOMI NO2 & HCHO, VIIRS Deep Blue AOD, and TROPESS CrIS NH3 files were downloaded to `~/cmaq_obs/`, verified against the product schemas, preprocessed against `bundle_12se1_48h_v3` (§6.11) into `~/cmaq_obs/obs_12se1_v3_all`, copied to Google Drive (`cmaq_jax/obs_12se1_v3_all`, 997 MB), and evaluated against `outputs_v4cmp/surface_v3bundle.npz` on CPU. The Colab L4 notebook [`notebooks/cmaq_jax_l4_obs_check_colab.ipynb`](../../notebooks/cmaq_jax_l4_obs_check_colab.ipynb) is configured for `obs_12se1_v3_all` with `return_aod_550: true` to run §6.12–13 (2-h bitwise check + 48-h forward with `obs_summary.json` and `obs_equiv/`).
 2. **Moist hydrostatic pressure integration (`vertical.py`):**
    On `bundle_12se1_48h_v3`, MCIP `airdens` (`DENS`) was confirmed to be dry-air density (within `0.02%` of $\rho_d$ and `2.9e-6` of `rhoj * |dx3| * msfx2`). Integrating dry `airdens` alone underpredicted total moist surface pressure `PRSFC` by `0.5–1.2%` due to summer humidity. `compute_interface_pressures` now includes water vapor (`h2o_ppmv` from `hour_XXXX.npz["h2o"]`) in the hydrostatic weight so `p_edge[0]` matches `PRSFC` within `~0.5%` (mean `0.04%`), while keeping dry `air_mass` exact for dry-air `aconc` partial columns.
 3. **Default `surface_handling="stretch"` in `build_pressure_overlap_matrix` (§4.2):**
@@ -240,17 +242,17 @@ Evidence from CMAQ v6.0 Fortran and `cmaq-jax` conversion code:
 10. **Phase 2 implementation notes (`P3`–`P6`):**
    - **TROPOMI HCHO (`tm5_midpoint_to_edges`):** Real S5P RPRO HCHO v02.04.01 stores `tm5_constant_a`/`b` as `(1, 34)` layer midpoints rather than `(34, 2)` edges; added additive `tm5_midpoint_to_edges` in `vertical.py` to recover the exact TM5 edges.
    - **VIIRS Deep Blue AOD (`swath_centers_to_corners` & `observations.return_aod_550`):** VIIRS `AERDB` granules do not store pixel corner arrays, so 4-corner quadrilaterals are synthesized from the 6 km `(Latitude, Longitude)` swath lattice. Added optional `observations.return_aod_550` (and automatic detection via `ObsBundleLoader.requires_aod_550`) plus optional `return_aod_550: bool | None = None` in `run_3d_hour` so `aod_550` is returned even when `phot_aero_optics: false` without altering `aconc` or photolysis.
-   - **NASA TROPESS CrIS NH3 V1 (scalar RVMR & additive log representation error):** Reduced the 15-level `ln(VMR)` profile to a scalar natural-log RVMR weighted by normalized positive AK row sums, propagating the full `(15, 15)` `observation_error` covariance via $\sigma = \sqrt{\mathbf{w}^T S_{\text{obs}} \mathbf{w} + r_{\text{repr}}^2}$ (using additive $r_{\text{repr}}$ in natural-log space rather than $r_{\text{repr}} \cdot y$ because $\ln(\text{VMR}) \approx -20$ is shift-dependent). Filtered by `signal_dof >= qa_min` (default `0.1`) since TROPESS Standard Products already pre-screen retrieval quality.
+   - **NASA TROPESS CrIS NH3 V1 (scalar RVMR, `daytime_only`, & optional quality flag):** Reduced the 15-level `ln(VMR)` profile to a scalar natural-log RVMR weighted by normalized positive AK row sums, propagating the full `(15, 15)` `observation_error` covariance via $\sigma = \sqrt{\mathbf{w}^T S_{\text{obs}} \mathbf{w} + r_{\text{repr}}^2}$ (using additive $r_{\text{repr}}$ in natural-log space; both `y` and `sigma` are strictly in `ln(VMR)` units). Filtered by `daytime_only: true` (default, SZA $< 90^\circ$ at the sounding — matches TROPESS `geophysical/day_night_flag == 1` on `1,127 / 1,127` ROI soundings across all 6 files), `signal_dof >= qa_min` (default `0.1`), and an optional `quality == 1` flag check whenever a `quality`/`quality_flag`/`retrieval_quality` dataset is present (TROPESS Standard Product V1 files contain no quality dataset because they are pre-filtered to `quality == 1` at production time).
    - **TEMPO NO2/HCHO (`tempo.py`):** Verified against synthetic NetCDF-4 files only (TEMPO starts in 2023).
 
 ---
 
 ## 4. Real-Data 12SE1 Numbers (§6.11 & Offline Surface Evaluation)
 
-### 4.1 Preprocessing Against `bundle_12se1_48h_v3` (§6.11, Mac CPU, `79.9 s`)
+### 4.1 Preprocessing Against `bundle_12se1_48h_v3` (§6.11, Mac CPU, `85.2 s`)
 
 - **Model bundle:** `bundle_12se1_48h_v3` (`GDNAM=SE60BENCH`, `(35, 80, 100)`, `sdate=2022182`, `49` hourly frames: hours `0..47` cover `2022-07-01 00Z`–`2022-07-02 23Z`, hour `48` is `2022-07-03 00Z`).
-- **Obs bundle written:** `~/cmaq_obs/obs_12se1_v3` (`MANIFEST.txt` + `resolved_config.json`, `BUNDLE_MANIFEST.txt` SHA-256 recorded).
+- **Combined obs bundle written & synced:** `~/cmaq_obs/obs_12se1_v3_all` -> Google Drive `cmaq_jax/obs_12se1_v3_all` (`997 MB`, `MANIFEST.txt` + `resolved_config.json`, `BUNDLE_MANIFEST.txt` SHA-256 recorded). *(Phase-1-only bundle `obs_12se1_v3` remains on disk/Drive.)*
 - **12SE1 real-bundle geometry & vertical cross-checks:**
   - `grid.npz` float32 `lat`/`lon` LCC round-trip error: `max = 2.72 m`, `mean = 1.04 m` (spec target `< 50 m`).
   - `airdens * dz` vs `rhoj * |diff(x3face)| * msfx2`: `max_layer_rel_diff = 2.90e-6` (`0.00029%`, spec target `< 1%`).
@@ -268,7 +270,7 @@ Evidence from CMAQ v6.0 Fortran and `cmaq-jax` conversion code:
 | `tropomi_no2` | `mol m⁻²` | 7,342 | 7,342 | `h17=232, h18=3174, h42=3936` (0 elsewhere) | 3,936 | 575,047 | `qa_rej=58.6%` (`92,076 / 157,242`), `precision_kernel` |
 | `tropomi_hcho` **(P3)** | `mol m⁻²` | 8,152 | 8,152 | `h17=295, h18=3509, h42=4348` (0 elsewhere) | 4,348 | 700,033 | `qa_rej=48.0%` (`75,413 / 157,242`), `qa_min=0.5`, `(1-A)c_a` offset |
 | `aod` **(P5, VIIRS DB)** | `1` | 1,570 | 1,570 | `h17=167, h18=378, h19=135, h40=1, h41=275, h42=211, h43=403` | 403 | 1,338 | `qa_rej=93.8%` vs all ROI (`234,171 / 249,733`; `77.3%` vs `QA>=1`), 13 NOAA-20+SNPP granules |
-| `cris_nh3` **(P4, TROPESS)** | `ln(VMR)` | 269 | 269 | `h06=7, h07=12, h08=7, h17=6, h18=94, h19=1, h30=4, h31=5, h32=8, h41=21, h42=76, h43=28` | 94 | 2,524 | `qa_rej=57.1%` (`613 / 1,074`), `signal_dof>=0.1`, `nr_aconc[0]` (`NH3`), geom mean `0.44–2.56 ppbV` |
+| `cris_nh3` **(P4, TROPESS)** | `ln(VMR)` | 226 | 226 | `h17=6, h18=94, h19=1, h41=21, h42=76, h43=28` (daytime only) | 94 | 2,524 | `daytime_only=true` (SZA `< 90°`), `qa_rej=65.9%` (`366 / 1,074` ROI across 6 granules: `670` day / `404` night; `226` day vs `43` night in 49-h window), `signal_dof>=0.1`, `nr_aconc[0]` (`NH3`) |
 
 ### 4.2 Offline Surface Model Equivalents from `outputs_v4cmp/surface_v3bundle.npz` (Hours `0..47`, CPU)
 
@@ -296,7 +298,7 @@ Diurnal O3 alignment check: both AQS obs and CMAQ-JAX reach their morning minimu
 
 ## 5. Open Questions for the Owner
 
-1. **Colab 48-h forward check bundle (`obs_12se1_v3` vs Phase 2 products):** Drive `cmaq_jax/obs_12se1_v3` currently holds the Phase 1 products (AQS + TROPOMI NO2). Would you like me to build and sync a combined Phase 1+2 `obs_12se1_v3` bundle (adding `tropomi_hcho`, `aod`, and `cris_nh3`) to Drive before or after the first Colab L4 check?
+1. **Colab 48-h forward check bundle (`obs_12se1_v3_all`):** Combined Phase 1+2 bundle is synced to Drive `cmaq_jax/obs_12se1_v3_all` and wired into `notebooks/cmaq_jax_l4_obs_check_colab.ipynb` with `return_aod_550: true` (ready to run after pushing `feat/obs-operator`).
 2. **AQS PM2.5 parameter codes:** Default uses regulatory FRM/FEM hourly `88101` only (`include_non_frm_pm25: false`). Should non-FRM continuous hourly monitors (`88502`) stay opt-in?
 3. **TROPOMI NO2 / HCHO surface-pressure handling:** Is `surface_handling: stretch` (default) preferred over `clip` for future assimilation runs?
 4. **CrIS NH3 `signal_dof` threshold (`qa_min`):** Currently defaults to `0.1` (`269` soundings across 12SE1; `mean_sigma ≈ 2–8` in `ln(VMR)` on low-DOF soundings). Would you prefer a tighter default such as `0.5` (which retains stronger thermal-contrast soundings with lower log-space error) or keep `0.1`?
