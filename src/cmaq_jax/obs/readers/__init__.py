@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+from .aod import (
+    VIIRSAODPixels,
+    build_aod_hour_operator,
+    read_viirs_aod_directory,
+    read_viirs_aod_file,
+    swath_centers_to_corners,
+    tai93_to_utc_epoch,
+)
 from .aqs import (
     AQS_SPECIES_SPEC,
     AQSRecord,
@@ -31,8 +39,10 @@ __all__ = [
     "AQSRecord",
     "TROPOMIHCHOPixels",
     "TROPOMINO2Pixels",
+    "VIIRSAODPixels",
     "aqs_gmt_to_utc_epoch",
     "aqs_local_to_utc_epoch",
+    "build_aod_hour_operator",
     "build_aqs_hourly_operators",
     "build_tropomi_hcho_hour_operator",
     "build_tropomi_no2_hour_operator",
@@ -45,4 +55,8 @@ __all__ = [
     "read_tropomi_hcho_file",
     "read_tropomi_no2_directory",
     "read_tropomi_no2_file",
+    "read_viirs_aod_directory",
+    "read_viirs_aod_file",
+    "swath_centers_to_corners",
+    "tai93_to_utc_epoch",
 ]

@@ -44,6 +44,11 @@ from cmaq_jax.obs.batch import (
     write_obs_bundle_manifest,
 )
 from cmaq_jax.obs.grid_map import LCCProjection
+from cmaq_jax.obs.readers.aod import (
+    VIIRSAODPixels,
+    build_aod_hour_operator,
+    read_viirs_aod_directory,
+)
 from cmaq_jax.obs.readers.aqs import (
     build_aqs_hourly_operators,
     filter_and_average_aqs_records,
@@ -201,6 +206,24 @@ def _slice_tropomi_hcho_pixels(pix: TROPOMIHCHOPixels, mask: np.ndarray) -> TROP
         time_utc=pix.time_utc[mask],
         n_total_raw=int(np.sum(mask)),
         n_qa_rejected=0,
+        precision_var=pix.precision_var,
+    )
+
+
+def _slice_viirs_aod_pixels(pix: VIIRSAODPixels, mask: np.ndarray) -> VIIRSAODPixels:
+    """Subset a :class:`VIIRSAODPixels` object by a boolean index mask."""
+    return VIIRSAODPixels(
+        y=pix.y[mask],
+        precision=pix.precision[mask],
+        qa_flag=pix.qa_flag[mask],
+        lat=pix.lat[mask],
+        lon=pix.lon[mask],
+        lat_corners=pix.lat_corners[mask],
+        lon_corners=pix.lon_corners[mask],
+        time_utc=pix.time_utc[mask],
+        n_total_raw=int(np.sum(mask)),
+        n_qa_rejected=0,
+        aod_var=pix.aod_var,
         precision_var=pix.precision_var,
     )
 
@@ -483,6 +506,59 @@ def preprocess_observations(
             )
             products_info.append(info)
 
+        elif prod.type == "aod":
+            rel_repr = float(prod.error.get("rel_repr", 0.1))
+            pixels_aod = read_viirs_aod_directory(
+                prod.input_dir,
+                qa_min=prod.qa_min,
+                lat_bounds=lat_bounds,
+                lon_bounds=lon_bounds,
+                t_min_utc=t_min_utc,
+                t_max_utc=t_max_utc,
+            )
+            qa_rej_frac = (
+                float(pixels_aod.n_qa_rejected) / float(pixels_aod.n_total_raw)
+                if pixels_aod.n_total_raw > 0
+                else 0.0
+            )
+            h_idx_pix = map_utc_to_model_hour(pixels_aod.time_utc, hour_start_epochs)
+
+            hourly_ops = []
+            for h in range(n_hours):
+                in_h = h_idx_pix == h
+                pix_h = _slice_viirs_aod_pixels(pixels_aod, in_h)
+                op_h = build_aod_hour_operator(
+                    pix_h,
+                    proj=proj,
+                    footprint=prod.footprint,
+                    subsample_n=prod.subsample_n,
+                    boundary_cells=prod.boundary_cells,
+                    superobs=prod.superobs,
+                    rel_repr=rel_repr,
+                    weight=prod.weight,
+                )
+                hourly_ops.append(op_h)
+
+            info = _save_padded_product_hours(
+                obs_dir,
+                hourly_ops,
+                product_type="aod",
+                qa_rejection_fraction=qa_rej_frac,
+                extra_meta={
+                    "qa_min": prod.qa_min,
+                    "aod_var": pixels_aod.aod_var,
+                    "precision_var": pixels_aod.precision_var,
+                    "footprint": prod.footprint,
+                    "subsample_n": prod.subsample_n,
+                    "superobs": prod.superobs,
+                    "boundary_cells": prod.boundary_cells,
+                    "pixels_in_roi": pixels_aod.n_total_raw,
+                    "pixels_qa_rejected": pixels_aod.n_qa_rejected,
+                },
+                compress=compress,
+            )
+            products_info.append(info)
+
         elif prod.type == "tropomi_hcho":
             if "FORM" not in species_index_map:
                 raise ValueError("Model bundle species_names lacks 'FORM' required for tropomi_hcho.")
@@ -596,6 +672,59 @@ def preprocess_observations(
                     "pixels_qa_rejected": pixels_hcho.n_qa_rejected,
                     "max_air_mass_crosscheck_rel_diff": max_air_mass_rel,
                     "max_hydrostatic_psfc_rel_diff": max_psfc_rel,
+                },
+                compress=compress,
+            )
+            products_info.append(info)
+
+        elif prod.type == "aod":
+            rel_repr = float(prod.error.get("rel_repr", 0.1))
+            pixels_aod = read_viirs_aod_directory(
+                prod.input_dir,
+                qa_min=prod.qa_min,
+                lat_bounds=lat_bounds,
+                lon_bounds=lon_bounds,
+                t_min_utc=t_min_utc,
+                t_max_utc=t_max_utc,
+            )
+            qa_rej_frac = (
+                float(pixels_aod.n_qa_rejected) / float(pixels_aod.n_total_raw)
+                if pixels_aod.n_total_raw > 0
+                else 0.0
+            )
+            h_idx_pix = map_utc_to_model_hour(pixels_aod.time_utc, hour_start_epochs)
+
+            hourly_ops = []
+            for h in range(n_hours):
+                in_h = h_idx_pix == h
+                pix_h = _slice_viirs_aod_pixels(pixels_aod, in_h)
+                op_h = build_aod_hour_operator(
+                    pix_h,
+                    proj=proj,
+                    footprint=prod.footprint,
+                    subsample_n=prod.subsample_n,
+                    boundary_cells=prod.boundary_cells,
+                    superobs=prod.superobs,
+                    rel_repr=rel_repr,
+                    weight=prod.weight,
+                )
+                hourly_ops.append(op_h)
+
+            info = _save_padded_product_hours(
+                obs_dir,
+                hourly_ops,
+                product_type="aod",
+                qa_rejection_fraction=qa_rej_frac,
+                extra_meta={
+                    "qa_min": prod.qa_min,
+                    "aod_var": pixels_aod.aod_var,
+                    "precision_var": pixels_aod.precision_var,
+                    "footprint": prod.footprint,
+                    "subsample_n": prod.subsample_n,
+                    "superobs": prod.superobs,
+                    "boundary_cells": prod.boundary_cells,
+                    "pixels_in_roi": pixels_aod.n_total_raw,
+                    "pixels_qa_rejected": pixels_aod.n_qa_rejected,
                 },
                 compress=compress,
             )

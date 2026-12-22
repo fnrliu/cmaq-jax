@@ -1119,3 +1119,260 @@ def test_p3_tropomi_hcho_kernel_apriori_linearity_and_reader(tmp_path: Path) -> 
     assert b0.species_index == 2
     assert b0.field_source == "aconc"
     np.testing.assert_allclose(float(b0.offset[0]), off_val, rtol=1.0e-5)
+
+
+def test_p5_viirs_deep_blue_aod_reader_operator_and_return_aod_550(tmp_path: Path) -> None:
+    """P5 VIIRS Deep Blue AOD: swath corners, TAI93->UTC, QA filtering, 2D operator, CLI, and return_aod_550."""
+    import importlib.util
+
+    netCDF4 = pytest.importorskip("netCDF4")
+
+    from cmaq_jax.obs.batch import ObservationsConfig
+    from cmaq_jax.obs.readers.aod import (
+        TAI93_TO_UTC_LEAP_S,
+        TAI93_UNIX_EPOCH,
+        build_aod_hour_operator,
+        read_viirs_aod_file,
+        swath_centers_to_corners,
+        tai93_to_utc_epoch,
+    )
+
+    # 1. TAI93 -> UTC conversion matches 2022-07-01 18:30:00Z
+    t_utc_ref = datetime(2022, 7, 1, 18, 30, 0, tzinfo=timezone.utc).timestamp()
+    tai93_val = (t_utc_ref - TAI93_UNIX_EPOCH) + TAI93_TO_UTC_LEAP_S
+    np.testing.assert_allclose(tai93_to_utc_epoch(np.array([tai93_val]))[0], t_utc_ref, atol=1.0e-9)
+
+    # 2. Synthetic 2x2 VIIRS Deep Blue swath over interior of an 8x8 LCC grid
+    proj = _small_proj(ny=8, nx=8)
+    ny, nx = proj.ny, proj.nx
+    lat_grid, lon_grid = proj.cell_center_latlon()
+
+    # Build a 2x2 swath whose centers sit at cells (3,3), (3,4), (4,3), (4,4)
+    lat_sw = lat_grid[3:5, 3:5].copy()
+    lon_sw = lon_grid[3:5, 3:5].copy()
+    lat_c, lon_c = swath_centers_to_corners(lat_sw, lon_sw)
+    assert lat_c.shape == (2, 2, 4) and lon_c.shape == (2, 2, 4)
+    # Center of synthesized pixel corners equals swath cell center
+    np.testing.assert_allclose(np.mean(lat_c, axis=-1), lat_sw, atol=1.0e-4)
+    np.testing.assert_allclose(np.mean(lon_c, axis=-1), lon_sw, atol=1.0e-4)
+
+    aod_dir = tmp_path / "raw_viirs"
+    aod_dir.mkdir()
+    nc_path = aod_dir / "AERDB_L2_VIIRS_NOAA20.A2022182.1830.021.TEST.nc"
+    with netCDF4.Dataset(str(nc_path), "w") as ds:
+        ds.createDimension("Idx_Atrack", 2)
+        ds.createDimension("Idx_Xtrack", 2)
+        ds.createVariable("Latitude", "f4", ("Idx_Atrack", "Idx_Xtrack"))[:] = lat_sw.astype(np.float32)
+        ds.createVariable("Longitude", "f4", ("Idx_Atrack", "Idx_Xtrack"))[:] = lon_sw.astype(np.float32)
+        ds.createVariable("Scan_Start_Time", "f8", ("Idx_Atrack", "Idx_Xtrack"))[:] = tai93_val
+        v_be = ds.createVariable(
+            "Aerosol_Optical_Thickness_550_Land_Ocean_Best_Estimate",
+            "f4",
+            ("Idx_Atrack", "Idx_Xtrack"),
+            fill_value=np.float32(-999.0),
+        )
+        # (3,3): land QA=3 good, (3,4): land QA=2 moderate, (4,3): ocean QA=3 good, (4,4): QA=1 poor (fill in Best_Estimate)
+        v_be[:] = np.array([[0.20, 0.30], [0.15, -999.0]], dtype=np.float32)
+        v_all = ds.createVariable(
+            "Aerosol_Optical_Thickness_550_Land_Ocean",
+            "f4",
+            ("Idx_Atrack", "Idx_Xtrack"),
+            fill_value=np.float32(-999.0),
+        )
+        v_all[:] = np.array([[0.20, 0.30], [0.15, 0.50]], dtype=np.float32)
+        ds.createVariable("Aerosol_Optical_Thickness_QA_Flag_Land", "i4", ("Idx_Atrack", "Idx_Xtrack"))[:] = np.array(
+            [[3, 2], [0, 1]], dtype=np.int32
+        )
+        ds.createVariable("Aerosol_Optical_Thickness_QA_Flag_Ocean", "i4", ("Idx_Atrack", "Idx_Xtrack"))[:] = np.array(
+            [[0, 0], [3, 0]], dtype=np.int32
+        )
+        v_ul = ds.createVariable(
+            "Aerosol_Optical_Thickness_550_Expected_Uncertainty_Land",
+            "f4",
+            ("Idx_Atrack", "Idx_Xtrack"),
+            fill_value=np.float32(-999.0),
+        )
+        v_ul[:] = np.array([[0.06, 0.08], [-999.0, 0.12]], dtype=np.float32)
+        v_uo = ds.createVariable(
+            "Aerosol_Optical_Thickness_550_Expected_Uncertainty_Ocean",
+            "f4",
+            ("Idx_Atrack", "Idx_Xtrack"),
+            fill_value=np.float32(-999.0),
+        )
+        v_uo[:] = np.array([[-999.0, -999.0], [0.04, -999.0]], dtype=np.float32)
+
+    # Default qa_min=0.5 (Best_Estimate: Land QA>=2 or Ocean QA==3) accepts 3 of 4 pixels
+    pix_be = read_viirs_aod_file(nc_path, qa_min=0.5)
+    assert pix_be.n_total_raw == 4
+    assert pix_be.n_qa_rejected == 1
+    assert pix_be.y.size == 3
+    np.testing.assert_allclose(pix_be.y, [0.20, 0.30, 0.15], rtol=1.0e-6)
+    np.testing.assert_allclose(pix_be.precision, [0.06, 0.08, 0.04], rtol=1.0e-6)
+
+    # Strict qa_min=1.0 accepts only QA==3 (2 of 4 pixels)
+    pix_strict = read_viirs_aod_file(nc_path, qa_min=1.0)
+    assert pix_strict.y.size == 2
+    assert pix_strict.n_qa_rejected == 2
+
+    # 3. 2D operator preserves constant AOD field exactly and satisfies linearity
+    op = build_aod_hour_operator(
+        pix_be,
+        proj=proj,
+        footprint="subsample",
+        subsample_n=4,
+        boundary_cells=1,
+        superobs=True,
+    )
+    assert op["field_source"] == "aod_550"
+    assert op["operator_kind"] == "aod"
+    assert op["species_index"] == -1
+    b_aod, _ = pad_obs_batch(
+        y=op["y"],
+        sigma=op["sigma"],
+        row=op["row"],
+        flat_idx=op["flat_idx"],
+        w=op["w"],
+        offset=op["offset"],
+        n_obs_max=op["y"].size,
+        n_nnz_max=max(1, op["row"].size),
+        product="aod",
+        species_index=-1,
+        field_source="aod_550",
+        operator_kind="aod",
+    )
+    const_field = jnp.full((ny, nx), 0.42, dtype=jnp.float64)
+    np.testing.assert_allclose(np.asarray(apply_aod(const_field, b_aod)), 0.42, rtol=1.0e-12)
+
+    rng = np.random.default_rng(505)
+    f1 = jnp.asarray(rng.uniform(0.0, 1.0, size=(ny, nx)))
+    f2 = jnp.asarray(rng.uniform(0.0, 1.0, size=(ny, nx)))
+    np.testing.assert_allclose(
+        np.asarray(apply_aod(1.3 * f1 - 0.5 * f2, b_aod)),
+        np.asarray(1.3 * apply_aod(f1, b_aod) - 0.5 * apply_aod(f2, b_aod)),
+        rtol=1.0e-12,
+        atol=1.0e-15,
+    )
+
+    # 4. End-to-end preprocess_obs.py + ObsBundleLoader.requires_aod_550 + ObservationsConfig.return_aod_550
+    model_dir = tmp_path / "model_aod"
+    (model_dir / "hourly").mkdir(parents=True)
+    nz = 2
+    np.savez(
+        model_dir / "grid.npz",
+        dx1=np.asarray(proj.xcell),
+        dx2=np.asarray(proj.ycell),
+        x3face=np.array([1.0, 0.5, 0.0]),
+        lat=lat_grid.astype(np.float32),
+        lon=lon_grid.astype(np.float32),
+        gdtyp=np.asarray(2, dtype=np.int32),
+        p_alp=np.asarray(proj.p_alp),
+        p_bet=np.asarray(proj.p_bet),
+        p_gam=np.asarray(proj.p_gam),
+        xcent=np.asarray(proj.xcent),
+        ycent=np.asarray(proj.ycent),
+        xorig=np.asarray(proj.xorig),
+        yorig=np.asarray(proj.yorig),
+        xcell=np.asarray(proj.xcell),
+        ycell=np.asarray(proj.ycell),
+        vgtop=np.asarray(5_000.0),
+        gdnam=np.asarray("TEST_AOD"),
+        mech_name=np.asarray("cb6r5_ae7_aq"),
+        sdate=np.asarray(2022182, dtype=np.int32),
+        stime=np.asarray(180000, dtype=np.int32),
+        tstep=np.asarray(10000, dtype=np.int32),
+        n_hours=np.asarray(2, dtype=np.int32),
+        hour_jdate=np.asarray([2022182, 2022182], dtype=np.int32),
+        hour_jtime=np.asarray([180000, 190000], dtype=np.int32),
+        species_names=np.asarray(["O3", "NO2"], dtype=str),
+    )
+    for h in range(2):
+        np.savez(model_dir / "hourly" / f"hour_{h:04d}.npz", temp=np.full((nz, ny, nx), 295.0, dtype=np.float32))
+
+    obs_out = tmp_path / "obs_aod_out"
+    cfg_yaml = tmp_path / "aod.yaml"
+    cfg_yaml.write_text(
+        f"bundle_dir: {model_dir}\n"
+        "observations:\n"
+        f"  obs_bundle_dir: {obs_out}\n"
+        "  return_aod_550: true\n"
+        "  products:\n"
+        "    - type: aod\n"
+        f"      input_dir: {aod_dir}\n"
+        "      boundary_cells: 1\n"
+        "      superobs: true\n",
+        encoding="utf-8",
+    )
+    spec_p = importlib.util.spec_from_file_location(
+        "_preprocess_obs_aod", Path(__file__).resolve().parents[1] / "scripts" / "preprocess_obs.py"
+    )
+    mod_p = importlib.util.module_from_spec(spec_p)  # type: ignore[arg-type]
+    spec_p.loader.exec_module(mod_p)  # type: ignore[union-attr]
+    res = mod_p.main([str(cfg_yaml)])
+    assert res["products"][0]["product"] == "aod"
+    assert res["products"][0]["counts_per_hour"] == [3, 0]
+
+    loader = ObsBundleLoader(obs_out, model_bundle_dir=model_dir, expected_grid_shape=(nz, ny, nx))
+    assert loader.requires_aod_550 is True
+
+    cfg_obj = ObservationsConfig.from_mapping({"obs_bundle_dir": str(obs_out), "return_aod_550": True})
+    assert cfg_obj.return_aod_550 is True
+    cfg_def = ObservationsConfig.from_mapping({"obs_bundle_dir": str(obs_out)})
+    assert cfg_def.return_aod_550 is False
+
+    # 5. Forward-mode return_aod_550=True returns finite 2D aod_550 even when phot_aero_optics=False
+    #    and keeps aconc bitwise identical to return_aod_550=None
+    from cmaq_jax.aero import build_aero_mech_map
+    from cmaq_jax.driver_3d import run_3d_hour
+    from cmaq_jax.box import CB6r5Model
+    from cmaq_jax.phot_data import load_optics_data
+
+    spec_sm = importlib.util.spec_from_file_location(
+        "_small_3d_prob_aod", Path(__file__).resolve().parent / "test_streaming_and_memory.py"
+    )
+    mod_sm = importlib.util.module_from_spec(spec_sm)  # type: ignore[arg-type]
+    spec_sm.loader.exec_module(mod_sm)  # type: ignore[union-attr]
+    model = CB6r5Model.from_def()
+    aero_map = build_aero_mech_map(model.mech)
+    state0, met0, grid = mod_sm._make_small_3d_problem(model, aero_map, nz=3, ny=2, nx=2)
+    optics_table = load_optics_data()
+
+    hr_off = run_3d_hour(
+        model.rtab,
+        model.ktab,
+        state0,
+        met0,
+        grid,
+        n_steps=2,
+        dt_sec=300.0,
+        chem_solver="ebi",
+        aero_map=aero_map,
+        enable_aero=True,
+        optics_table=optics_table,
+        enable_inline_phot=False,
+        enable_phot_aero_optics=False,
+        return_aod_550=None,
+    )
+    assert hr_off.aod_550 is None
+
+    hr_on = run_3d_hour(
+        model.rtab,
+        model.ktab,
+        state0,
+        met0,
+        grid,
+        n_steps=2,
+        dt_sec=300.0,
+        chem_solver="ebi",
+        aero_map=aero_map,
+        enable_aero=True,
+        optics_table=optics_table,
+        enable_inline_phot=False,
+        enable_phot_aero_optics=False,
+        return_aod_550=True,
+    )
+    assert hr_on.aod_550 is not None
+    assert hr_on.aod_550.shape == (2, 2)
+    assert bool(np.all(np.isfinite(np.asarray(hr_on.aod_550))))
+    assert float(np.min(np.asarray(hr_on.aod_550))) >= 0.0
+    # Bitwise-identical physics: return_aod_550=True does not alter aconc
+    assert np.asarray(hr_off.aconc).tobytes() == np.asarray(hr_on.aconc).tobytes()

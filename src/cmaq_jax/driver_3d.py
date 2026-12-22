@@ -4560,6 +4560,7 @@ def run_3d_hour(
     track_ros3_clamped_mass: bool | None = None,
     cmaq_transport_density_timing: bool = True,
     return_sanity_diagnostics: bool = False,
+    return_aod_550: bool | None = None,
 ) -> HourlyStepOutput:
     """Stream one hour (`n_steps` sync steps of `dt_sec`) without stacking history in VRAM.
 
@@ -4939,6 +4940,29 @@ def run_3d_hour(
         else None
     )
 
+    aod_550_out: jax.Array | None = None
+    aod_requested = phot_aero_optics_active if return_aod_550 is None else bool(return_aod_550)
+    if aod_requested:
+        if aod_sum_end is not None:
+            aod_550_out = aod_sum_end / float(n_steps_int)
+        else:
+            if aero_map is None or optics_table is None or aero_aconc is None:
+                raise ValueError(
+                    "return_aod_550=True requires active aerosols (aero_map, aero_aconc) and optics_table."
+                )
+            zf_mid = (
+                0.5 * (jnp.asarray(met_start.zf, dtype=jnp.float64) + jnp.asarray(met_end.zf, dtype=jnp.float64))
+                if met_end is not None
+                else jnp.asarray(met_start.zf, dtype=jnp.float64)
+            )
+            aod_550_out = compute_aero_optics_3d(
+                aero_map.aero_table,
+                optics_table,
+                aero_aconc,
+                zf_mid,
+                minchk=aero_minchk,
+            ).aod_550
+
     return HourlyStepOutput(
         state_end=state_end,
         aconc=aconc,
@@ -4957,7 +4981,7 @@ def run_3d_hour(
         ros3_diag=None if chem_solver == "ebi" else chem_diag_end,
         ebi_diag=chem_diag_end if chem_solver == "ebi" else None,
         sanity_diag=sanity_diag_end,
-        aod_550=(aod_sum_end / float(n_steps_int)) if aod_sum_end is not None else None,
+        aod_550=aod_550_out,
     )
 
 

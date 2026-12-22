@@ -41,7 +41,7 @@ SUPPORTED_PRODUCT_TYPES: tuple[str, ...] = (
 )
 PHASE1_PRODUCT_TYPES: frozenset[str] = frozenset({"surface_aqs", "tropomi_no2"})
 IMPLEMENTED_PRODUCT_TYPES: frozenset[str] = frozenset(
-    {"surface_aqs", "tropomi_no2", "tropomi_hcho"}
+    {"surface_aqs", "tropomi_no2", "tropomi_hcho", "aod"}
 )
 
 
@@ -127,7 +127,7 @@ class ObsProductConfig:
         if isinstance(buf, bool) or int(buf) < 0:
             raise ValueError(f"boundary_cells must be a non-negative integer, got {buf!r}.")
 
-        default_qa = 0.5 if ptype == "tropomi_hcho" else 0.75
+        default_qa = 0.5 if ptype in ("tropomi_hcho", "aod") else 0.75
         qa_min = float(norm.get("qa_min", default_qa))
         if not (0.0 <= qa_min <= 1.0):
             raise ValueError(f"qa_min must be in [0, 1], got {qa_min!r}.")
@@ -201,6 +201,7 @@ class ObservationsConfig:
     products: tuple[ObsProductConfig, ...] = ()
     write_obs_equiv: bool = True
     enabled: bool = True
+    return_aod_550: bool = False
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> ObservationsConfig:
@@ -208,7 +209,7 @@ class ObservationsConfig:
             raise ValueError(
                 f"Config block 'observations' must be a mapping, got {type(raw).__name__}."
             )
-        valid_keys = {"obs_bundle_dir", "products", "write_obs_equiv", "enabled"}
+        valid_keys = {"obs_bundle_dir", "products", "write_obs_equiv", "enabled", "return_aod_550"}
         norm: dict[str, Any] = {}
         unknown: list[str] = []
         for rk, rv in raw.items():
@@ -235,6 +236,10 @@ class ObservationsConfig:
         if not isinstance(write_eq, bool):
             raise ValueError(f"observations.write_obs_equiv must be a boolean, got {write_eq!r}.")
 
+        ret_aod = norm.get("return_aod_550", False)
+        if not isinstance(ret_aod, bool):
+            raise ValueError(f"observations.return_aod_550 must be a boolean, got {ret_aod!r}.")
+
         prods_raw = norm.get("products", ())
         if prods_raw is None:
             prods_tuple: tuple[ObsProductConfig, ...] = ()
@@ -250,6 +255,7 @@ class ObservationsConfig:
             products=prods_tuple,
             write_obs_equiv=write_eq,
             enabled=enabled,
+            return_aod_550=ret_aod,
         )
 
     def resolved_product_names(self) -> tuple[str, ...] | None:
@@ -839,6 +845,17 @@ class ObsBundleLoader:
             else {}
         )
         self.n_hours: int = int(self.metadata.get("n_hours", 0))
+
+    @property
+    def requires_aod_550(self) -> bool:
+        """Return ``True`` if any configured product reads ``field_source == 'aod_550'``."""
+        if not self.products or self.n_hours <= 0:
+            return False
+        for prod in self.products:
+            with np.load(self._hour_path(prod, 0)) as d:
+                if str(d["field_source"].item()) == "aod_550":
+                    return True
+        return False
 
     def _hour_path(self, product: str, hour_idx: int) -> Path:
         p = self.obs_bundle_dir / product / f"hour_{int(hour_idx):04d}.npz"
