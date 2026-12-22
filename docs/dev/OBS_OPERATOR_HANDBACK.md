@@ -21,8 +21,14 @@ Commits on `feat/obs-operator` (above spec commit `22342b6`):
    - `configs/obs_12se1.yaml`, `configs/12se1_cmaq_v6.0_benchmark_parity.yaml`
 4. `ec743ad` — `tests(obs): add operator, padding, time-matching, gradient, and end-to-end adjoint tests (5-10)`
    - `tests/test_obs_operators.py`, `tests/test_obs_cost_ad.py`
-5. *(next commit)* — `docs(obs): add User Guide, Technical Details, and Phase 1 hand-back`
+5. `3f6765f` — `docs(obs): add User Guide, Technical Details, and Phase 1 hand-back`
    - `docs/USER_GUIDE.md`, `docs/TECHNICAL_DETAILS.md`, `docs/dev/OBS_OPERATOR_HANDBACK.md`
+6. `3cf5a2f` — `obs(tropomi): prefer precision_kernel for sigma and record precision_var in manifest`
+7. `0a82a91` — `obs(aqs): average collocated POCs per site-hour and drop values below -abs_floor`
+8. `35c05b7` — `obs(vertical): include water vapor in hydrostatic pressure integration`
+9. `2ebc4c7` — `obs(tropomi): check PRODUCT/nitrogendioxide_tropospheric_column_precision_kernel (v2.4.0)`
+10. `a9e01b8` — `obs(aqs): speed up full-year CSV parsing with indexed csv.reader and GMT date prefilter`
+11. *(next commit)* — `docs(obs): record real-file TROPOMI/AQS verification, 12SE1 §6.11 counts, and surface v3 stats`
 
 ### Running the Validation Tests
 
@@ -56,9 +62,13 @@ Commits on `feat/obs-operator` (above spec commit `22342b6`):
 
 ---
 
-## 2. Product Variables Used (Name, Units, Manual Reference)
+## 2. Product Variables Used (Name, Units, Manual Reference) — **Real-File Verified**
 
-> **Important (Ground Rule 9):** Per owner instructions, no external observation data have been downloaded yet. All variable names, group paths, shapes, units, and indexing below come from the official product documentation and have been exercised on synthetic files. Real-file verification against downloaded EPA AQS and S5P L2 NO2 files will be performed immediately once the owner specifies the data directory / execution host.
+> **Real-file verification (Ground Rule 9):** Confirmed directly against downloaded EPA AQS 2022 hourly CSVs (`~/cmaq_obs/aqs/hourly_{44201,42602,42101,42401,88101}_2022.zip`) and Sentinel-5P TROPOMI L2 NO2 RPRO v02.04.00 (`processor_version=2.4.0`, `product_version=2.2.0`) orbit `S5P_RPRO_L2__NO2____20220701T180058_20220701T194228_24436_03_020400_20230203T014629.nc` in `~/cmaq_obs/tropomi_no2/`.
+>
+> **Important real-file finding:** In S5P RPRO v2.4.0, `nitrogendioxide_tropospheric_column_precision_kernel` lives directly in **`/PRODUCT/`** (not `/PRODUCT/SUPPORT_DATA/DETAILED_RESULTS/`, which contains `nitrogendioxide_total_column_precision_kernel`). `readers/tropomi.py` checks `PRODUCT/` first, then `PRODUCT/SUPPORT_DATA/DETAILED_RESULTS/`, then falls back to `PRODUCT/nitrogendioxide_tropospheric_column_precision`, and records the exact path used in `MANIFEST.txt` and `resolved_config.json`.
+>
+> **Download note:** `~/.netrc` was not present on this Mac, so the 4 NASA CMR-matched RPRO v02.04.00 orbits (`24435`, `24436`, `24449`, `24450`) were downloaded from the public Copernicus AWS Open Data mirror (`https://meeo-s5p.s3.amazonaws.com/RPRO/L2__NO2___/2022/07/{01,02}/`) with identical filenames.
 
 ### P1: EPA AQS Pre-Generated Hourly CSV (`src/cmaq_jax/obs/readers/aqs.py`)
 
@@ -84,21 +94,22 @@ Commits on `feat/obs-operator` (above spec commit `22342b6`):
 - $p_{\text{lower}, l} = a_{l, 0} + b_{l, 0}\, p_s$, $p_{\text{upper}, l} = a_{l, 1} + b_{l, 1}\, p_s$.
 - $N_{v,\text{trop}}^{\text{model}} = \sum_{l=0}^{l_{\text{tp}}} A_{\text{trop}, l}\,(P c)_l\;[\text{mol m}^{-2}]$.
 
-| NetCDF Path | Shape | Units | Notes |
+| NetCDF Path | Verified Shape & Dtype (Orbit 24436) | Units | Verified Notes |
 |---|---|---|---|
-| `PRODUCT/nitrogendioxide_tropospheric_column` | `(time, scanline, ground_pixel)` | `mol m^-2` | Observed tropospheric VCD `y` |
-| `PRODUCT/nitrogendioxide_tropospheric_column_precision` | `(time, scanline, ground_pixel)` | `mol m^-2` | Random retrieval precision for `sigma` |
-| `PRODUCT/averaging_kernel` | `(time, scanline, ground_pixel, layer)` | `1` | Total-column AK $A_l$ on 34 TM5 layers (surface-to-TOA) |
-| `PRODUCT/air_mass_factor_troposphere` | `(time, scanline, ground_pixel)` | `1` | Tropospheric AMF $M_{\text{trop}}$ |
-| `PRODUCT/air_mass_factor_total` | `(time, scanline, ground_pixel)` | `1` | Total AMF $M$ |
-| `PRODUCT/tm5_tropopause_layer_index` | `(time, scanline, ground_pixel)` | `1` (int) | 0-based inclusive index $l_{\text{TM5, tp}}$ of highest tropospheric TM5 layer |
-| `PRODUCT/tm5_constant_a` | `([time,] layer, vertices=2)` | `Pa` | Hybrid pressure offset (`vertices=0` lower, `1` upper) |
-| `PRODUCT/tm5_constant_b` | `([time,] layer, vertices=2)` | `1` | Hybrid surface-pressure multiplier |
-| `PRODUCT/qa_value` | `(time, scanline, ground_pixel)` | `1` (`0..1`) | Filtered by `qa_value >= qa_min` (default `0.75`) |
-| `PRODUCT/latitude`, `PRODUCT/longitude` | `(time, scanline, ground_pixel)` | `deg` | Pixel centers (used for superob cell grouping and `footprint="center"`) |
-| `PRODUCT/time`, `PRODUCT/delta_time` (fallback `PRODUCT/time_utc`) | `(time,)`, `(time, scanline[, ground_pixel])` | CF time units (`s`, `ms`) | Parsed dynamically from CF `units` attribute |
-| `PRODUCT/SUPPORT_DATA/GEOLOCATIONS/latitude_bounds`, `longitude_bounds` | `(time, scanline, ground_pixel, corner=4)` | `deg` | Pixel corner coordinates for footprint overlap |
-| `PRODUCT/SUPPORT_DATA/INPUT_DATA/surface_pressure` | `(time, scanline, ground_pixel)` | `Pa` | TM5/ECMWF pixel surface pressure $p_s$ |
+| `PRODUCT/nitrogendioxide_tropospheric_column` | `(1, 4172, 450)` `float32` | `mol m-2` | Observed tropospheric VCD `y` (12SE1 `qa>=0.75` mean `2.19e-5`) |
+| `PRODUCT/nitrogendioxide_tropospheric_column_precision_kernel` | `(1, 4172, 450)` `float32` | `mol m-2` | **Used for `sigma`** (preferred when present; 12SE1 mean `1.00e-5`, ~91% of total precision, 100% finite on `qa>=0.75`) |
+| `PRODUCT/nitrogendioxide_tropospheric_column_precision` | `(1, 4172, 450)` `float32` | `mol m-2` | Fallback precision if `precision_kernel` absent (12SE1 mean `1.11e-5`) |
+| `PRODUCT/averaging_kernel` | `(1, 4172, 450, 34)` `float32` | `1` | Total-column AK $A_l$ on 34 TM5 layers (surface-to-top) |
+| `PRODUCT/air_mass_factor_troposphere` | `(1, 4172, 450)` `float32` | `1` | Tropospheric AMF $M_{\text{trop}}$ |
+| `PRODUCT/air_mass_factor_total` | `(1, 4172, 450)` `float32` | `1` | Total AMF $M$ |
+| `PRODUCT/tm5_tropopause_layer_index` | `(1, 4172, 450)` `int32` | `1` | 0-based inclusive index $l_{\text{TM5, tp}}$ (`19..21`, median `20` over 12SE1 -> `[112.1, 95.8] hPa`) |
+| `PRODUCT/tm5_constant_a` | `(34, 2)` `float32` | `Pa` | Hybrid pressure offset; layer 0 `[101325.0, 100535.6] Pa` -> layer 33 `[18.6, 0.0] Pa` (strictly surface-to-top, contiguous) |
+| `PRODUCT/tm5_constant_b` | `(34, 2)` `float32` | `1` | Hybrid surface-pressure multiplier (`b[0,0]=1.0`, `b[33,1]=0.0`) |
+| `PRODUCT/qa_value` | `(1, 4172, 450)` `uint8` (`scale_factor=0.01`) | `1` (`0..1`) | Auto-scaled by `netCDF4` to `[0.0, 1.0]`; filtered by `qa_value >= 0.75` |
+| `PRODUCT/latitude`, `PRODUCT/longitude` | `(1, 4172, 450)` `float32` | `degrees_north`, `degrees_east` | Pixel centers (used for superob cell grouping and `footprint="center"`) |
+| `PRODUCT/time`, `PRODUCT/delta_time` (fallback `PRODUCT/time_utc`) | `(1,)` `int32`, `(1, 4172)` `int32` | `seconds since 2010-01-01 00:00:00`, `milliseconds since 2022-07-01 00:00:00` | Matches `time_utc` ISO-8601 strings to the millisecond |
+| `PRODUCT/SUPPORT_DATA/GEOLOCATIONS/latitude_bounds`, `longitude_bounds` | `(1, 4172, 450, 4)` `float32` | deg (`units=None`) | Pixel corner coordinates for footprint overlap |
+| `PRODUCT/SUPPORT_DATA/INPUT_DATA/surface_pressure` | `(1, 4172, 450)` `float32` | `Pa` | TM5/ECMWF pixel surface pressure $p_s$ |
 
 ### Model Bundle Fields Used (`grid.npz` and `hourly/hour_XXXX.npz`)
 
@@ -109,8 +120,10 @@ Commits on `feat/obs-operator` (above spec commit `22342b6`):
 
 ## 3. Deviations from `OBS_OPERATOR_SPEC.md` & Rationale
 
-1. **Real-file inspection & 12SE1 checks (§0.9, §6.11–13) deferred until owner directs where to run:**
-   No external files were downloaded and no 12SE1 forward/preprocessing runs were executed yet, as explicitly instructed.
+1. **12SE1 GPU forward checks (§6.12–13) pending Colab run; real-file verification & §6.11 completed locally on Mac:**
+   Real AQS and TROPOMI files were downloaded to `~/cmaq_obs/`, verified against the product schemas, preprocessed against `bundle_12se1_48h_v3` (§6.11), and evaluated against `outputs_v4cmp/surface_v3bundle.npz` on CPU. Full 3D forward EBI evaluation (including TROPOMI NO2 column equivalents) and bitwise-identity check (§6.12–13) will run next on Colab.
+2. **Moist hydrostatic pressure integration (`vertical.py`):**
+   On `bundle_12se1_48h_v3`, MCIP `airdens` (`DENS`) was confirmed to be dry-air density (within `0.02%` of $\rho_d$ and `2.9e-6` of `rhoj * |dx3| * msfx2`). Integrating dry `airdens` alone underpredicted total moist surface pressure `PRSFC` by `0.5–1.2%` due to summer humidity. `compute_interface_pressures` now includes water vapor (`h2o_ppmv` from `hour_XXXX.npz["h2o"]`) in the hydrostatic weight so `p_edge[0]` matches `PRSFC` within `~0.5%` (mean `0.04%`), while keeping dry `air_mass` exact for dry-air `aconc` partial columns.
 2. **Default `surface_handling="stretch"` in `build_pressure_overlap_matrix` (§4.2):**
    Spec allows stretching or clipping when retrieval surface pressure differs from model surface pressure and asks to document the choice. We default to `stretch` (linear $\sigma$-rescaling of model interfaces between `vgtop` and $p_{s,\text{ret}}$) so near-surface NO2 in mountain/valley cells is not silently truncated when $p_{s,\text{mod}} > p_{s,\text{ret}}$, while keeping retrieval layers above `vgtop` strictly zero. `surface_handling: clip` is available as a YAML option and both modes are unit-tested.
 3. **Jacobian-weighted bilinear quad sub-sampling (§3.3):**
@@ -130,14 +143,49 @@ Commits on `feat/obs-operator` (above spec commit `22342b6`):
 
 ---
 
-## 4. Real-Data 12SE1 Numbers (§6.11–13)
+## 4. Real-Data 12SE1 Numbers (§6.11 & Offline Surface Evaluation)
 
-*Not yet run (awaiting owner instructions on where to download raw AQS / TROPOMI NO2 files and where to run 12SE1 preprocessing and forward EBI verification).*
+### 4.1 Preprocessing Against `bundle_12se1_48h_v3` (§6.11, Mac CPU, `79.9 s`)
 
-Pending checks once data location is specified:
-- §6.11: Preprocess 2022-07-01/02 AQS (`O3, NO2, CO, SO2, PM2.5`) and TROPOMI NO2 orbits; confirm real-file variable names/units/ordering against manuals and report counts per hour and QA rejection fraction.
-- §6.12: Forward EBI run on 12SE1 v3 bundle with `observations:` enabled; report `obs_summary.json` and maps.
-- §6.13: Verify `aconc` bitwise identity with `observations:` on vs. off on 12SE1.
+- **Model bundle:** `bundle_12se1_48h_v3` (`GDNAM=SE60BENCH`, `(35, 80, 100)`, `sdate=2022182`, `49` hourly frames: hours `0..47` cover `2022-07-01 00Z`–`2022-07-02 23Z`, hour `48` is `2022-07-03 00Z`).
+- **Obs bundle written:** `~/cmaq_obs/obs_12se1_v3` (`MANIFEST.txt` + `resolved_config.json`, `BUNDLE_MANIFEST.txt` SHA-256 recorded).
+- **12SE1 real-bundle geometry & vertical cross-checks:**
+  - `grid.npz` float32 `lat`/`lon` LCC round-trip error: `max = 2.72 m`, `mean = 1.04 m` (spec target `< 50 m`).
+  - `airdens * dz` vs `rhoj * |diff(x3face)| * msfx2`: `max_layer_rel_diff = 2.90e-6` (`0.00029%`, spec target `< 1%`).
+  - Moist hydrostatic `p_edge[0]` vs `PRSFC`: `max_sfc_rel_diff = 0.00516` (`0.52%`, mean `0.04%`).
+- **AQS POC averaging & `-abs_floor` filter (national 49 h slice before domain crop):**
+  `164,792` input records -> `1,116` dropped (`< -abs_floor`), `20,593` collocated POC rows collapsed into `143,083` site-hours.
+
+| Product | Units | Total (49 h) | Total (48 h, `h=0..47`) | Per-Hour Range (`h=0..47`) | `n_obs_max` | `n_nnz_max` | Notes |
+|---|---|---:|---:|---|---:|---:|---|
+| `surface_aqs_O3` | `ppbV` | 6,941 | 6,797 | `115–145` | 145 | 145 | nearest, `boundary_cells=3` |
+| `surface_aqs_NO2` | `ppbV` | 1,161 | 1,137 | `21–25` | 25 | 25 | nearest, `boundary_cells=3` |
+| `surface_aqs_CO` | `ppbV` | 714 | 699 | `13–15` | 15 | 15 | AQS ppm -> ppbV |
+| `surface_aqs_SO2` | `ppbV` | 1,962 | 1,922 | `37–42` | 42 | 42 | nearest, `boundary_cells=3` |
+| `surface_aqs_PM25` | `µg m⁻³` | 3,731 | 3,657 | `68–78` | 78 | 78 | `88101` FRM/FEM only |
+| `tropomi_no2` | `mol m⁻²` | 7,342 | 7,342 | `h17=232, h18=3174, h42=3936` (0 elsewhere) | 3,936 | 575,047 | `qa_rej=58.6%` (`92,076 / 157,242`), `precision_kernel` |
+
+### 4.2 Offline Surface Model Equivalents from `outputs_v4cmp/surface_v3bundle.npz` (Hours `0..47`, CPU)
+
+Evaluated using `ObsBundleLoader` + `apply_point` + `ObsEvalAccumulator` against `~/cmaq_obs/obs_12se1_v3` (both CMAQ-JAX `gas_*`/`aelmo_PM25_TOT` and EPA CMAQ v6.0 `ref_*` in the same file):
+
+| Product | `n` | Mean Obs | Mean JAX | MB (JAX) | NMB (JAX) | NME (JAX) | `R` (JAX) | RMSE (JAX) | Mean EPA Ref | MB (Ref) | `R` (Ref) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`surface_aqs_O3`** [ppbV] | 6,797 | 25.39 | 32.54 | +7.15 | +28.2% | 36.1% | 0.770 | 11.54 | 32.21 | +6.82 | 0.767 |
+| — Day (`elev > 0°`) | 4,164 | 30.58 | 37.83 | +7.25 | +23.7% | 28.3% | 0.780 | 10.85 | — | — | — |
+| — Night (`elev ≤ 0°`) | 2,633 | 17.18 | 24.18 | +7.00 | +40.7% | 58.2% | 0.527 | 12.56 | — | — | — |
+| **`surface_aqs_NO2`** [ppbV] | 1,137 | 5.28 | 2.88 | −2.39 | −45.4% | 61.3% | 0.482 | 5.05 | 2.93 | −2.35 | 0.482 |
+| — Day | 684 | 4.44 | 2.10 | −2.34 | −52.7% | 64.7% | 0.432 | 4.69 | — | — | — |
+| — Night | 453 | 6.53 | 4.06 | −2.48 | −37.9% | 57.8% | 0.465 | 5.55 | — | — | — |
+| **`surface_aqs_PM25`** [µg m⁻³] | 3,657 | 6.04 | 4.37 | −1.67 | −27.6% | 45.9% | 0.249 | 3.63 | 4.43 | −1.61 | 0.248 |
+| — Day | 2,193 | 6.14 | 4.34 | −1.80 | −29.3% | 44.8% | 0.280 | 3.67 | — | — | — |
+| — Night | 1,464 | 5.89 | 4.42 | −1.47 | −25.0% | 47.7% | 0.219 | 3.57 | — | — | — |
+| `surface_aqs_CO` [ppbV] | 699 | 247.34 | 121.44 | −125.90 | −50.9% | 58.4% | 0.348 | 225.52 | 122.29 | −125.05 | 0.349 |
+| `surface_aqs_SO2` [ppbV] | 1,922 | 0.79 | 0.29 | −0.49 | −62.5% | 92.5% | 0.216 | 1.91 | 0.29 | −0.49 | 0.214 |
+
+Diurnal O3 alignment check: both AQS obs and CMAQ-JAX reach their morning minimum at `10Z` (`9.63`/`11.15` obs vs `18.75`/`20.41` model) and afternoon peak at `19Z` (`38.21`/`38.20` obs vs `43.19`/`44.18` model), confirming zero hour-offset error.
+
+*Pending (Colab GPU next):* §6.12 forward EBI run with `observations:` enabled (TROPOMI NO2 column equivalents + maps + full `obs_summary.json`) and §6.13 bitwise `aconc` identity check.
 
 ---
 
