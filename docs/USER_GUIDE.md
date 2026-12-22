@@ -373,21 +373,23 @@ observations:
       footprint: subsample                   # subsample | center
       subsample_n: 5
       superobs: true
-      error: {rel_repr: 0.1}
+      error: {rel_repr: 0.1, abs_floor: 3.0e-6}
     - type: tropomi_hcho
       input_dir: ~/cmaq_obs/tropomi_hcho
       qa_min: 0.5
       superobs: true
-      error: {rel_repr: 0.1}
+      error: {rel_repr: 0.1, abs_floor: 2.0e-5}
     - type: cris_nh3
       input_dir: ~/cmaq_obs/cris_nh3
       qa_min: 0.1                            # minimum signal_dof
+      daytime_only: true                     # default true for cris_nh3
+      evaluate_only: true                    # in diagnostics, excluded from J_obs (default true)
       error: {rel_repr: 0.1}
     - type: aod
       input_dir: ~/cmaq_obs/viirs_aod
       qa_min: 0.5                            # VIIRS Deep Blue Land_Ocean_Best_Estimate
       superobs: true
-      error: {rel_repr: 0.1}
+      error: {rel_repr: 0.1, abs_floor: 0.03}
   write_obs_equiv: true                      # forward mode: obs_equiv_hour_*.npz + obs_summary.json
 ```
 
