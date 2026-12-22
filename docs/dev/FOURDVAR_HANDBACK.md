@@ -173,7 +173,42 @@ Note for future real-data 12SE1 runs (§7.7): a 24–48 h benchmark window is a 
 
 ---
 
-## 7. Open Questions for the Owner
+## 7. Follow-up Updates (Pre-12SE1 A100 Check)
+
+### Additional Commits
+
+| SHA | Summary |
+| --- | --- |
+| `349f93e` | `Merge branch 'feat/obs-operator' into feat/4dvar` (`evaluate_only`, satellite `abs_floor`, `obs_equiv_offline.py`) |
+| `04c269c` | `inversion: add height-range controls, Gaussian default, 1e-6 mask, evaluate_only, and h11-18 configs` |
+| `96e24db` | `inversion: add scripts/make_twin_obs.py, A100 adjoint-check Colab notebook, and CPU tests` |
+
+### Summary of Changes (Items 1–7)
+
+1. **`ros3_dt_min: 1.0e-15`:** Set in both `configs/4dvar_12se1_twin.yaml` and `configs/4dvar_12se1_tropomi.yaml`; unit-tested against `ROS3Config().dt_min`.
+2. **Height-range control groups (`NOX_LOW` & `NOX_LIGHTNING`):** `SpeciesGroupSpec`, `scale_met_emissions`, `InversionConfig`, and `compute_active_emission_mask` now support per-group half-open altitude ranges `[z_min_m, z_max_m)` evaluated against `met.zh`, allowing `NO` to belong to both `NOX_LOW` (`zh < 4.0 km`, `prior_rel_error: 0.5`) and `NOX_LIGHTNING` (`zh >= 4.0 km`, `prior_rel_error: 1.0`) while still rejecting overlapping species ranges.
+3. **`tropomi_no2` assimilated, all others `evaluate_only`:** Wired `product_evaluate_only=obs_cfg.product_evaluate_only_map()` into `scripts/run_4dvar.py` and skipped `evaluate_only` batches in `J_obs` while preserving full prior/posterior evaluation metrics in `obs_summary_prior.json` / `obs_summary_posterior.json`. Updated both 12SE1 configs so only `tropomi_no2` has `evaluate_only: false`, while `surface_aqs`, `tropomi_hcho`, `cris_nh3`, and `aod` have `evaluate_only: true`.
+4. **Gaussian correlation default & `1e-6` relative emission threshold:** Switched default correlation to `gaussian` in `background.py`, `fourdvar.py`, and both 12SE1 configs; `compute_active_emission_mask` / `active_mask_from_emission_magnitude` now fix cells with accumulated group emission `< 1e-6 * domain_max` (`zero_emission_rel_threshold: 1.0e-6`).
+5. **8-hour window (hours 11–18) from ROS3 hour-11 restart:** Both 12SE1 configs use `start_hour: 11`, `hours: 8`, `restart.resume_from: ./outputs/ros3_restart_h11/restart_hour_0011.npz`.
+6. **`scripts/make_twin_obs.py`:** Runs EBI forward (`chem_solver: ebi`) with smooth perturbed `NOX_LOW` and `NOX_LIGHTNING` scale fields, samples the real observation operators in `source_obs_bundle_dir` (preserving `sigma` and `mask`), adds Gaussian noise at the stored `sigma`, and writes a compatible twin `obs_bundle` + `twin_truth.npz` + `twin_summary.json`. Verified end-to-end on CPU in `tests/test_4dvar_make_twin_and_notebook.py` (`2 passed in 11.33s`).
+7. **80 GB A100 Colab notebook:** Added `notebooks/cmaq_jax_a100_4dvar_adjoint_check_colab.ipynb` (valid `nbformat 4` JSON + AST-verified Python) that (Step 1) builds `restart_hour_0011.npz` with ROS3 (`dt_min=1e-15`), (Step 2) runs one 8-hour ROS3 adjoint (hours 11–18) with the `tropomi_no2` observation cost for `NOX_LOW` and `NOX_LIGHTNING`, and (Step 3) runs four 8-hour ROS3 forward perturbations at `±5%` for each group and compares adjoint vs central FD—copying results and logs to Google Drive immediately after each step.
+
+### Extended Height-Split Twin Recovery (`tests/test_4dvar_twin_small.py`, `4×4×4` grid, 2h, 2 steps/h, ROS3, `tropomi_no2` only)
+
+- **Test 4a (Noisy + Gaussian B, `NOX_LOW` `σ_rel=0.5`, `NOX_LIGHTNING` `σ_rel=1.0`, `surface_aqs_NO2` `evaluate_only=True`):**
+  - Converged (`gtol_rel`) in **12 iterations / 14 evaluations** (`23.12 s` cold compile + eval 0; **`3.30 s`** mean warm eval; total `67.50 s`).
+  - `J`: `32.7836 -> 10.5640` (`J_b = 1.9684`, `J_obs = 8.5956`, `tropomi_no2` only).
+  - **`NOX_LOW` RMS vs truth:** `0.3159` → **`0.0927`** (71% reduction).
+  - **`NOX_LIGHTNING` RMS vs truth:** `0.2878` → **`0.1004`** (65% reduction); fixed trace cell (`< 1e-6 * max`) stayed at `1.0`.
+- **Test 4b (Noiseless + Weak B, `prior_rel_error=50.0`, `correlation=none`):**
+  - Converged (`gtol_rel`) in **27 iterations / 30 evaluations** (`23.34 s` cold compile + eval 0; **`3.30 s`** mean warm eval; total `120.68 s`).
+  - `J`: `22.3050 -> 0.09179` (`J_obs = 0.00178`).
+  - **`NOX_LOW` recovery:** **`0.66%` relative RMS** (`1.59%` max error).
+  - **`NOX_LIGHTNING` recovery:** **`0.88%` relative RMS** (`1.89%` max error).
+
+---
+
+## 8. Open Questions for the Owner
 
 1. **12SE1 twin synthetic obs generation script:** Should we add a small helper script (e.g., `scripts/make_twin_obs.py`) before running §7.6 on GPU to generate `./data/obs_12se1_twin` by replacing `y` in `./data/obs_12se1` with the truth-run equivalents plus Gaussian noise at the existing `sigma`?
 2. **Product weighting for 12SE1 TROPOMI + AQS (`configs/4dvar_12se1_tropomi.yaml`):** Both `surface_aqs` (`NO2`) and `tropomi_no2` currently default to `weight: 1.0`. Do you want equal unit weighting for the first 12SE1 real-data demonstration, or a balanced weight when observation counts differ substantially between AQS and TROPOMI?
