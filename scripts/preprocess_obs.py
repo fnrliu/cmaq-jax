@@ -398,6 +398,7 @@ def preprocess_observations(
                     airdens = np.asarray(hd["airdens"], dtype=np.float64) if "airdens" in hd else None
                     rhoj = np.asarray(hd["rhoj"], dtype=np.float64) if "rhoj" in hd else None
                     pres_atm = np.asarray(hd["pres"], dtype=np.float64) if "pres" in hd else None
+                    h2o_ppmv = np.asarray(hd["h2o"], dtype=np.float64) if "h2o" in hd else None
                     prsfc = extract_surface_pressure(hd)
 
                 air_mass = compute_layer_air_mass(
@@ -407,7 +408,9 @@ def preprocess_observations(
                     m_rj = compute_layer_air_mass_from_rhoj(rhoj, x3face, msfd2=msfd2)
                     chk_m = crosscheck_air_mass(air_mass, m_rj)
                     max_air_mass_rel = max(max_air_mass_rel, float(chk_m["max_layer_rel_diff"]))
-                p_edges = compute_interface_pressures(air_mass, vgtop=vgtop)
+                p_edges = compute_interface_pressures(
+                    air_mass, vgtop=vgtop, h2o_ppmv=h2o_ppmv
+                )
                 if prsfc is not None:
                     chk_p = crosscheck_hydrostatic_pressure(
                         p_edges, prsfc_pa=prsfc, pres_atm=pres_atm

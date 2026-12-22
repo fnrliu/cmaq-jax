@@ -19,6 +19,7 @@ import numpy as np
 
 # Spec §4.1 constants
 M_AIR_KG_MOL: float = 0.0289644  # Dry air molar mass [kg mol^-1]
+M_H2O_KG_MOL: float = 0.0180153  # Water vapor molar mass [kg mol^-1] (CMAQ MWWAT)
 GRAV: float = 9.80622            # CMAQ CONST%GRAV [m s^-2]
 PA_PER_ATM: float = 101325.0     # [Pa atm^-1]
 
@@ -144,18 +145,24 @@ def compute_interface_pressures(
     *,
     vgtop: float = 5000.0,
     grav: float = GRAV,
+    h2o_ppmv: np.ndarray | None = None,
 ) -> np.ndarray:
     """Integrate layer interface pressures hydrostatically downward from ``vgtop`` ``[Pa]``.
 
     ``p_edge[nz] = vgtop`` (model top), and
-    ``p_edge[k] = p_edge[k + 1] + air_mass[k] * grav`` for ``k = nz - 1 .. 0``.
-    Thus ``p_edge[0]`` is the hydrostatic surface pressure ``[Pa]`` and layer ``k``
-    spans ``[p_edge[k + 1], p_edge[k]]``.
+    ``p_edge[k] = p_edge[k + 1] + m_hydro[k] * grav`` for ``k = nz - 1 .. 0``.
+    Because CMAQ/MCIP ``DENS`` (``airdens``) is dry-air density, passing optional
+    ``h2o_ppmv`` (water vapor mixing ratio ``[ppmV]`` from ``hour_XXXX.npz["h2o"]``)
+    converts dry air mass to moist air mass
+    ``m_hydro = air_mass * (1 + h2o_ppmv * 1e-6 * M_H2O / M_AIR)`` so ``p_edge[0]``
+    matches total moist surface pressure ``PRSFC`` within 0.5% (while dry
+    ``air_mass`` remains exact for dry-air ``aconc`` partial columns).
 
     Args:
         air_mass: Layer air mass per unit area ``m_l`` ``[kg m^-2]``, shape ``(nz, ...)``.
         vgtop: Model-top pressure ``[Pa]`` (default ``5000.0`` Pa for 12SE1).
         grav: Gravitational acceleration ``[m s^-2]`` (default CMAQ ``9.80622``).
+        h2o_ppmv: Optional water vapor mixing ratio ``[ppmV]``, same shape as ``air_mass``.
 
     Returns:
         Interface pressures ``p_edge`` ``[Pa]``, shape ``(nz + 1, ...)``.
@@ -163,6 +170,9 @@ def compute_interface_pressures(
     m = np.asarray(air_mass, dtype=np.float64)
     if m.ndim < 1 or m.shape[0] < 1:
         raise ValueError(f"air_mass must have leading nz >= 1 axis, got shape {m.shape}.")
+    if h2o_ppmv is not None:
+        qv = np.asarray(h2o_ppmv, dtype=np.float64) * 1.0e-6 * (M_H2O_KG_MOL / M_AIR_KG_MOL)
+        m = m * (1.0 + qv)
     dp = m * float(grav)
     dp_from_top = np.cumsum(dp[::-1], axis=0)[::-1]
     p_edge = np.empty((m.shape[0] + 1, *m.shape[1:]), dtype=np.float64)
