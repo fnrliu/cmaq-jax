@@ -704,10 +704,12 @@ def write_obs_bundle_manifest(
         n_nnz_max = int(p.get("n_nnz_max", 0))
         qa_rej = p.get("qa_rejection_fraction")
         qa_str = f", qa_rejected={100.0 * float(qa_rej):.1f}%" if qa_rej is not None else ""
+        prec_var = p.get("precision_var")
+        prec_str = f"\n    precision_var={prec_var}" if prec_var else ""
         lines.append(
             f"  - {pname} (type={ptype}, units={p.get('units', '')}): "
             f"total={tot}, n_obs_max={n_obs_max}, n_nnz_max={n_nnz_max}, "
-            f"weight={p.get('weight', 1.0)}{qa_str}"
+            f"weight={p.get('weight', 1.0)}{qa_str}{prec_str}"
         )
         lines.append(f"    counts_per_hour={list(counts)}")
     lines.append("")

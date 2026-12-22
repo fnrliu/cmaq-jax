@@ -46,6 +46,7 @@ from cmaq_jax.obs.batch import (
 from cmaq_jax.obs.grid_map import LCCProjection
 from cmaq_jax.obs.readers.aqs import (
     build_aqs_hourly_operators,
+    filter_and_average_aqs_records,
     map_utc_to_model_hour,
     read_aqs_directory,
 )
@@ -299,8 +300,18 @@ def preprocess_observations(
                 t_max_utc=t_max_utc,
                 drop_qualified=prod.drop_qualified,
             )
-            by_prod = build_aqs_hourly_operators(
+            abs_floor_cfg = prod.error.get("abs_floor") if isinstance(prod.error, Mapping) else None
+            floor_overrides: dict[str, float] = {}
+            if isinstance(abs_floor_cfg, Mapping):
+                floor_overrides = {str(k).upper(): float(v) for k, v in abs_floor_cfg.items()}
+            elif abs_floor_cfg is not None:
+                floor_overrides = {str(s).upper(): float(abs_floor_cfg) for s in sp_list}
+            merged_records, poc_filter_stats = filter_and_average_aqs_records(
                 records,
+                abs_floor_by_species=floor_overrides or None,
+            )
+            by_prod = build_aqs_hourly_operators(
+                merged_records,
                 proj=proj,
                 hour_start_epochs=hour_start_epochs,
                 species_list=sp_list,
@@ -319,6 +330,7 @@ def preprocess_observations(
                         "horizontal": prod.horizontal,
                         "boundary_cells": prod.boundary_cells,
                         "read_stats": read_stats,
+                        "poc_filter_stats": poc_filter_stats,
                     },
                     compress=compress,
                 )
@@ -426,6 +438,7 @@ def preprocess_observations(
                 qa_rejection_fraction=qa_rej_frac,
                 extra_meta={
                     "qa_min": prod.qa_min,
+                    "precision_var": pixels.precision_var,
                     "footprint": prod.footprint,
                     "subsample_n": prod.subsample_n,
                     "superobs": prod.superobs,

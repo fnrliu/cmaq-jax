@@ -38,6 +38,9 @@ Model-comparison equation (quoted from PUM):
 NetCDF variables read (S5P L2 NO2 v1.x/v2.x)
 --------------------------------------------
 - ``PRODUCT/nitrogendioxide_tropospheric_column`` ``(time, scanline, ground_pixel)`` ``[mol m^-2]``
+- ``PRODUCT/SUPPORT_DATA/DETAILED_RESULTS/nitrogendioxide_tropospheric_column_precision_kernel``
+  ``(time, scanline, ground_pixel)`` ``[mol m^-2]`` (preferred for ``sigma`` when present;
+  falls back to ``PRODUCT/nitrogendioxide_tropospheric_column_precision``)
 - ``PRODUCT/nitrogendioxide_tropospheric_column_precision`` ``(time, scanline, ground_pixel)`` ``[mol m^-2]``
 - ``PRODUCT/averaging_kernel`` ``(time, scanline, ground_pixel, layer)`` ``[1]``
 - ``PRODUCT/air_mass_factor_troposphere`` ``(time, scanline, ground_pixel)`` ``[1]``
@@ -91,6 +94,7 @@ class TROPOMINO2Pixels:
     time_utc: np.ndarray          # (n,) Unix epoch [s] UTC
     n_total_raw: int = 0
     n_qa_rejected: int = 0
+    precision_var: str = "PRODUCT/nitrogendioxide_tropospheric_column_precision"
 
 
 def compute_tropomi_no2_ak_trop(
@@ -259,11 +263,27 @@ def read_tropomi_no2_file(
         inp = support.groups["INPUT_DATA"]
 
         y_2d = _squeeze_time0(_filled_f64(prod.variables["nitrogendioxide_tropospheric_column"]), 2, "no2")
-        prec_2d = _squeeze_time0(
-            _filled_f64(prod.variables["nitrogendioxide_tropospheric_column_precision"]),
-            2,
-            "no2_precision",
-        )
+        detailed = support.groups.get("DETAILED_RESULTS") if hasattr(support, "groups") else None
+        if (
+            detailed is not None
+            and "nitrogendioxide_tropospheric_column_precision_kernel" in detailed.variables
+        ):
+            prec_2d = _squeeze_time0(
+                _filled_f64(detailed.variables["nitrogendioxide_tropospheric_column_precision_kernel"]),
+                2,
+                "no2_precision_kernel",
+            )
+            precision_var = (
+                "PRODUCT/SUPPORT_DATA/DETAILED_RESULTS/"
+                "nitrogendioxide_tropospheric_column_precision_kernel"
+            )
+        else:
+            prec_2d = _squeeze_time0(
+                _filled_f64(prod.variables["nitrogendioxide_tropospheric_column_precision"]),
+                2,
+                "no2_precision",
+            )
+            precision_var = "PRODUCT/nitrogendioxide_tropospheric_column_precision"
         ak_3d = _squeeze_time0(_filled_f64(prod.variables["averaging_kernel"]), 3, "averaging_kernel")
         amf_trop_2d = _squeeze_time0(
             _filled_f64(prod.variables["air_mass_factor_troposphere"]), 2, "amf_trop"
@@ -315,7 +335,13 @@ def read_tropomi_no2_file(
 
     n_roi = int(np.sum(in_roi))
     if n_roi == 0:
-        return _empty_tropomi_pixels(tm5_a, tm5_b, n_total_raw=0, n_qa_rejected=0)
+        return _empty_tropomi_pixels(
+            tm5_a,
+            tm5_b,
+            n_total_raw=0,
+            n_qa_rejected=0,
+            precision_var=precision_var,
+        )
 
     # Check finite AK across tropospheric layers 0..tp_f
     layer_idx = np.arange(n_layer, dtype=np.int32)[None, :]
@@ -360,6 +386,7 @@ def read_tropomi_no2_file(
         time_utc=time_f[good],
         n_total_raw=n_roi,
         n_qa_rejected=n_rej,
+        precision_var=precision_var,
     )
 
 
@@ -369,6 +396,7 @@ def _empty_tropomi_pixels(
     *,
     n_total_raw: int = 0,
     n_qa_rejected: int = 0,
+    precision_var: str = "PRODUCT/nitrogendioxide_tropospheric_column_precision",
 ) -> TROPOMINO2Pixels:
     n_layer = int(tm5_a.shape[0])
     e0 = np.zeros((0,), dtype=np.float64)
@@ -390,6 +418,7 @@ def _empty_tropomi_pixels(
         time_utc=e0,
         n_total_raw=n_total_raw,
         n_qa_rejected=n_qa_rejected,
+        precision_var=precision_var,
     )
 
 
@@ -416,6 +445,7 @@ def read_tropomi_no2_directory(
     tot_rej = 0
     ref_a: np.ndarray | None = None
     ref_b: np.ndarray | None = None
+    prec_vars_seen: list[str] = []
     for fp in files:
         pix = read_tropomi_no2_file(
             fp,
@@ -427,6 +457,8 @@ def read_tropomi_no2_directory(
         )
         tot_raw += pix.n_total_raw
         tot_rej += pix.n_qa_rejected
+        if pix.precision_var not in prec_vars_seen:
+            prec_vars_seen.append(pix.precision_var)
         if ref_a is None:
             ref_a, ref_b = pix.tm5_a, pix.tm5_b
         elif not (np.allclose(ref_a, pix.tm5_a) and np.allclose(ref_b, pix.tm5_b)):
@@ -436,11 +468,22 @@ def read_tropomi_no2_directory(
         if pix.y.size > 0:
             chunks.append(pix)
 
+    prec_var_label = (
+        ", ".join(prec_vars_seen)
+        if prec_vars_seen
+        else "PRODUCT/nitrogendioxide_tropospheric_column_precision"
+    )
     if not chunks:
         if ref_a is None or ref_b is None:
             ref_a = np.zeros((0, 2), dtype=np.float64)
             ref_b = np.zeros((0, 2), dtype=np.float64)
-        return _empty_tropomi_pixels(ref_a, ref_b, n_total_raw=tot_raw, n_qa_rejected=tot_rej)
+        return _empty_tropomi_pixels(
+            ref_a,
+            ref_b,
+            n_total_raw=tot_raw,
+            n_qa_rejected=tot_rej,
+            precision_var=prec_var_label,
+        )
 
     return TROPOMINO2Pixels(
         y=np.concatenate([c.y for c in chunks]),
@@ -460,6 +503,7 @@ def read_tropomi_no2_directory(
         time_utc=np.concatenate([c.time_utc for c in chunks]),
         n_total_raw=tot_raw,
         n_qa_rejected=tot_rej,
+        precision_var=prec_var_label,
     )
 
 
