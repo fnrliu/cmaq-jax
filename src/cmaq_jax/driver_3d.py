@@ -5492,6 +5492,7 @@ def run_hourly_adjoint(
     checkpoint_meta: Mapping[str, Any] | None = None,
     allow_checkpoint_mismatch: bool = False,
     fail_on_ros3_unfinished: bool = False,
+    kernel_cache: dict[str, Any] | None = None,
 ) -> HourlyAdjointResult:
     """Compute exact multi-hour reverse adjoint gradients with host-CPU or disk checkpointing.
 
@@ -5601,8 +5602,15 @@ def run_hourly_adjoint(
             bwd_diag,
         )
 
-    fwd_exec = jax.jit(_fwd_hour) if jit_hour else _fwd_hour
-    bwd_exec = jax.jit(_bwd_hour) if jit_hour else _bwd_hour
+    if jit_hour and kernel_cache is not None and "fwd_exec" in kernel_cache and "bwd_exec" in kernel_cache:
+        fwd_exec = kernel_cache["fwd_exec"]
+        bwd_exec = kernel_cache["bwd_exec"]
+    else:
+        fwd_exec = jax.jit(_fwd_hour) if jit_hour else _fwd_hour
+        bwd_exec = jax.jit(_bwd_hour) if jit_hour else _bwd_hour
+        if jit_hour and kernel_cache is not None:
+            kernel_cache["fwd_exec"] = fwd_exec
+            kernel_cache["bwd_exec"] = bwd_exec
 
     # Validate / initialize checkpoint metadata
     meta_payload = dict(checkpoint_meta or {})
