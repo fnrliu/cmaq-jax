@@ -33,7 +33,7 @@ from typing import Any, Iterator, Mapping, Sequence
 
 import numpy as np
 
-from ..cost import compute_surface_sigma
+from ..cost import DEFAULT_SURFACE_ABS_FLOOR, compute_surface_sigma
 from ..grid_map import LCCProjection, compute_point_weights
 
 # EPA AQS Parameter Code -> model species metadata
@@ -86,16 +86,87 @@ AQS_SPECIES_SPEC: dict[str, dict[str, Any]] = {
 
 @dataclass(frozen=True)
 class AQSRecord:
-    """Single parsed EPA AQS hourly observation in canonical output units."""
+    """Single parsed (or POC-averaged) EPA AQS hourly observation in canonical output units."""
 
     species: str          # Canonical key: O3 | NO2 | CO | SO2 | PM25
     param_code: str       # 5-digit AQS Parameter Code
-    site_id: str          # State-County-Site-POC identifier
+    site_id: str          # State-County-Site-POC (raw) or State-County-Site (POC-averaged)
     lat: float            # [deg N]
     lon: float            # [deg E]
     time_utc: float       # Hour-beginning Unix epoch [s] UTC
     value: float          # Observation in operator units (ppbV or ug m^-3)
     units: str            # Target units string
+    n_pocs: int = 1       # Number of collocated POCs averaged into this site-hour record
+
+
+def _site_key_without_poc(site_id: str) -> str:
+    """Strip trailing ``-POC`` from ``SS-CCC-NNNN-POC`` -> ``SS-CCC-NNNN``."""
+    parts = str(site_id).split("-")
+    return "-".join(parts[:3]) if len(parts) >= 3 else str(site_id)
+
+
+def filter_and_average_aqs_records(
+    records: Sequence[AQSRecord],
+    *,
+    abs_floor_by_species: Mapping[str, float] | None = None,
+) -> tuple[list[AQSRecord], dict[str, int]]:
+    """Drop values strictly below ``-abs_floor`` per species and average collocated POCs per site-hour.
+
+    Ordering:
+      1. Drop records with ``value < -abs_floor`` for their species (so bad negative
+         glitches do not contaminate collocated averages).
+      2. Group remaining records by ``(species, state-county-site, time_utc)`` and
+         average ``value``, ``lat``, and ``lon`` across collocated POCs, recording
+         ``n_pocs`` on the merged :class:`AQSRecord`.
+
+    Returns:
+        ``(merged_records, stats)`` with counts ``input_records``, ``dropped_below_neg_floor``,
+        ``pocs_collapsed``, and ``output_site_hours``.
+    """
+    floors = dict(DEFAULT_SURFACE_ABS_FLOOR)
+    if abs_floor_by_species:
+        for k, v in abs_floor_by_species.items():
+            floors[str(k).strip().upper()] = float(v)
+
+    dropped_neg = 0
+    grouped: dict[tuple[str, str, float], list[AQSRecord]] = {}
+    for rec in records:
+        sp = rec.species.upper()
+        floor = float(floors.get(sp, 0.0))
+        if rec.value < -floor:
+            dropped_neg += 1
+            continue
+        skey = _site_key_without_poc(rec.site_id)
+        grouped.setdefault((sp, skey, float(rec.time_utc)), []).append(rec)
+
+    merged: list[AQSRecord] = []
+    pocs_collapsed = 0
+    for (sp, skey, t_utc) in sorted(grouped.keys()):
+        grp = grouped[(sp, skey, t_utc)]
+        n_grp = len(grp)
+        if n_grp > 1:
+            pocs_collapsed += n_grp - 1
+        merged.append(
+            AQSRecord(
+                species=sp,
+                param_code=grp[0].param_code,
+                site_id=skey,
+                lat=float(np.mean([r.lat for r in grp])),
+                lon=float(np.mean([r.lon for r in grp])),
+                time_utc=t_utc,
+                value=float(np.mean([r.value for r in grp])),
+                units=grp[0].units,
+                n_pocs=sum(int(r.n_pocs) for r in grp),
+            )
+        )
+
+    stats = {
+        "input_records": len(records),
+        "dropped_below_neg_floor": dropped_neg,
+        "pocs_collapsed": pocs_collapsed,
+        "output_site_hours": len(merged),
+    }
+    return merged, stats
 
 
 def _parse_date_time(date_str: str, time_str: str) -> datetime:
@@ -420,7 +491,14 @@ def build_aqs_hourly_operators(
         else:
             sp_floor = None
 
-        sp_recs = [r for r in records if r.species == sp]
+        sp_recs_raw = [r for r in records if r.species == sp]
+        sp_floor_eff = (
+            float(sp_floor) if sp_floor is not None else float(DEFAULT_SURFACE_ABS_FLOOR[sp])
+        )
+        sp_recs, _ = filter_and_average_aqs_records(
+            sp_recs_raw,
+            abs_floor_by_species={sp: sp_floor_eff},
+        )
         per_hour_recs: list[list[AQSRecord]] = [[] for _ in range(n_hours)]
         if sp_recs:
             t_arr = np.asarray([r.time_utc for r in sp_recs], dtype=np.float64)
@@ -475,6 +553,7 @@ def build_aqs_hourly_operators(
             lon_acc = lons[acc]
             t_acc = np.asarray([h_recs[int(i)].time_utc for i in acc], dtype=np.float64)
             sid_acc = np.asarray([h_recs[int(i)].site_id for i in acc], dtype=str)
+            npoc_acc = np.asarray([h_recs[int(i)].n_pocs for i in acc], dtype=np.int32)
 
             # Layer 0 flat index into (nz, ny, nx) (also valid for 2D layer-0 pm25 (ny, nx))
             flat_idx = (pw.j_idx.astype(np.int32) * int(proj.nx) + pw.i_idx.astype(np.int32)).astype(
@@ -495,7 +574,7 @@ def build_aqs_hourly_operators(
                     "time_utc": t_acc,
                     "cell_j": pw.cell_j.astype(np.int32),
                     "cell_i": pw.cell_i.astype(np.int32),
-                    "n_pixels": np.ones((int(y_acc.size),), dtype=np.int32),
+                    "n_pixels": npoc_acc,
                     "site_id": sid_acc,
                     "product": prod_name,
                     "species_index": spc_idx,

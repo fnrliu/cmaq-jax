@@ -258,9 +258,27 @@ def test_5b_tropomi_netcdf_reader_qa_and_variables(tmp_path: Path) -> None:
     assert pix.n_total_raw == 6
     assert pix.n_qa_rejected == 2
     assert pix.y.size == 4
+    assert pix.precision_var == "PRODUCT/nitrogendioxide_tropospheric_column_precision"
+    np.testing.assert_allclose(pix.precision, 8.0e-6, rtol=1.0e-6)
     expected_h18 = datetime(2022, 7, 1, 18, 0, 0, tzinfo=timezone.utc).timestamp()
     np.testing.assert_allclose(pix.time_utc[0], expected_h18 + 900.0, atol=1.0e-3)
     np.testing.assert_allclose(pix.time_utc[-1], expected_h18 + 2700.0, atol=1.0e-3)
+
+    # When DETAILED_RESULTS/nitrogendioxide_tropospheric_column_precision_kernel is present, prefer it
+    with netCDF4.Dataset(str(nc_path), "a") as ds:
+        det = ds.groups["PRODUCT"].groups["SUPPORT_DATA"].createGroup("DETAILED_RESULTS")
+        det.createVariable(
+            "nitrogendioxide_tropospheric_column_precision_kernel",
+            "f4",
+            ("time", "scanline", "ground_pixel"),
+        )[0] = 5.5e-6
+
+    pix_kern = read_tropomi_no2_file(nc_path, qa_min=0.75)
+    assert (
+        pix_kern.precision_var
+        == "PRODUCT/SUPPORT_DATA/DETAILED_RESULTS/nitrogendioxide_tropospheric_column_precision_kernel"
+    )
+    np.testing.assert_allclose(pix_kern.precision, 5.5e-6, rtol=1.0e-6)
 
 
 def test_6_linearity_of_linear_point_and_aod_operators() -> None:
@@ -459,6 +477,35 @@ def test_8_aqs_time_matching_and_unit_conversion(tmp_path: Path) -> None:
     assert ops["surface_aqs_CO"][19]["y"].tolist() == [420.0]
     assert ops["surface_aqs_PM25"][19]["y"].tolist() == [9.3]
     assert ops["surface_aqs_O3"][18]["y"].size == 0
+
+    # Collocated POC averaging & dropping values strictly below -abs_floor
+    csv_poc = tmp_path / "hourly_aqs_poc.csv"
+    csv_poc.write_text(
+        "State Code,County Code,Site Num,Parameter Code,POC,Latitude,Longitude,Date GMT,Time GMT,Sample Measurement,Units of Measure\n"
+        # Two collocated PM2.5 POCs at same site-hour (10.0 and 14.0 -> avg 12.0), plus one invalid -1.5 (< -1.0 floor) dropped
+        f"13,121,0055,88101,1,{lat_c:.6f},{lon_c:.6f},2022-07-01,19:00,10.0,Micrograms/cubic meter (LC)\n"
+        f"13,121,0055,88101,2,{lat_c:.6f},{lon_c:.6f},2022-07-01,19:00,14.0,Micrograms/cubic meter (LC)\n"
+        f"13,121,0055,88101,3,{lat_c:.6f},{lon_c:.6f},2022-07-01,19:00,-1.5,Micrograms/cubic meter (LC)\n"
+        # Small negative within [-abs_floor, 0) for SO2 (abs_floor=0.5) is kept, while -0.8 is dropped
+        f"13,121,0055,42401,1,{lat_c:.6f},{lon_c:.6f},2022-07-01,19:00,-0.4,Parts per billion\n"
+        f"13,121,0055,42401,2,{lat_c:.6f},{lon_c:.6f},2022-07-01,19:00,-0.8,Parts per billion\n",
+        encoding="utf-8",
+    )
+    recs_poc, _ = read_aqs_csv_file(csv_poc, species=("PM25", "SO2"))
+    ops_poc = build_aqs_hourly_operators(
+        recs_poc,
+        proj=proj,
+        hour_start_epochs=hour_starts,
+        species_list=("PM25", "SO2"),
+        species_index_map={"SO2": 0},
+        horizontal="nearest",
+        boundary_cells=1,
+    )
+    assert ops_poc["surface_aqs_PM25"][19]["y"].tolist() == [12.0]
+    assert ops_poc["surface_aqs_PM25"][19]["n_pixels"].tolist() == [2]
+    assert ops_poc["surface_aqs_PM25"][19]["site_id"].tolist() == ["13-121-0055"]
+    np.testing.assert_allclose(ops_poc["surface_aqs_SO2"][19]["y"], [-0.4])
+    assert ops_poc["surface_aqs_SO2"][19]["n_pixels"].tolist() == [1]
 
 
 def test_obs_bundle_save_load_and_manifest_mismatch_rejection(tmp_path: Path) -> None:

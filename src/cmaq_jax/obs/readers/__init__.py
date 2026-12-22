@@ -8,6 +8,7 @@ from .aqs import (
     aqs_gmt_to_utc_epoch,
     aqs_local_to_utc_epoch,
     build_aqs_hourly_operators,
+    filter_and_average_aqs_records,
     map_utc_to_model_hour,
     read_aqs_csv_file,
     read_aqs_directory,
