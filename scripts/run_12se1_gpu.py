@@ -2692,13 +2692,14 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         assert obs_loader is not None
         from cmaq_jax.obs.cost import obs_hour_loss as _obs_hour_loss_fn
 
-        hour_loss_aux = [
-            (
-                jnp.asarray(hour_weights_np[off], dtype=jnp.float64),
-                obs_loader.load_hour_batches(args.start_hour + off),
+        def _load_hour_loss_aux(offset: int):
+            idx = int(offset)
+            return (
+                jnp.asarray(hour_weights_np[idx], dtype=jnp.float64),
+                obs_loader.load_hour_batches(args.start_hour + idx),
             )
-            for off in range(n_hours)
-        ]
+
+        hour_loss_aux: Any = _load_hour_loss_aux
     else:
         hour_loss_aux = [jnp.asarray(w, dtype=jnp.float64) for w in hour_weights_np]
     run_hours_np = np.arange(args.start_hour, args.start_hour + n_hours, dtype=np.int32)
@@ -3046,8 +3047,9 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             for offset in range(n_hours):
                 t_h0 = time.perf_counter()
                 ms, me = _load_met_pair(offset)
+                aux_h = hour_loss_aux(offset) if callable(hour_loss_aux) else hour_loss_aux[offset]
                 (st, v, r_diag_h), (st_dot, v_dot) = _ddm_hour(
-                    st, st_dot, u_one, hour_tangents_jnp[offset], ms, me, hour_loss_aux[offset]
+                    st, st_dot, u_one, hour_tangents_jnp[offset], ms, me, aux_h
                 )
                 jax.block_until_ready(v_dot)
                 if r_diag_h is not None:
@@ -3144,8 +3146,9 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             for offset in range(n_hours):
                 t_h0 = time.perf_counter()
                 ms, me = _load_met_pair(offset)
+                aux_h = hour_loss_aux(offset) if callable(hour_loss_aux) else hour_loss_aux[offset]
                 ((st, v, r_diag_h), (st_d1, v_d1)), ((st_d2,), (st_d12, v_d2)) = _hddm_hour(
-                    st, st_d1, st_d2, st_d12, u_one, hour_tangents_jnp[offset], ms, me, hour_loss_aux[offset]
+                    st, st_d1, st_d2, st_d12, u_one, hour_tangents_jnp[offset], ms, me, aux_h
                 )
                 jax.block_until_ready(v_d2)
                 if r_diag_h is not None:
