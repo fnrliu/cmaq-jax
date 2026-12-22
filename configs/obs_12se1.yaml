@@ -27,7 +27,7 @@ observations:
       subsample_n: 5                         # 5x5 lattice inside pixel quadrilateral
       superobs: true                         # cell-averaged super-observations per hour
       surface_handling: stretch              # stretch (align surface-to-surface) | clip
-      error: {rel_repr: 0.1}                 # sigma^2 = precision^2/n + (rel_repr * y)^2
+      error: {rel_repr: 0.1, abs_floor: 3.0e-6}  # sigma = max(abs_floor, sqrt(prec^2/n + (rel_repr*y)^2))
     - type: tropomi_hcho                     # P3: Sentinel-5P TROPOMI L2 HCHO NetCDF-4 orbits
       input_dir: ~/cmaq_obs/tropomi_hcho
       qa_min: 0.5                            # S5P HCHO PUM recommended threshold (qa_value >= 0.5)
@@ -35,11 +35,12 @@ observations:
       subsample_n: 5
       superobs: true
       surface_handling: stretch
-      error: {rel_repr: 0.1}
+      error: {rel_repr: 0.1, abs_floor: 2.0e-5}
     - type: cris_nh3                         # P4: NASA TROPESS CrIS L2 NH3 V1 (MUSES, log-space OE)
       input_dir: ~/cmaq_obs/cris_nh3
       qa_min: 0.1                            # minimum signal_dof (DOFS)
       daytime_only: true                     # SZA < 90 deg at sounding (default true for cris_nh3)
+      evaluate_only: true                    # included in diagnostics, excluded from J_obs (default true)
       horizontal: nearest                    # nearest | bilinear
       boundary_cells: 3
       error: {rel_repr: 0.1}                 # additive in ln(VMR): sqrt(w^T S_obs w + rel_repr^2)
@@ -49,7 +50,7 @@ observations:
       footprint: subsample
       subsample_n: 5
       superobs: true
-      error: {rel_repr: 0.1}
+      error: {rel_repr: 0.1, abs_floor: 0.03}
     # P6: TEMPO L2 NO2 / HCHO (2023+ campaigns only; uncomment for 2023+ bundles)
     # - type: tempo_no2
     #   input_dir: ~/cmaq_obs/tempo_no2
@@ -58,7 +59,7 @@ observations:
     #   subsample_n: 5
     #   superobs: true
     #   surface_handling: stretch
-    #   error: {rel_repr: 0.1}
+    #   error: {rel_repr: 0.1, abs_floor: 3.0e-6}
     # - type: tempo_hcho
     #   input_dir: ~/cmaq_obs/tempo_hcho
     #   qa_min: 0.75
@@ -66,5 +67,5 @@ observations:
     #   subsample_n: 5
     #   superobs: true
     #   surface_handling: stretch
-    #   error: {rel_repr: 0.1}
+    #   error: {rel_repr: 0.1, abs_floor: 2.0e-5}
   write_obs_equiv: true                      # forward mode: obs_equiv_hour_*.npz + obs_summary.json

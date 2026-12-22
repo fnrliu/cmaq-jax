@@ -69,7 +69,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from ..cost import compute_satellite_sigma
+from ..cost import DEFAULT_SATELLITE_ABS_FLOOR, compute_satellite_sigma
 from ..grid_map import LCCProjection, compute_footprint_weights, superob_linear_rows
 from ..vertical import (
     GRAV,
@@ -534,6 +534,7 @@ def build_tropomi_no2_hour_operator(
     superobs: bool = True,
     surface_handling: str = "stretch",
     rel_repr: float = 0.1,
+    abs_floor: float | None = None,
     weight: float = 1.0,
     product_name: str = "tropomi_no2",
 ) -> dict[str, Any]:
@@ -656,6 +657,11 @@ def build_tropomi_no2_hour_operator(
         coo_fi = np.zeros((0,), dtype=np.int32)
         coo_w = np.zeros((0,), dtype=np.float64)
 
+    floor = (
+        float(DEFAULT_SATELLITE_ABS_FLOOR["tropomi_no2"])
+        if abs_floor is None
+        else float(abs_floor)
+    )
     if superobs:
         so = superob_linear_rows(
             cell_j=fw.center_j,
@@ -670,6 +676,7 @@ def build_tropomi_no2_hour_operator(
             lon=lon_acc,
             time_utc=t_acc,
             rel_repr=rel_repr,
+            abs_floor=floor,
         )
         n_out = int(so["y"].size)
         return {
@@ -695,7 +702,7 @@ def build_tropomi_no2_hour_operator(
             "is_surface": False,
         }
 
-    sigma_pix = compute_satellite_sigma(y_acc, prec_acc, rel_repr=rel_repr)
+    sigma_pix = compute_satellite_sigma(y_acc, prec_acc, rel_repr=rel_repr, abs_floor=floor)
     return {
         "y": y_acc,
         "sigma": sigma_pix,
@@ -1115,6 +1122,7 @@ def build_tropomi_hcho_hour_operator(
     superobs: bool = True,
     surface_handling: str = "stretch",
     rel_repr: float = 0.1,
+    abs_floor: float | None = None,
     weight: float = 1.0,
     product_name: str = "tropomi_hcho",
 ) -> dict[str, Any]:
@@ -1240,6 +1248,11 @@ def build_tropomi_hcho_hour_operator(
         coo_fi = np.zeros((0,), dtype=np.int32)
         coo_w = np.zeros((0,), dtype=np.float64)
 
+    floor = (
+        float(DEFAULT_SATELLITE_ABS_FLOOR["tropomi_hcho"])
+        if abs_floor is None
+        else float(abs_floor)
+    )
     if superobs:
         so = superob_linear_rows(
             cell_j=fw.center_j,
@@ -1254,6 +1267,7 @@ def build_tropomi_hcho_hour_operator(
             lon=lon_acc,
             time_utc=t_acc,
             rel_repr=rel_repr,
+            abs_floor=floor,
         )
         n_out = int(so["y"].size)
         return {
@@ -1279,7 +1293,7 @@ def build_tropomi_hcho_hour_operator(
             "is_surface": False,
         }
 
-    sigma_pix = compute_satellite_sigma(y_acc, prec_acc, rel_repr=rel_repr)
+    sigma_pix = compute_satellite_sigma(y_acc, prec_acc, rel_repr=rel_repr, abs_floor=floor)
     return {
         "y": y_acc,
         "sigma": sigma_pix,

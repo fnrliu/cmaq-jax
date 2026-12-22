@@ -669,13 +669,14 @@ def superob_linear_rows(
     lon: np.ndarray | None = None,
     time_utc: np.ndarray | None = None,
     rel_repr: float = 0.1,
+    abs_floor: float = 0.0,
 ) -> dict[str, np.ndarray]:
     """Average accepted satellite pixels falling in the same grid cell ``(j, i)``.
 
     Because the observation operator is linear, each super-observation's sparse
     operator row is the exact equal-weight average of its constituent pixels'
     operator rows. Observation error follows §5.3:
-    ``sigma^2 = mean(precision_p^2) / n + (rel_repr * y_mean)^2``
+    ``sigma = max(abs_floor, sqrt(mean(precision_p^2) / n + (rel_repr * y_mean)^2))``
     so the random precision term averages down as ``1 / n`` while the
     representation error does not.
 
@@ -692,6 +693,7 @@ def superob_linear_rows(
         lon: Optional per-pixel longitudes ``(n_pix,)``.
         time_utc: Optional per-pixel UTC epoch seconds ``(n_pix,)``.
         rel_repr: Relative representation error fraction (default ``0.1``).
+        abs_floor: Minimum absolute error floor applied to ``sigma`` (default ``0.0``).
 
     Returns:
         Dictionary with keys ``y``, ``sigma``, ``precision``, ``row``, ``flat_idx``,
@@ -754,10 +756,13 @@ def superob_linear_rows(
 
     so_y = np.bincount(inv, weights=y_arr, minlength=n_so) / counts_f
     so_off = np.bincount(inv, weights=off_arr, minlength=n_so) / counts_f
+    floor = float(abs_floor)
+    if not np.isfinite(floor) or floor < 0.0:
+        raise ValueError(f"superob abs_floor must be finite and >= 0, got {abs_floor!r}.")
     # Random variance of mean of n independent pixels: (1 / n^2) * sum(prec_p^2)
     sum_prec2 = np.bincount(inv, weights=prec_arr * prec_arr, minlength=n_so)
     so_prec_eff = np.sqrt(sum_prec2 / (counts_f * counts_f))
-    so_sigma = np.sqrt(so_prec_eff * so_prec_eff + (float(rel_repr) * so_y) ** 2)
+    so_sigma = np.maximum(floor, np.sqrt(so_prec_eff * so_prec_eff + (float(rel_repr) * so_y) ** 2))
 
     so_lat = np.bincount(inv, weights=lat_arr, minlength=n_so) / counts_f
     so_lon = np.bincount(inv, weights=lon_arr, minlength=n_so) / counts_f

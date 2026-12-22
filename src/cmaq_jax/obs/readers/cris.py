@@ -475,7 +475,9 @@ def build_cris_nh3_hour_operator(
     horizontal: str = "nearest",
     boundary_cells: int = 3,
     rel_repr: float = 0.1,
+    abs_floor: float = 0.0,
     weight: float = 1.0,
+    evaluate_only: bool = True,
     cris_floor: float = DEFAULT_CRIS_FLOOR_VMR,
     product_name: str = "cris_nh3",
 ) -> dict[str, Any]:
@@ -515,6 +517,7 @@ def build_cris_nh3_hour_operator(
             "field_source": str(field_source),
             "operator_kind": "cris_log",
             "weight": float(weight),
+            "evaluate_only": bool(evaluate_only),
             "units": "ln(VMR)",
             "is_surface": False,
         }
@@ -557,6 +560,9 @@ def build_cris_nh3_hour_operator(
     k_offsets = np.arange(nz, dtype=np.int32) * (ny * nx)
     ppmv_to_vmr = 1.0e-6
     r_repr2 = float(rel_repr) ** 2
+    floor = float(abs_floor)
+    if not np.isfinite(floor) or floor < 0.0:
+        raise ValueError(f"CrIS abs_floor must be finite and >= 0, got {abs_floor!r}.")
 
     out_idx = 0
     for local_o in range(n_acc):
@@ -598,7 +604,7 @@ def build_cris_nh3_hour_operator(
             w_blocks.append(w_vals)
 
         y_list.append(y_o)
-        sig_list.append(float(np.sqrt(sig_prec_o * sig_prec_o + r_repr2)))
+        sig_list.append(max(floor, float(np.sqrt(sig_prec_o * sig_prec_o + r_repr2))))
         ln_xa_list.append(ln_xa_o)
         ak_list.append(ak_o)
         col_w_list.append(col_w_o)
@@ -640,6 +646,7 @@ def build_cris_nh3_hour_operator(
         "field_source": str(field_source),
         "operator_kind": "cris_log",
         "weight": float(weight),
+        "evaluate_only": bool(evaluate_only),
         "units": "ln(VMR)",
         "is_surface": False,
     }

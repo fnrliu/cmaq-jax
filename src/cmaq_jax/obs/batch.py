@@ -62,6 +62,7 @@ class ObsProductConfig:
     include_non_frm_pm25: bool = False
     drop_qualified: bool = False
     daytime_only: bool = False
+    evaluate_only: bool = False
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> ObsProductConfig:
@@ -85,6 +86,7 @@ class ObsProductConfig:
             "include_non_frm_pm25",
             "drop_qualified",
             "daytime_only",
+            "evaluate_only",
         }
         norm: dict[str, Any] = {}
         unknown: list[str] = []
@@ -178,6 +180,11 @@ class ObsProductConfig:
         if not isinstance(daytime_only, bool):
             raise ValueError(f"daytime_only must be a boolean, got {daytime_only!r}.")
 
+        default_eval_only = ptype == "cris_nh3"
+        evaluate_only = norm.get("evaluate_only", default_eval_only)
+        if not isinstance(evaluate_only, bool):
+            raise ValueError(f"evaluate_only must be a boolean, got {evaluate_only!r}.")
+
         return cls(
             type=ptype,
             input_dir=input_dir,
@@ -194,6 +201,7 @@ class ObsProductConfig:
             include_non_frm_pm25=inc_non_frm,
             drop_qualified=drop_q,
             daytime_only=daytime_only,
+            evaluate_only=evaluate_only,
         )
 
     def expanded_product_names(self) -> tuple[str, ...]:
@@ -288,6 +296,14 @@ class ObservationsConfig:
                 weights[nm] = float(p.weight)
         return weights
 
+    def product_evaluate_only_map(self) -> dict[str, bool]:
+        """Return ``product_name -> evaluate_only`` mapping for configured products."""
+        flags: dict[str, bool] = {}
+        for p in self.products:
+            for nm in p.expanded_product_names():
+                flags[nm] = bool(p.evaluate_only)
+        return flags
+
 
 class ObsBatch(eqx.Module):
     """Static-shaped per-product, per-hour observation operator batch (Equinox PyTree).
@@ -340,6 +356,7 @@ class ObsBatch(eqx.Module):
     weight: float = eqx.field(static=True, default=1.0)
     units: str = eqx.field(static=True, default="")
     cris_floor: float = eqx.field(static=True, default=1.0e-6)
+    evaluate_only: bool = eqx.field(static=True, default=False)
 
 
 @dataclass(frozen=True)
@@ -376,6 +393,7 @@ def pad_obs_batch(
     cris_ak: np.ndarray | None = None,
     cris_col_w: np.ndarray | None = None,
     cris_floor: float = 1.0e-6,
+    evaluate_only: bool = False,
     lat: np.ndarray | None = None,
     lon: np.ndarray | None = None,
     time_utc: np.ndarray | None = None,
@@ -539,6 +557,7 @@ def pad_obs_batch(
         weight=float(weight),
         units=str(units),
         cris_floor=float(cris_floor),
+        evaluate_only=bool(evaluate_only),
     )
     return batch, meta
 
@@ -568,6 +587,7 @@ def save_obs_hour_npz(
         "weight": np.asarray(float(batch.weight), dtype=np.float64),
         "units": np.asarray(str(batch.units)),
         "cris_floor": np.asarray(float(batch.cris_floor), dtype=np.float64),
+        "evaluate_only": np.asarray(bool(batch.evaluate_only), dtype=np.bool_),
         "obs_lat": np.asarray(meta.lat, dtype=np.float64),
         "obs_lon": np.asarray(meta.lon, dtype=np.float64),
         "obs_time_utc": np.asarray(meta.time_utc, dtype=np.float64),
@@ -594,6 +614,7 @@ def load_obs_hour_npz(
     path: str | Path,
     *,
     weight_override: float | None = None,
+    evaluate_only_override: bool | None = None,
     as_jax: bool = True,
 ) -> tuple[ObsBatch, ObsHourMeta]:
     """Load one padded ``(ObsBatch, ObsHourMeta)`` from ``hour_XXXX.npz``."""
@@ -602,6 +623,11 @@ def load_obs_hour_npz(
     i_dt = jnp.int32 if as_jax else np.int32
     b_dt = jnp.bool_ if as_jax else np.bool_
     with np.load(Path(path)) as d:
+        eval_only = (
+            bool(evaluate_only_override)
+            if evaluate_only_override is not None
+            else (bool(d["evaluate_only"].item()) if "evaluate_only" in d else False)
+        )
         batch = ObsBatch(
             y=conv(d["y"], dtype=f_dt),
             sigma=conv(d["sigma"], dtype=f_dt),
@@ -620,6 +646,7 @@ def load_obs_hour_npz(
             weight=float(weight_override) if weight_override is not None else float(d["weight"].item()),
             units=str(d["units"].item()) if "units" in d else "",
             cris_floor=float(d["cris_floor"].item()) if "cris_floor" in d else 1.0e-6,
+            evaluate_only=eval_only,
         )
         n_o = int(d["y"].shape[0])
         meta = ObsHourMeta(
@@ -725,12 +752,15 @@ def write_obs_bundle_manifest(
         n_nnz_max = int(p.get("n_nnz_max", 0))
         qa_rej = p.get("qa_rejection_fraction")
         qa_str = f", qa_rejected={100.0 * float(qa_rej):.1f}%" if qa_rej is not None else ""
+        eval_str = ", evaluate_only=True" if p.get("evaluate_only") else ""
+        floor_val = p.get("abs_floor")
+        floor_str = f", abs_floor={float(floor_val):g}" if floor_val is not None and float(floor_val) > 0.0 else ""
         prec_var = p.get("precision_var")
         prec_str = f"\n    precision_var={prec_var}" if prec_var else ""
         lines.append(
             f"  - {pname} (type={ptype}, units={p.get('units', '')}): "
             f"total={tot}, n_obs_max={n_obs_max}, n_nnz_max={n_nnz_max}, "
-            f"weight={p.get('weight', 1.0)}{qa_str}{prec_str}"
+            f"weight={p.get('weight', 1.0)}{eval_str}{floor_str}{qa_str}{prec_str}"
         )
         lines.append(f"    counts_per_hour={list(counts)}")
     lines.append("")
@@ -820,6 +850,7 @@ class ObsBundleLoader:
         model_bundle_dir: str | Path | None = None,
         products: Sequence[str] | None = None,
         product_weights: Mapping[str, float] | None = None,
+        product_evaluate_only: Mapping[str, bool] | None = None,
         expected_n_hours: int | None = None,
         expected_grid_shape: tuple[int, int, int] | None = None,
     ) -> None:
@@ -855,6 +886,11 @@ class ObsBundleLoader:
             if product_weights is not None
             else {}
         )
+        self.product_evaluate_only: dict[str, bool] = (
+            {str(k): bool(v) for k, v in product_evaluate_only.items()}
+            if product_evaluate_only is not None
+            else {}
+        )
         self.n_hours: int = int(self.metadata.get("n_hours", 0))
 
     @property
@@ -887,9 +923,11 @@ class ObsBundleLoader:
         metas: list[ObsHourMeta] = []
         for prod in self.products:
             w_ovr = self.product_weights.get(prod)
+            eval_ovr = self.product_evaluate_only.get(prod)
             b, m = load_obs_hour_npz(
                 self._hour_path(prod, hour_idx),
                 weight_override=w_ovr,
+                evaluate_only_override=eval_ovr,
                 as_jax=as_jax,
             )
             batches.append(b)

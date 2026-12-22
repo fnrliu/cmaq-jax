@@ -35,6 +35,32 @@ DEFAULT_SURFACE_ABS_FLOOR: dict[str, float] = {
     "PM25": 1.0,   # [ug m^-3]
 }
 
+# Default absolute error floors for satellite products (configurable via error.abs_floor)
+DEFAULT_SATELLITE_ABS_FLOOR: dict[str, float] = {
+    "aod": 0.03,            # [1]
+    "tropomi_hcho": 2.0e-5, # [mol m^-2]
+    "tempo_hcho": 2.0e-5,   # [mol m^-2]
+    "tropomi_no2": 3.0e-6,  # [mol m^-2]
+    "tempo_no2": 3.0e-6,    # [mol m^-2]
+}
+
+
+def resolve_satellite_abs_floor(
+    product_type: str,
+    error_cfg: dict[str, Any] | None = None,
+) -> float:
+    """Resolve configurable ``abs_floor`` for a satellite product type."""
+    ptype = str(product_type).strip().lower()
+    if error_cfg is not None and error_cfg.get("abs_floor") is not None:
+        floor = float(error_cfg["abs_floor"])
+    else:
+        floor = float(DEFAULT_SATELLITE_ABS_FLOOR.get(ptype, 0.0))
+    if not np.isfinite(floor) or floor < 0.0:
+        raise ValueError(
+            f"Satellite error abs_floor for {product_type!r} must be finite and >= 0, got {floor!r}."
+        )
+    return floor
+
 
 def compute_surface_sigma(
     y: np.ndarray | float,
@@ -64,11 +90,15 @@ def compute_satellite_sigma(
     precision: np.ndarray | float,
     *,
     rel_repr: float = 0.1,
+    abs_floor: float = 0.0,
 ) -> np.ndarray:
-    """Compute per-pixel satellite error ``sigma = sqrt(precision^2 + (rel_repr * y)^2)`` (§5.3)."""
+    """Compute per-pixel satellite error ``sigma = max(abs_floor, sqrt(precision^2 + (rel_repr * y)^2))`` (§5.3)."""
+    floor = float(abs_floor)
+    if not np.isfinite(floor) or floor < 0.0:
+        raise ValueError(f"Satellite error abs_floor must be finite and >= 0, got {abs_floor!r}.")
     y_arr = np.asarray(y, dtype=np.float64)
     p_arr = np.asarray(precision, dtype=np.float64)
-    return np.sqrt(p_arr * p_arr + (float(rel_repr) * y_arr) ** 2)
+    return np.maximum(floor, np.sqrt(p_arr * p_arr + (float(rel_repr) * y_arr) ** 2))
 
 
 def compute_superob_sigma(
@@ -76,23 +106,33 @@ def compute_superob_sigma(
     precisions: np.ndarray,
     *,
     rel_repr: float = 0.1,
+    abs_floor: float = 0.0,
 ) -> float:
-    """Compute super-observation error ``sqrt(mean(precision^2)/n + (rel_repr * y_mean)^2)`` (§5.3).
+    """Compute super-observation error ``max(abs_floor, sqrt(mean(precision^2)/n + (rel_repr * y_mean)^2))`` (§5.3).
 
     When all ``n`` pixels share the same ``precision``, reduces identically to
-    ``sqrt(precision^2 / n + (rel_repr * y_mean)^2)``: the random precision term
+    ``max(abs_floor, sqrt(precision^2 / n + (rel_repr * y_mean)^2))``: the random precision term
     averages down as ``1/n`` while the representation error does not.
     """
+    floor = float(abs_floor)
+    if not np.isfinite(floor) or floor < 0.0:
+        raise ValueError(f"Satellite error abs_floor must be finite and >= 0, got {abs_floor!r}.")
     p = np.asarray(precisions, dtype=np.float64).ravel()
     if p.size == 0:
         raise ValueError("precisions must be non-empty.")
     rand_var = float(np.sum(p * p)) / float(p.size * p.size)
     repr_var = (float(rel_repr) * float(y_mean)) ** 2
-    return float(np.sqrt(rand_var + repr_var))
+    return float(max(floor, float(np.sqrt(rand_var + repr_var))))
 
 
 def obs_batch_cost(h: jax.Array, batch: ObsBatch) -> jax.Array:
-    """Compute weighted observation cost ``0.5 * w * sum_i mask_i * ((h_i - y_i)/sigma_i)^2``."""
+    """Compute weighted observation cost ``0.5 * w * sum_i mask_i * ((h_i - y_i)/sigma_i)^2``.
+
+    Returns ``0.0`` immediately when ``batch.evaluate_only`` is ``True`` so
+    diagnostic-only products never contribute to ``J_obs`` or its gradients.
+    """
+    if bool(batch.evaluate_only):
+        return jnp.asarray(0.0, dtype=jnp.float64)
     h64 = jnp.asarray(h, dtype=jnp.float64)
     y = jax.lax.stop_gradient(jnp.asarray(batch.y, dtype=jnp.float64))
     sigma = jax.lax.stop_gradient(jnp.asarray(batch.sigma, dtype=jnp.float64))
@@ -114,6 +154,9 @@ def obs_hour_loss(
 ) -> jax.Array:
     """Per-hour scalar observation cost ``J_obs,h`` for ``run_hourly_adjoint`` / ``run_hourly_hvp``.
 
+    Products with ``batch.evaluate_only == True`` are skipped so they do not
+    enter ``J_obs`` or the reverse-mode differentiation graph.
+
     Args:
         out_h: :class:`~cmaq_jax.driver_3d.HourlyStepOutput` for hour ``h``.
         aux_h: Tuple/sequence of :class:`ObsBatch` objects for hour ``h`` (or a
@@ -127,6 +170,8 @@ def obs_hour_loss(
     batches: Sequence[ObsBatch] = (aux_h,) if isinstance(aux_h, ObsBatch) else aux_h
     total = jnp.asarray(0.0, dtype=jnp.float64)
     for batch in batches:
+        if bool(batch.evaluate_only):
+            continue
         h_val = apply_operator(out_h, batch, aero_table=aero_table)
         total = total + obs_batch_cost(h_val, batch)
     return total
@@ -308,6 +353,7 @@ class ObsEvalAccumulator:
             {
                 "units": str(batch.units),
                 "weight": float(batch.weight),
+                "evaluate_only": bool(batch.evaluate_only),
                 "is_surface": bool(meta.is_surface),
                 "y": [],
                 "h": [],
@@ -336,10 +382,14 @@ class ObsEvalAccumulator:
             h_all = np.concatenate(rec["h"]) if rec["h"] else np.zeros((0,), dtype=np.float64)
             s_all = np.concatenate(rec["sigma"]) if rec["sigma"] else np.zeros((0,), dtype=np.float64)
             w = float(rec["weight"])
-            metrics = compute_obs_metrics(y_all, h_all, sigma=s_all, weight=w)
+            eval_only = bool(rec.get("evaluate_only", False))
+            cost_w = 0.0 if eval_only else w
+            metrics = compute_obs_metrics(y_all, h_all, sigma=s_all, weight=cost_w)
             metrics["units"] = rec["units"]
             metrics["weight"] = w
-            total_cost += float(metrics["cost"] or 0.0)
+            metrics["evaluate_only"] = eval_only
+            if not eval_only:
+                total_cost += float(metrics["cost"] or 0.0)
 
             if rec["is_surface"]:
                 lat_all = np.concatenate(rec["lat"]) if rec["lat"] else np.zeros((0,), dtype=np.float64)
@@ -354,10 +404,10 @@ class ObsEvalAccumulator:
                 day_mask = np.isfinite(elev) & (elev > 0.0)
                 night_mask = np.isfinite(elev) & (elev <= 0.0)
                 metrics["day"] = compute_obs_metrics(
-                    y_all[day_mask], h_all[day_mask], sigma=s_all[day_mask], weight=w
+                    y_all[day_mask], h_all[day_mask], sigma=s_all[day_mask], weight=cost_w
                 )
                 metrics["night"] = compute_obs_metrics(
-                    y_all[night_mask], h_all[night_mask], sigma=s_all[night_mask], weight=w
+                    y_all[night_mask], h_all[night_mask], sigma=s_all[night_mask], weight=cost_w
                 )
             products_out[prod] = metrics
 

@@ -64,7 +64,7 @@ from typing import Any
 
 import numpy as np
 
-from ..cost import compute_satellite_sigma
+from ..cost import DEFAULT_SATELLITE_ABS_FLOOR, compute_satellite_sigma
 from ..grid_map import LCCProjection, compute_footprint_weights, superob_linear_rows
 from ..vertical import M_AIR_KG_MOL, build_pressure_overlap_matrix, tm5_pressure_edges
 from .tropomi import _parse_cf_ref_epoch
@@ -493,6 +493,7 @@ def build_tempo_hour_operator(
     superobs: bool = True,
     surface_handling: str = "stretch",
     rel_repr: float = 0.1,
+    abs_floor: float | None = None,
     weight: float = 1.0,
     product_name: str | None = None,
 ) -> dict[str, Any]:
@@ -616,6 +617,12 @@ def build_tempo_hour_operator(
         coo_fi = np.zeros((0,), dtype=np.int32)
         coo_w = np.zeros((0,), dtype=np.float64)
 
+    default_floor_key = f"tempo_{pixels.species.lower()}"
+    floor = (
+        float(DEFAULT_SATELLITE_ABS_FLOOR.get(default_floor_key, 0.0))
+        if abs_floor is None
+        else float(abs_floor)
+    )
     if superobs:
         so = superob_linear_rows(
             cell_j=fw.center_j,
@@ -630,6 +637,7 @@ def build_tempo_hour_operator(
             lon=lon_acc,
             time_utc=t_acc,
             rel_repr=rel_repr,
+            abs_floor=floor,
         )
         n_out = int(so["y"].size)
         return {
@@ -655,7 +663,7 @@ def build_tempo_hour_operator(
             "is_surface": False,
         }
 
-    sigma_pix = compute_satellite_sigma(y_acc, prec_acc, rel_repr=rel_repr)
+    sigma_pix = compute_satellite_sigma(y_acc, prec_acc, rel_repr=rel_repr, abs_floor=floor)
     return {
         "y": y_acc,
         "sigma": sigma_pix,
