@@ -41,7 +41,9 @@ Commits on `feat/obs-operator` (above spec commit `22342b6`):
 18. `2bee9f7` — `obs(tempo): add P6 TEMPO L2 NO2/HCHO scattering-weight reader and synthetic tests`
 19. `7b9d674` — `docs(obs): update obs_12se1.yaml, user/technical docs, and Phase 2 hand-back`
 20. `df93093` — `obs(cris): add SZA daytime_only filter, optional quality flag check, and sigma/ln(VMR) tests`
-21. *(following commits)* — switch `notebooks/cmaq_jax_l4_obs_check_colab.ipynb` to combined `obs_12se1_v3_all` with `return_aod_550: true`, and record combined bundle + CrIS day/night counts in `docs/dev/OBS_OPERATOR_HANDBACK.md`
+21. `bba3d2c` — `notebooks: switch Colab L4 obs check to obs_12se1_v3_all with return_aod_550`
+22. `773f45d` — `docs(obs): record CrIS daytime_only day/night counts and obs_12se1_v3_all bundle`
+23. *(following commits)* — add configurable satellite `abs_floor`, per-product `evaluate_only` (default `true` for `cris_nh3`), correct CrIS $\sigma$ / `observation_error` documentation, and rebuild `obs_12se1_v3_all`
 
 ### Running the Validation Tests
 
@@ -153,7 +155,14 @@ Commits on `feat/obs-operator` (above spec commit `22342b6`):
 
 **Model-comparison equation implemented (verified verbatim against `observation_ops/x_test:source` to `1.34e-6`):**
 - $\ln \hat{\mathbf{x}} = \ln \mathbf{x}_a + \mathbf{A}(\ln(\max(\mathbf{L} \mathbf{x}_{\text{model}}, \epsilon)) - \ln \mathbf{x}_a)$ in natural-log dry-air VMR (`[ln(VMR)]`, floor $\epsilon = 10^{-15}\;\text{mol/mol} = 10^{-6}\;\text{ppbV}$, using `NH3` from `nr_aconc` index `0` in `bundle_12se1_48h_v3`).
-- Reduced to a scalar natural-log RVMR using normalized positive AK row sums $w_i = \max(\sum_j A_{ij}, 0) / \sum_k \max(\sum_j A_{kj}, 0)$: $y = \sum_i w_i \ln x_i$, $h = \sum_i w_i (\ln \hat{\mathbf{x}})_i$, and $\sigma = \sqrt{\mathbf{w}^T \mathbf{S}_{\text{obs}} \mathbf{w} + r_{\text{repr}}^2}$ (additive $r_{\text{repr}} = 0.1$ in $\ln$ space).
+- Reduced to a scalar natural-log RVMR using normalized positive AK row sums $w_i = \max(\sum_j A_{ij}, 0) / \sum_k \max(\sum_j A_{kj}, 0)$:
+  $$y = \sum_i w_i \ln x_i, \qquad h = \sum_i w_i (\ln \hat{\mathbf{x}})_i, \qquad \sigma = \max\Bigl(\sigma_{\text{floor}},\;\sqrt{\mathbf{w}^T \mathbf{S}_{\text{obs}} \mathbf{w} + r_{\text{repr}}^2}\Bigr) \quad [\ln(\text{VMR})]$$
+  with default $\sigma_{\text{floor}} = 0$ and additive $r_{\text{repr}} = 0.1$ in $\ln(\text{VMR})$ space (not multiplied by $y$, since $\ln\text{VMR} \approx -20$ is shift-dependent and $\delta(\ln x) \approx \delta x / x$). Soundings with non-positive projected variance $\mathbf{w}^T \mathbf{S}_{\text{obs}} \mathbf{w} \le 0$ are dropped.
+
+**Real-file `observation_ops/observation_error` ($S_{\text{obs}}$) audit — large and negative variances:**
+- **Negative variances & non-PSD matrices:** Across all 6 July 2022 granules (`238,410` soundings globally), `observation_error` has `float32` asymmetry up to `1.65e-5` and **negative diagonal entries** on **`23,050 / 238,410` (`9.7%`)** soundings (down to **`-3.51e-2`** at upper-tropospheric / low-sensitivity levels). Inside the 12SE1 interior domain (`boundary_cells=3`), **`282 / 983` (`28.7%`)** of all soundings and **`139 / 226` (`61.5%`)** of the accepted 49-h daytime soundings have negative diagonal entries (down to `-5.37e-8` / `-3.62e-8`), and **`381 / 983` (`38.8%`)** of interior soundings (**`195 / 226` = `86.3%`** of accepted daytime soundings) have at least one negative eigenvalue `< -1e-7`. Projected $\mathbf{w}^T \mathbf{S}_{\text{obs}} \mathbf{w}$ remains positive on all 12SE1 soundings because $\mathbf{w}$ weights lower-tropospheric levels.
+- **Very large variances:** Linearized MUSES log-space `observation_error` grows rapidly at low NH3 VMR: diagonal entries reach **`1.18e6`** globally (**`1,484.4`** in 12SE1), and $\mathbf{w}^T \mathbf{S}_{\text{obs}} \mathbf{w}$ reaches **`6.34e5`** globally ($\sigma = 796$) and **`747.6`** in 12SE1. Across the `226` accepted 12SE1 daytime soundings, $\sigma$ spans **`0.62–27.34` `ln(VMR)`** (`p10 = 1.60`, `p25 = 2.42`, `median = 4.08`, `p75 = 8.01`, `p90 = 15.31`, `max = 27.34`; `95/226` have $\sigma > 5$ and `44/226` have $\sigma > 10$). Large variances persist even at higher DOFS: among `signal_dof >= 0.5` (`n = 188 / 226`), $\sigma$ still has median `3.53`, p90 `11.75`, and max `27.34` (e.g., `dof = 0.57` with $\mathbf{w}^T \mathbf{S}_{\text{obs}} \mathbf{w} = 404.8$, $\sigma = 20.1$).
+- **Default `evaluate_only: true`:** Because of these large and non-PSD `observation_error` variances, `cris_nh3` defaults to `evaluate_only: true` (included in forward `obs_equiv/` and `obs_summary.json` diagnostics, excluded from $J_{\text{obs}}$ and adjoint gradients).
 
 | NetCDF Path | Verified Shape & Dtype (JPSS1 2022-07-01) | Units | Verified Notes |
 |---|---|---|---|
@@ -163,7 +172,7 @@ Commits on `feat/obs-operator` (above spec commit `22342b6`):
 | `time` | `(38681,)` `float64` | `seconds since 1993-01-01` | TAI93; `TAI93_EPOCH + time - 10.0` matches `datetime_utc` to `0.0 s` |
 | `observation_ops/xa` | `(38681, 15)` `float32` | `1` (dry VMR) | A-priori dry-air VMR profile |
 | `observation_ops/averaging_kernel` | `(38681, 15, 15)` `float32` | `1` | Natural-log AK (`A @ delta_ln`, verified on `x_test`) |
-| `observation_ops/observation_error` | `(38681, 15, 15)` `float32` | `1` | Symmetric `ln(VMR)` observation error covariance $S_{\text{obs}}$ |
+| `observation_ops/observation_error` | `(38681, 15, 15)` `float32` | `1` | `ln(VMR)` observation error covariance $S_{\text{obs}}$ (not strictly PSD; negative diagonals/eigenvalues and large variances up to `1.18e6` globally / `1,484` in 12SE1 — see audit above) |
 | `observation_ops/signal_dof` | `(38681,)` `float32` | `1` | DOFS (`0..1.01`); filtered by `signal_dof >= qa_min` (default `0.1`) |
 
 ### P5: NASA VIIRS Deep Blue Level-2 550 nm AOD (`src/cmaq_jax/obs/readers/aod.py`) — **Real-File Verified**
@@ -235,14 +244,16 @@ Evidence from CMAQ v6.0 Fortran and `cmaq-jax` conversion code:
    `surface_aqs` expands into per-species products (`surface_aqs_O3`, `surface_aqs_NO2`, `surface_aqs_CO`, `surface_aqs_SO2`, `surface_aqs_PM25`) under `obs_bundle/<product>/hour_XXXX.npz`. Forward diagnostics are written to `<output_dir>/obs_equiv/<product>/obs_equiv_hour_XXXX.npz` (preventing filename collisions across products) and `<output_dir>/obs_summary.json`.
 7. **Minimum padded dimensions (`>= 1`) & `sigma` pad value `1.0` (§4.3):**
    Hours/products with zero observations still pad to `n_obs_max >= 1`, `n_nnz_max >= 1` with `mask=False`, `w=0`, `flat_idx=0`, `row=0`, `sigma=1.0`, plus double-`jnp.where` guards in `obs_batch_cost`, ensuring zero NaNs in forward and reverse passes.
-8. **Super-observation random precision variance (§5.3):**
-   Computes $\sigma^2 = (\sum_{p=1}^n \sigma_{\text{prec},p}^2) / n^2 + (r_{\text{repr}}\,\bar{y})^2$, generalizing `precision^2 / n + (rel_repr * y)^2` cleanly when pixels within a cell have differing retrieval precisions.
-9. **Layer-0 slice for surface `pm25` point operators (§4.4):**
+8. **Super-observation error & configurable satellite `abs_floor` (§5.3):**
+   Computes $\sigma = \max\bigl(\sigma_{\text{floor}},\; \sqrt{(\sum_{p=1}^n \sigma_{\text{prec},p}^2) / n^2 + (r_{\text{repr}}\,\bar{y})^2}\bigr)$ for super-observations (and $\max(\sigma_{\text{floor}}, \sqrt{\sigma_{\text{prec}}^2 + (r_{\text{repr}} y)^2})$ per pixel), preventing clean pixels / large-$n$ superobs from collapsing $\sigma \to 0$ and overweighting $J_{\text{obs}}$. Configurable via `error.abs_floor` with defaults: `0.03` for `aod`, `2e-5 mol m^-2` for `tropomi_hcho` / `tempo_hcho`, and `3e-6 mol m^-2` for `tropomi_no2` / `tempo_no2`.
+9. **Per-product `evaluate_only` flag:**
+   Any product can set `evaluate_only: true` (default `true` for `cris_nh3`, `false` for all others). `evaluate_only` products are still evaluated in forward diagnostics (`obs_equiv/` and `obs_summary.json` with `evaluate_only: true` and `cost: 0.0`), while `obs_batch_cost` and `obs_hour_loss` exclude them from $J_{\text{obs}}$ and adjoint gradients.
+10. **Layer-0 slice for surface `pm25` point operators (§4.4):**
    `extract_model_field` slices layer `0` of `aero_aconc` before calling `compute_pm25` when `operator_kind == "point"`, producing identical values while avoiding 35× redundant aerosol computations.
-10. **Phase 2 implementation notes (`P3`–`P6`):**
+11. **Phase 2 implementation notes (`P3`–`P6`):**
    - **TROPOMI HCHO (`tm5_midpoint_to_edges`):** Real S5P RPRO HCHO v02.04.01 stores `tm5_constant_a`/`b` as `(1, 34)` layer midpoints rather than `(34, 2)` edges; added additive `tm5_midpoint_to_edges` in `vertical.py` to recover the exact TM5 edges.
    - **VIIRS Deep Blue AOD (`swath_centers_to_corners` & `observations.return_aod_550`):** VIIRS `AERDB` granules do not store pixel corner arrays, so 4-corner quadrilaterals are synthesized from the 6 km `(Latitude, Longitude)` swath lattice. Added optional `observations.return_aod_550` (and automatic detection via `ObsBundleLoader.requires_aod_550`) plus optional `return_aod_550: bool | None = None` in `run_3d_hour` so `aod_550` is returned even when `phot_aero_optics: false` without altering `aconc` or photolysis.
-   - **NASA TROPESS CrIS NH3 V1 (scalar RVMR, `daytime_only`, & optional quality flag):** Reduced the 15-level `ln(VMR)` profile to a scalar natural-log RVMR weighted by normalized positive AK row sums, propagating the full `(15, 15)` `observation_error` covariance via $\sigma = \sqrt{\mathbf{w}^T S_{\text{obs}} \mathbf{w} + r_{\text{repr}}^2}$ (using additive $r_{\text{repr}}$ in natural-log space; both `y` and `sigma` are strictly in `ln(VMR)` units). Filtered by `daytime_only: true` (default, SZA $< 90^\circ$ at the sounding — matches TROPESS `geophysical/day_night_flag == 1` on `1,127 / 1,127` ROI soundings across all 6 files), `signal_dof >= qa_min` (default `0.1`), and an optional `quality == 1` flag check whenever a `quality`/`quality_flag`/`retrieval_quality` dataset is present (TROPESS Standard Product V1 files contain no quality dataset because they are pre-filtered to `quality == 1` at production time).
+   - **NASA TROPESS CrIS NH3 V1 (scalar RVMR, `daytime_only`, `evaluate_only`, & `S_obs` audit):** Reduced the 15-level `ln(VMR)` profile to a scalar natural-log RVMR weighted by normalized positive AK row sums, propagating the full `(15, 15)` `observation_error` covariance via $\sigma = \max(\sigma_{\text{floor}}, \sqrt{\mathbf{w}^T S_{\text{obs}} \mathbf{w} + r_{\text{repr}}^2})$ in `ln(VMR)` (default $\sigma_{\text{floor}} = 0$, additive $r_{\text{repr}} = 0.1$). Filtered by `daytime_only: true` (default, SZA $< 90^\circ$ — matches TROPESS `geophysical/day_night_flag == 1` on `1,127 / 1,127` ROI soundings across all 6 files), `signal_dof >= qa_min` (default `0.1`), and an optional `quality == 1` flag check whenever a quality dataset is present (TROPESS Standard Product V1 files omit it because they are pre-filtered to `quality == 1`). Defaults to `evaluate_only: true` because real TROPESS V1 `observation_error` matrices are non-PSD (negative diagonals on `61.5%` and negative eigenvalues on `86.3%` of accepted 12SE1 daytime soundings; negative diagonals down to `-3.51e-2` globally) and carry very large variances ($\sigma = 0.62$–$27.34$, median `4.08`, p90 `15.31` on 12SE1 daytime soundings).
    - **TEMPO NO2/HCHO (`tempo.py`):** Verified against synthetic NetCDF-4 files only (TEMPO starts in 2023).
 
 ---
@@ -267,10 +278,10 @@ Evidence from CMAQ v6.0 Fortran and `cmaq-jax` conversion code:
 | `surface_aqs_CO` | `ppbV` | 714 | 699 | `13–15` | 15 | 15 | AQS ppm -> ppbV |
 | `surface_aqs_SO2` | `ppbV` | 1,962 | 1,922 | `37–42` | 42 | 42 | nearest, `boundary_cells=3` |
 | `surface_aqs_PM25` | `µg m⁻³` | 3,731 | 3,657 | `68–78` | 78 | 78 | `88101` FRM/FEM only |
-| `tropomi_no2` | `mol m⁻²` | 7,342 | 7,342 | `h17=232, h18=3174, h42=3936` (0 elsewhere) | 3,936 | 575,047 | `qa_rej=58.6%` (`92,076 / 157,242`), `precision_kernel` |
-| `tropomi_hcho` **(P3)** | `mol m⁻²` | 8,152 | 8,152 | `h17=295, h18=3509, h42=4348` (0 elsewhere) | 4,348 | 700,033 | `qa_rej=48.0%` (`75,413 / 157,242`), `qa_min=0.5`, `(1-A)c_a` offset |
-| `aod` **(P5, VIIRS DB)** | `1` | 1,570 | 1,570 | `h17=167, h18=378, h19=135, h40=1, h41=275, h42=211, h43=403` | 403 | 1,338 | `qa_rej=93.8%` vs all ROI (`234,171 / 249,733`; `77.3%` vs `QA>=1`), 13 NOAA-20+SNPP granules |
-| `cris_nh3` **(P4, TROPESS)** | `ln(VMR)` | 226 | 226 | `h17=6, h18=94, h19=1, h41=21, h42=76, h43=28` (daytime only) | 94 | 2,524 | `daytime_only=true` (SZA `< 90°`), `qa_rej=65.9%` (`366 / 1,074` ROI across 6 granules: `670` day / `404` night; `226` day vs `43` night in 49-h window), `signal_dof>=0.1`, `nr_aconc[0]` (`NH3`) |
+| `tropomi_no2` | `mol m⁻²` | 7,342 | 7,342 | `h17=232, h18=3174, h42=3936` (0 elsewhere) | 3,936 | 575,047 | `qa_rej=58.6%` (`92,076 / 157,242`), `precision_kernel`, `abs_floor=3e-6` (`2/7,342` floored) |
+| `tropomi_hcho` **(P3)** | `mol m⁻²` | 8,152 | 8,152 | `h17=295, h18=3509, h42=4348` (0 elsewhere) | 4,348 | 700,033 | `qa_rej=48.0%` (`75,413 / 157,242`), `qa_min=0.5`, `(1-A)c_a` offset, `abs_floor=2e-5` (`189/8,152` = `2.3%` floored) |
+| `aod` **(P5, VIIRS DB)** | `1` | 1,570 | 1,570 | `h17=167, h18=378, h19=135, h40=1, h41=275, h42=211, h43=403` | 403 | 1,338 | `qa_rej=93.8%` vs all ROI (`234,171 / 249,733`; `77.3%` vs `QA>=1`), 13 NOAA-20+SNPP granules, `abs_floor=0.03` (`364/1,570` = `23.2%` floored) |
+| `cris_nh3` **(P4, TROPESS)** | `ln(VMR)` | 226 | 226 | `h17=6, h18=94, h19=1, h41=21, h42=76, h43=28` (daytime only) | 94 | 2,524 | `evaluate_only=true`, `daytime_only=true` (SZA `< 90°`), `qa_rej=65.9%` (`366 / 1,074` ROI across 6 granules: `670` day / `404` night; `226` day vs `43` night in 49-h window), `signal_dof>=0.1`, `nr_aconc[0]` (`NH3`), $\sigma \in [0.62, 27.34]$ (med `4.08`) |
 
 ### 4.2 Offline Surface Model Equivalents from `outputs_v4cmp/surface_v3bundle.npz` (Hours `0..47`, CPU)
 
@@ -301,5 +312,5 @@ Diurnal O3 alignment check: both AQS obs and CMAQ-JAX reach their morning minimu
 1. **Colab 48-h forward check bundle (`obs_12se1_v3_all`):** Combined Phase 1+2 bundle is synced to Drive `cmaq_jax/obs_12se1_v3_all` and wired into `notebooks/cmaq_jax_l4_obs_check_colab.ipynb` with `return_aod_550: true` (ready to run after pushing `feat/obs-operator`).
 2. **AQS PM2.5 parameter codes:** Default uses regulatory FRM/FEM hourly `88101` only (`include_non_frm_pm25: false`). Should non-FRM continuous hourly monitors (`88502`) stay opt-in?
 3. **TROPOMI NO2 / HCHO surface-pressure handling:** Is `surface_handling: stretch` (default) preferred over `clip` for future assimilation runs?
-4. **CrIS NH3 `signal_dof` threshold (`qa_min`):** Currently defaults to `0.1` (`269` soundings across 12SE1; `mean_sigma ≈ 2–8` in `ln(VMR)` on low-DOF soundings). Would you prefer a tighter default such as `0.5` (which retains stronger thermal-contrast soundings with lower log-space error) or keep `0.1`?
+4. **CrIS NH3 assimilation readiness (`evaluate_only` & `observation_error`):** `cris_nh3` now defaults to `evaluate_only: true` (and `daytime_only: true`, `226` soundings on 12SE1) because TROPESS V1 `observation_error` has non-PSD entries (`61.5%` negative diagonals, `86.3%` negative eigenvalues on accepted 12SE1 soundings) and very large variances ($\sigma \in [0.62, 27.34]$, median `4.08`, p90 `15.31`, even for `signal_dof >= 0.5`). Before setting `evaluate_only: false` for NH3 emission inversions, we should choose a vetted error cap/model or alternate CrIS NH3 error treatment.
 5. **TEMPO L2 real-file verification:** When you pick a 2023+ TEMPO case, we should open one real `TEMPO_NO2_L2` and `TEMPO_HCHO_L2` granule to verify `Eta_A`/`Eta_B`, `main_data_quality_flag`, and `tropopause_pressure` per Ground Rule 9.

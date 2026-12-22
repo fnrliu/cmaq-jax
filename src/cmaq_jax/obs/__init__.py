@@ -16,6 +16,7 @@ from .batch import (
     validate_obs_bundle_compatibility,
 )
 from .cost import (
+    DEFAULT_SATELLITE_ABS_FLOOR,
     DEFAULT_SURFACE_ABS_FLOOR,
     ObsEvalAccumulator,
     compute_obs_equivalents,
@@ -25,6 +26,7 @@ from .cost import (
     make_obs_hour_loss,
     obs_batch_cost,
     obs_hour_loss,
+    resolve_satellite_abs_floor,
     save_obs_equiv_hour,
 )
 from .grid_map import (
@@ -59,6 +61,7 @@ from .vertical import (
 )
 
 __all__ = [
+    "DEFAULT_SATELLITE_ABS_FLOOR",
     "DEFAULT_SURFACE_ABS_FLOOR",
     "FootprintWeights",
     "GRAV",
@@ -93,6 +96,7 @@ __all__ = [
     "obs_hour_loss",
     "pad_obs_batch",
     "partial_column_mol_m2",
+    "resolve_satellite_abs_floor",
     "save_obs_equiv_hour",
     "superob_linear_rows",
     "tm5_midpoint_to_edges",

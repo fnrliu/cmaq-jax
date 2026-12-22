@@ -57,7 +57,7 @@ from typing import Any
 
 import numpy as np
 
-from ..cost import compute_satellite_sigma
+from ..cost import DEFAULT_SATELLITE_ABS_FLOOR, compute_satellite_sigma
 from ..grid_map import LCCProjection, compute_footprint_weights, superob_linear_rows
 
 # TAI93 epoch (1993-01-01 00:00:00) and leap seconds elapsed between 1993-01-01
@@ -417,6 +417,7 @@ def build_aod_hour_operator(
     boundary_cells: int = 3,
     superobs: bool = True,
     rel_repr: float = 0.1,
+    abs_floor: float | None = None,
     weight: float = 1.0,
     product_name: str = "aod",
 ) -> dict[str, Any]:
@@ -482,6 +483,11 @@ def build_aod_hour_operator(
     coo_fi = (fw.j_idx.astype(np.int32) * nx + fw.i_idx.astype(np.int32)).astype(np.int32)
     coo_w = fw.frac.astype(np.float64)
 
+    floor = (
+        float(DEFAULT_SATELLITE_ABS_FLOOR["aod"])
+        if abs_floor is None
+        else float(abs_floor)
+    )
     if superobs:
         so = superob_linear_rows(
             cell_j=fw.center_j,
@@ -496,6 +502,7 @@ def build_aod_hour_operator(
             lon=lon_acc,
             time_utc=t_acc,
             rel_repr=rel_repr,
+            abs_floor=floor,
         )
         n_out = int(so["y"].size)
         return {
@@ -521,7 +528,7 @@ def build_aod_hour_operator(
             "is_surface": False,
         }
 
-    sigma_pix = compute_satellite_sigma(y_acc, prec_acc, rel_repr=rel_repr)
+    sigma_pix = compute_satellite_sigma(y_acc, prec_acc, rel_repr=rel_repr, abs_floor=floor)
     return {
         "y": y_acc,
         "sigma": sigma_pix,

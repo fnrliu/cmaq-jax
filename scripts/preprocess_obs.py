@@ -43,6 +43,7 @@ from cmaq_jax.obs.batch import (
     save_obs_hour_npz,
     write_obs_bundle_manifest,
 )
+from cmaq_jax.obs.cost import resolve_satellite_abs_floor
 from cmaq_jax.obs.grid_map import LCCProjection
 from cmaq_jax.obs.readers.aod import (
     VIIRSAODPixels,
@@ -287,6 +288,7 @@ def _save_padded_product_hours(
     hourly_ops: Sequence[Mapping[str, Any]],
     *,
     product_type: str,
+    evaluate_only: bool = False,
     qa_rejection_fraction: float | None = None,
     extra_meta: Mapping[str, Any] | None = None,
     compress: bool = False,
@@ -301,6 +303,7 @@ def _save_padded_product_hours(
     prod_name = str(hourly_ops[0]["product"])
     units = str(hourly_ops[0]["units"])
     weight = float(hourly_ops[0]["weight"])
+    eval_only = bool(evaluate_only)
 
     prod_dir = obs_bundle_dir / prod_name
     prod_dir.mkdir(parents=True, exist_ok=True)
@@ -324,6 +327,7 @@ def _save_padded_product_hours(
             cris_ak=op.get("cris_ak"),
             cris_col_w=op.get("cris_col_w"),
             cris_floor=float(op.get("cris_floor", 1.0e-6)),
+            evaluate_only=eval_only,
             lat=op.get("lat"),
             lon=op.get("lon"),
             time_utc=op.get("time_utc"),
@@ -341,6 +345,7 @@ def _save_padded_product_hours(
         "type": product_type,
         "units": units,
         "weight": weight,
+        "evaluate_only": eval_only,
         "counts_per_hour": counts,
         "total_obs": int(sum(counts)),
         "n_obs_max": n_obs_max,
@@ -440,6 +445,7 @@ def preprocess_observations(
                     obs_dir,
                     h_ops,
                     product_type="surface_aqs",
+                    evaluate_only=prod.evaluate_only,
                     extra_meta={
                         "horizontal": prod.horizontal,
                         "boundary_cells": prod.boundary_cells,
@@ -455,6 +461,7 @@ def preprocess_observations(
                 raise ValueError("Model bundle species_names lacks 'NO2' required for tropomi_no2.")
             no2_idx = int(species_index_map["NO2"])
             rel_repr = float(prod.error.get("rel_repr", 0.1))
+            abs_floor = resolve_satellite_abs_floor("tropomi_no2", prod.error)
 
             pixels = read_tropomi_no2_directory(
                 prod.input_dir,
@@ -544,6 +551,7 @@ def preprocess_observations(
                     superobs=prod.superobs,
                     surface_handling=prod.surface_handling,
                     rel_repr=rel_repr,
+                    abs_floor=abs_floor,
                     weight=prod.weight,
                 )
                 hourly_ops.append(op_h)
@@ -552,9 +560,11 @@ def preprocess_observations(
                 obs_dir,
                 hourly_ops,
                 product_type="tropomi_no2",
+                evaluate_only=prod.evaluate_only,
                 qa_rejection_fraction=qa_rej_frac,
                 extra_meta={
                     "qa_min": prod.qa_min,
+                    "abs_floor": abs_floor,
                     "precision_var": pixels.precision_var,
                     "footprint": prod.footprint,
                     "subsample_n": prod.subsample_n,
@@ -572,6 +582,7 @@ def preprocess_observations(
 
         elif prod.type == "aod":
             rel_repr = float(prod.error.get("rel_repr", 0.1))
+            abs_floor = resolve_satellite_abs_floor("aod", prod.error)
             pixels_aod = read_viirs_aod_directory(
                 prod.input_dir,
                 qa_min=prod.qa_min,
@@ -599,6 +610,7 @@ def preprocess_observations(
                     boundary_cells=prod.boundary_cells,
                     superobs=prod.superobs,
                     rel_repr=rel_repr,
+                    abs_floor=abs_floor,
                     weight=prod.weight,
                 )
                 hourly_ops.append(op_h)
@@ -607,9 +619,11 @@ def preprocess_observations(
                 obs_dir,
                 hourly_ops,
                 product_type="aod",
+                evaluate_only=prod.evaluate_only,
                 qa_rejection_fraction=qa_rej_frac,
                 extra_meta={
                     "qa_min": prod.qa_min,
+                    "abs_floor": abs_floor,
                     "aod_var": pixels_aod.aod_var,
                     "precision_var": pixels_aod.precision_var,
                     "footprint": prod.footprint,
@@ -635,6 +649,7 @@ def preprocess_observations(
                     "Model bundle lacks 'NH3' in both species_names and nr_names required for cris_nh3."
                 )
             rel_repr = float(prod.error.get("rel_repr", 0.1))
+            abs_floor = resolve_satellite_abs_floor("cris_nh3", prod.error)
 
             soundings = read_cris_nh3_directory(
                 prod.input_dir,
@@ -710,7 +725,9 @@ def preprocess_observations(
                     horizontal=prod.horizontal,
                     boundary_cells=prod.boundary_cells,
                     rel_repr=rel_repr,
+                    abs_floor=abs_floor,
                     weight=prod.weight,
+                    evaluate_only=prod.evaluate_only,
                 )
                 hourly_ops.append(op_h)
 
@@ -718,9 +735,11 @@ def preprocess_observations(
                 obs_dir,
                 hourly_ops,
                 product_type="cris_nh3",
+                evaluate_only=prod.evaluate_only,
                 qa_rejection_fraction=qa_rej_frac,
                 extra_meta={
                     "qa_min_signal_dof": prod.qa_min,
+                    "abs_floor": abs_floor,
                     "daytime_only": prod.daytime_only,
                     "quality_var": soundings.quality_var,
                     "field_source": nh3_src,
@@ -748,6 +767,7 @@ def preprocess_observations(
                 )
             sp_idx = int(species_index_map[cmaq_sp])
             rel_repr = float(prod.error.get("rel_repr", 0.1))
+            abs_floor = resolve_satellite_abs_floor(prod.type, prod.error)
 
             pixels_tempo = read_tempo_directory(
                 prod.input_dir,
@@ -836,6 +856,7 @@ def preprocess_observations(
                     superobs=prod.superobs,
                     surface_handling=prod.surface_handling,
                     rel_repr=rel_repr,
+                    abs_floor=abs_floor,
                     weight=prod.weight,
                     product_name=prod.type,
                 )
@@ -845,9 +866,11 @@ def preprocess_observations(
                 obs_dir,
                 hourly_ops,
                 product_type=prod.type,
+                evaluate_only=prod.evaluate_only,
                 qa_rejection_fraction=qa_rej_frac,
                 extra_meta={
                     "qa_min": prod.qa_min,
+                    "abs_floor": abs_floor,
                     "column_var": pixels_tempo.column_var,
                     "uncertainty_var": pixels_tempo.uncertainty_var,
                     "footprint": prod.footprint,
@@ -869,6 +892,7 @@ def preprocess_observations(
                 raise ValueError("Model bundle species_names lacks 'FORM' required for tropomi_hcho.")
             form_idx = int(species_index_map["FORM"])
             rel_repr = float(prod.error.get("rel_repr", 0.1))
+            abs_floor = resolve_satellite_abs_floor("tropomi_hcho", prod.error)
 
             pixels_hcho = read_tropomi_hcho_directory(
                 prod.input_dir,
@@ -956,6 +980,7 @@ def preprocess_observations(
                     superobs=prod.superobs,
                     surface_handling=prod.surface_handling,
                     rel_repr=rel_repr,
+                    abs_floor=abs_floor,
                     weight=prod.weight,
                 )
                 hourly_ops.append(op_h)
@@ -964,9 +989,11 @@ def preprocess_observations(
                 obs_dir,
                 hourly_ops,
                 product_type="tropomi_hcho",
+                evaluate_only=prod.evaluate_only,
                 qa_rejection_fraction=qa_rej_frac,
                 extra_meta={
                     "qa_min": prod.qa_min,
+                    "abs_floor": abs_floor,
                     "precision_var": pixels_hcho.precision_var,
                     "footprint": prod.footprint,
                     "subsample_n": prod.subsample_n,
@@ -1044,9 +1071,10 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, Any]:
             if p.get("qa_rejection_fraction") is not None
             else ""
         )
+        ev_s = " | evaluate_only" if p.get("evaluate_only") else ""
         print(
             f"  - {p['product']:18s} | total={p['total_obs']:6d} | "
-            f"n_obs_max={p['n_obs_max']:4d} | n_nnz_max={p['n_nnz_max']:6d}{qa_s}",
+            f"n_obs_max={p['n_obs_max']:4d} | n_nnz_max={p['n_nnz_max']:6d}{qa_s}{ev_s}",
             flush=True,
         )
     print(f"Manifest     : {summary['manifest_path']}", flush=True)

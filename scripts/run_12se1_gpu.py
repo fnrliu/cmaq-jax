@@ -1822,6 +1822,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             model_bundle_dir=args.bundle_dir,
             products=obs_cfg.resolved_product_names(),
             product_weights=obs_cfg.product_weight_map(),
+            product_evaluate_only=obs_cfg.product_evaluate_only_map(),
             expected_grid_shape=(nz, ny, nx),
         )
         if bool(getattr(obs_cfg, "return_aod_550", False)) or obs_loader.requires_aod_550:

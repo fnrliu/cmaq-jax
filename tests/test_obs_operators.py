@@ -1947,3 +1947,503 @@ def test_p4_cris_sigma_formula_ln_vmr_daytime_only_and_quality_flag(tmp_path: Pa
         }
     )
     assert cfg_false.products[0].daytime_only is False
+
+
+def test_satellite_abs_floor_defaults_and_overrides() -> None:
+    """Verify configurable satellite abs_floor (AOD=0.03, HCHO=2e-5, NO2=3e-6) on pixel & superob sigma."""
+    from cmaq_jax.obs.cost import (
+        DEFAULT_SATELLITE_ABS_FLOOR,
+        compute_satellite_sigma,
+        compute_superob_sigma,
+        resolve_satellite_abs_floor,
+    )
+    from cmaq_jax.obs.grid_map import superob_linear_rows
+    from cmaq_jax.obs.readers.aod import VIIRSAODPixels, build_aod_hour_operator
+    from cmaq_jax.obs.readers.tempo import TEMPOPixels, build_tempo_hour_operator
+    from cmaq_jax.obs.readers.tropomi import (
+        TROPOMIHCHOPixels,
+        TROPOMINO2Pixels,
+        build_tropomi_hcho_hour_operator,
+        build_tropomi_no2_hour_operator,
+    )
+
+    assert DEFAULT_SATELLITE_ABS_FLOOR["aod"] == pytest.approx(0.03)
+    assert DEFAULT_SATELLITE_ABS_FLOOR["tropomi_hcho"] == pytest.approx(2.0e-5)
+    assert DEFAULT_SATELLITE_ABS_FLOOR["tempo_hcho"] == pytest.approx(2.0e-5)
+    assert DEFAULT_SATELLITE_ABS_FLOOR["tropomi_no2"] == pytest.approx(3.0e-6)
+    assert DEFAULT_SATELLITE_ABS_FLOOR["tempo_no2"] == pytest.approx(3.0e-6)
+
+    # Resolver defaults and explicit overrides
+    assert resolve_satellite_abs_floor("aod") == pytest.approx(0.03)
+    assert resolve_satellite_abs_floor("aod", {"abs_floor": 0.05}) == pytest.approx(0.05)
+    assert resolve_satellite_abs_floor("tropomi_hcho") == pytest.approx(2.0e-5)
+    assert resolve_satellite_abs_floor("tropomi_no2") == pytest.approx(3.0e-6)
+    assert resolve_satellite_abs_floor("tropomi_no2", {"abs_floor": 0.0}) == 0.0
+
+    # Direct helper checks (floor binds when sqrt(...) < abs_floor, inactive otherwise)
+    s_pix = compute_satellite_sigma(
+        np.array([0.05, 0.50]), np.array([0.005, 0.05]), rel_repr=0.1, abs_floor=0.03
+    )
+    np.testing.assert_allclose(s_pix, [0.03, np.sqrt(0.05**2 + 0.05**2)], rtol=1.0e-12)
+
+    s_so = compute_superob_sigma(0.05, np.array([0.01, 0.01, 0.01, 0.01]), rel_repr=0.1, abs_floor=0.03)
+    assert s_so == pytest.approx(0.03)
+
+    # superob_linear_rows applies abs_floor
+    so_out = superob_linear_rows(
+        cell_j=np.array([2, 2], dtype=np.int32),
+        cell_i=np.array([3, 3], dtype=np.int32),
+        y=np.array([0.02, 0.02]),
+        precision=np.array([0.005, 0.005]),
+        row=np.array([0, 1], dtype=np.int32),
+        flat_idx=np.array([10, 10], dtype=np.int32),
+        w=np.array([1.0, 1.0]),
+        rel_repr=0.1,
+        abs_floor=0.03,
+    )
+    assert so_out["sigma"][0] == pytest.approx(0.03)
+
+    # Verify default floors and custom overrides in every satellite hour operator builder
+    proj = _small_proj(ny=8, nx=8)
+    lat_c, lon_c = proj.xy_to_latlon(proj.xorig + 4.5 * proj.xcell, proj.yorig + 4.5 * proj.ycell)
+    xc = proj.xorig + np.array([4.2, 4.8, 4.8, 4.2], dtype=np.float64) * proj.xcell
+    yc = proj.yorig + np.array([4.2, 4.2, 4.8, 4.8], dtype=np.float64) * proj.ycell
+    lat_box, lon_box = proj.xy_to_latlon(xc, yc)
+    nz, ny, nx = 4, 8, 8
+    air_mass = np.full((nz, ny, nx), 2500.0, dtype=np.float64)
+    p_edges = np.broadcast_to(
+        np.array([101_325.0, 80_000.0, 50_000.0, 20_000.0, 5_000.0])[:, None, None],
+        (nz + 1, ny, nx),
+    ).copy()
+    tm5_a = np.array([[0.0, 0.0], [0.0, 5000.0]], dtype=np.float64)
+    tm5_b = np.array([[1.0, 0.5], [0.5, 0.0]], dtype=np.float64)
+
+    # AOD: tiny precision -> default 0.03 floor binds; custom 0.06 override binds
+    aod_pix = VIIRSAODPixels(
+        y=np.array([0.05]),
+        precision=np.array([0.004]),
+        qa_flag=np.array([3], dtype=np.int32),
+        lat=np.array([lat_c]),
+        lon=np.array([lon_c]),
+        lat_corners=lat_box[None, :],
+        lon_corners=lon_box[None, :],
+        time_utc=np.array([1_656_698_400.0]),
+    )
+    for superobs in (True, False):
+        op_def = build_aod_hour_operator(aod_pix, proj=proj, boundary_cells=1, superobs=superobs, rel_repr=0.1)
+        assert op_def["sigma"][0] == pytest.approx(0.03)
+        op_ovr = build_aod_hour_operator(
+            aod_pix, proj=proj, boundary_cells=1, superobs=superobs, rel_repr=0.1, abs_floor=0.06
+        )
+        assert op_ovr["sigma"][0] == pytest.approx(0.06)
+
+    # TROPOMI NO2: default 3e-6 floor binds; custom 8e-6 override binds
+    no2_pix = TROPOMINO2Pixels(
+        y=np.array([5.0e-6]),
+        precision=np.array([1.0e-6]),
+        ak_total=np.array([[1.0, 1.0]]),
+        amf_trop=np.array([1.0]),
+        amf_total=np.array([1.0]),
+        tropopause_idx=np.array([1], dtype=np.int32),
+        tm5_a=tm5_a,
+        tm5_b=tm5_b,
+        surface_pressure=np.array([101_325.0]),
+        qa_value=np.array([1.0]),
+        lat=np.array([lat_c]),
+        lon=np.array([lon_c]),
+        lat_corners=lat_box[None, :],
+        lon_corners=lon_box[None, :],
+        time_utc=np.array([1_656_698_400.0]),
+    )
+    for superobs in (True, False):
+        op_no2 = build_tropomi_no2_hour_operator(
+            no2_pix, proj=proj, air_mass_3d=air_mass, p_edges_3d=p_edges,
+            no2_species_idx=0, boundary_cells=1, superobs=superobs, rel_repr=0.1,
+        )
+        assert op_no2["sigma"][0] == pytest.approx(3.0e-6)
+        op_no2_ovr = build_tropomi_no2_hour_operator(
+            no2_pix, proj=proj, air_mass_3d=air_mass, p_edges_3d=p_edges,
+            no2_species_idx=0, boundary_cells=1, superobs=superobs, rel_repr=0.1, abs_floor=8.0e-6,
+        )
+        assert op_no2_ovr["sigma"][0] == pytest.approx(8.0e-6)
+
+    # TROPOMI HCHO: default 2e-5 floor binds; custom 5e-5 override binds
+    hcho_pix = TROPOMIHCHOPixels(
+        y=np.array([3.0e-5]),
+        precision=np.array([5.0e-6]),
+        ak=np.array([[1.0, 1.0]]),
+        apriori_vmr=np.array([[1.0e-9, 5.0e-10]]),
+        tropopause_idx=np.array([1], dtype=np.int32),
+        tm5_a=tm5_a,
+        tm5_b=tm5_b,
+        surface_pressure=np.array([101_325.0]),
+        qa_value=np.array([1.0]),
+        lat=np.array([lat_c]),
+        lon=np.array([lon_c]),
+        lat_corners=lat_box[None, :],
+        lon_corners=lon_box[None, :],
+        time_utc=np.array([1_656_698_400.0]),
+    )
+    for superobs in (True, False):
+        op_hcho = build_tropomi_hcho_hour_operator(
+            hcho_pix, proj=proj, air_mass_3d=air_mass, p_edges_3d=p_edges,
+            form_species_idx=0, boundary_cells=1, superobs=superobs, rel_repr=0.1,
+        )
+        assert op_hcho["sigma"][0] == pytest.approx(2.0e-5)
+        op_hcho_ovr = build_tropomi_hcho_hour_operator(
+            hcho_pix, proj=proj, air_mass_3d=air_mass, p_edges_3d=p_edges,
+            form_species_idx=0, boundary_cells=1, superobs=superobs, rel_repr=0.1, abs_floor=5.0e-5,
+        )
+        assert op_hcho_ovr["sigma"][0] == pytest.approx(5.0e-5)
+
+    # TEMPO NO2 & HCHO defaults (3e-6 and 2e-5)
+    for sp, exp_fl in (("NO2", 3.0e-6), ("HCHO", 2.0e-5)):
+        tpix = TEMPOPixels(
+            species=sp,
+            y=np.array([1.0e-6]),
+            precision=np.array([1.0e-7]),
+            scattering_weights=np.array([[1.0, 1.0]]),
+            amf=np.array([1.0]),
+            eta_a_pa=np.array([0.0, 0.0, 5000.0]),
+            eta_b=np.array([1.0, 0.5, 0.0]),
+            surface_pressure=np.array([101_325.0]),
+            tropopause_pressure=np.array([0.0]),
+            quality_flag=np.array([0], dtype=np.int32),
+            lat=np.array([lat_c]),
+            lon=np.array([lon_c]),
+            lat_corners=lat_box[None, :],
+            lon_corners=lon_box[None, :],
+            time_utc=np.array([1_656_698_400.0]),
+        )
+        op_t = build_tempo_hour_operator(
+            tpix, proj=proj, air_mass_3d=air_mass, p_edges_3d=p_edges,
+            species_idx=0, boundary_cells=1, superobs=True, rel_repr=0.1,
+        )
+        assert op_t["sigma"][0] == pytest.approx(exp_fl)
+
+
+def test_evaluate_only_diagnostics_cost_gradient_and_persistence(tmp_path: Path) -> None:
+    """Verify evaluate_only per product: in diagnostics, excluded from J_obs/grads, default True for cris_nh3."""
+    from types import SimpleNamespace
+
+    from cmaq_jax.obs.batch import (
+        ObsBundleLoader,
+        ObservationsConfig,
+        load_obs_hour_npz,
+        save_obs_hour_npz,
+    )
+    from cmaq_jax.obs.cost import ObsEvalAccumulator, compute_obs_equivalents, obs_batch_cost, obs_hour_loss
+
+    # 1. Config defaults: True for cris_nh3, False for all others; explicit override works
+    cfg = ObservationsConfig.from_mapping(
+        {
+            "obs_bundle_dir": str(tmp_path / "obs_b"),
+            "products": [
+                {"type": "surface_aqs", "species": ["O3"]},
+                {"type": "tropomi_no2"},
+                {"type": "aod", "evaluate_only": True},
+                {"type": "cris_nh3"},
+            ],
+        }
+    )
+    ev_map = cfg.product_evaluate_only_map()
+    assert ev_map == {
+        "surface_aqs_O3": False,
+        "tropomi_no2": False,
+        "aod": True,
+        "cris_nh3": True,
+    }
+    cfg_cris_active = ObservationsConfig.from_mapping(
+        {
+            "obs_bundle_dir": str(tmp_path / "obs_b"),
+            "products": [{"type": "cris_nh3", "evaluate_only": False}],
+        }
+    )
+    assert cfg_cris_active.products[0].evaluate_only is False
+
+    # 2. Build one active linear batch (O3) and one evaluate_only linear batch (NO2)
+    b_active, m_active = pad_obs_batch(
+        y=np.array([40.0]),
+        sigma=np.array([2.0]),
+        row=np.array([0], dtype=np.int32),
+        flat_idx=np.array([0], dtype=np.int32),
+        w=np.array([1000.0]),
+        n_obs_max=1,
+        n_nnz_max=1,
+        product="surface_aqs_O3",
+        species_index=0,
+        field_source="aconc",
+        operator_kind="point",
+        weight=1.0,
+        units="ppbV",
+        evaluate_only=False,
+        lat=np.array([35.0]),
+        lon=np.array([-84.0]),
+        time_utc=np.array([1_656_698_400.0]),
+        is_surface=True,
+    )
+    b_eval, m_eval = pad_obs_batch(
+        y=np.array([10.0]),
+        sigma=np.array([1.0]),
+        row=np.array([0], dtype=np.int32),
+        flat_idx=np.array([0], dtype=np.int32),
+        w=np.array([1000.0]),
+        n_obs_max=1,
+        n_nnz_max=1,
+        product="surface_aqs_NO2",
+        species_index=1,
+        field_source="aconc",
+        operator_kind="point",
+        weight=1.0,
+        units="ppbV",
+        evaluate_only=True,
+        lat=np.array([35.0]),
+        lon=np.array([-84.0]),
+        time_utc=np.array([1_656_698_400.0]),
+        is_surface=True,
+    )
+
+    aconc = jnp.zeros((2, 2, 2, 2), dtype=jnp.float64).at[0, 0, 0, 0].set(0.050).at[0, 0, 0, 1].set(0.020)
+    out_h = SimpleNamespace(aconc=aconc, nr_aconc=None, aero_aconc=None, aod_550=None)
+
+    # Active batch contributes 0.5 * ((50 - 40)/2)^2 = 12.5; evaluate_only contributes 0.0
+    assert float(obs_batch_cost(jnp.array([20.0]), b_eval)) == 0.0
+    j_total = obs_hour_loss(out_h, (b_active, b_eval))
+    np.testing.assert_allclose(float(j_total), 12.5, rtol=1.0e-12)
+
+    # Gradient w.r.t. species 0 (active) is nonzero; w.r.t. species 1 (evaluate_only) is strictly 0.0
+    g = jax.grad(lambda a: obs_hour_loss(SimpleNamespace(aconc=a, nr_aconc=None, aero_aconc=None, aod_550=None), (b_active, b_eval)))(aconc)
+    assert float(g[0, 0, 0, 0]) == pytest.approx(2500.0)
+    assert float(jnp.max(jnp.abs(g[..., 1]))) == 0.0
+
+    # Forward diagnostics still evaluate BOTH products, while total_cost excludes evaluate_only
+    h_map = compute_obs_equivalents(out_h, (b_active, b_eval))
+    assert float(h_map["surface_aqs_O3"][0]) == pytest.approx(50.0)
+    assert float(h_map["surface_aqs_NO2"][0]) == pytest.approx(20.0)
+
+    acc = ObsEvalAccumulator()
+    acc.add_hour(b_active, m_active, h_map["surface_aqs_O3"])
+    acc.add_hour(b_eval, m_eval, h_map["surface_aqs_NO2"])
+    summ = acc.summarize()
+    assert summ["total_cost"] == pytest.approx(12.5)
+    assert summ["products"]["surface_aqs_O3"]["evaluate_only"] is False
+    assert summ["products"]["surface_aqs_O3"]["cost"] == pytest.approx(12.5)
+    assert summ["products"]["surface_aqs_NO2"]["evaluate_only"] is True
+    assert summ["products"]["surface_aqs_NO2"]["n"] == 1
+    assert summ["products"]["surface_aqs_NO2"]["mean_model"] == pytest.approx(20.0)
+    assert summ["products"]["surface_aqs_NO2"]["mb"] == pytest.approx(10.0)
+    assert summ["products"]["surface_aqs_NO2"]["cost"] == 0.0
+
+    # 3. NPZ persistence & runtime override via load_obs_hour_npz / ObsBundleLoader
+    npz_path = tmp_path / "hour_0000.npz"
+    save_obs_hour_npz(npz_path, b_eval, m_eval)
+    b_loaded, _ = load_obs_hour_npz(npz_path, as_jax=False)
+    assert b_loaded.evaluate_only is True
+    b_override, _ = load_obs_hour_npz(npz_path, evaluate_only_override=False, as_jax=False)
+    assert b_override.evaluate_only is False
+
+
+def test_obs_equiv_offline_matches_online_operators(tmp_path: Path) -> None:
+    """Verify scripts/obs_equiv_offline.py matches online compute_obs_equivalents across all field sources."""
+    import importlib.util
+    import json
+    from types import SimpleNamespace
+
+    from cmaq_jax.obs.batch import save_obs_hour_npz, write_obs_bundle_manifest
+    from cmaq_jax.obs.cost import ObsEvalAccumulator, compute_obs_equivalents
+
+    nz, ny, nx, ns, n_nr = 3, 4, 4, 2, 1
+    rng = np.random.default_rng(123)
+    gas_f64 = rng.uniform(0.01, 0.10, size=(nz, ny, nx, ns))
+    nr_f64 = rng.uniform(0.001, 0.010, size=(nz, ny, nx, n_nr))
+    aod_f64 = rng.uniform(0.05, 0.40, size=(ny, nx))
+    pm25_f64 = rng.uniform(2.0, 15.0, size=(nz, ny, nx))
+
+    # Build a synthetic obs bundle with 4 products covering aconc, pm25, aod_550, nr_aconc (cris_log evaluate_only)
+    obs_dir = tmp_path / "obs_bundle"
+    b_o3, m_o3 = pad_obs_batch(
+        y=np.array([45.0]),
+        sigma=np.array([4.5]),
+        row=np.array([0], dtype=np.int32),
+        flat_idx=np.array([1 * nx + 2], dtype=np.int32),
+        w=np.array([1000.0]),
+        n_obs_max=1,
+        n_nnz_max=1,
+        product="surface_aqs_O3",
+        species_index=0,
+        field_source="aconc",
+        operator_kind="point",
+        weight=1.0,
+        units="ppbV",
+        lat=np.array([35.0]),
+        lon=np.array([-84.0]),
+        time_utc=np.array([1_656_698_400.0]),
+        is_surface=True,
+        as_jax=False,
+    )
+    b_pm, m_pm = pad_obs_batch(
+        y=np.array([8.0]),
+        sigma=np.array([1.0]),
+        row=np.array([0], dtype=np.int32),
+        flat_idx=np.array([2 * nx + 1], dtype=np.int32),
+        w=np.array([1.0]),
+        n_obs_max=1,
+        n_nnz_max=1,
+        product="surface_aqs_PM25",
+        species_index=-1,
+        field_source="pm25",
+        operator_kind="point",
+        weight=1.0,
+        units="ug m^-3",
+        lat=np.array([35.0]),
+        lon=np.array([-84.0]),
+        time_utc=np.array([1_656_698_400.0]),
+        is_surface=True,
+        as_jax=False,
+    )
+    b_aod, m_aod = pad_obs_batch(
+        y=np.array([0.20]),
+        sigma=np.array([0.03]),
+        row=np.array([0, 0], dtype=np.int32),
+        flat_idx=np.array([1 * nx + 1, 1 * nx + 2], dtype=np.int32),
+        w=np.array([0.4, 0.6]),
+        n_obs_max=1,
+        n_nnz_max=2,
+        product="aod",
+        species_index=-1,
+        field_source="aod_550",
+        operator_kind="aod",
+        weight=1.0,
+        units="1",
+        lat=np.array([35.0]),
+        lon=np.array([-84.0]),
+        time_utc=np.array([1_656_698_400.0]),
+        as_jax=False,
+    )
+    b_cris, m_cris = pad_obs_batch(
+        y=np.array([-19.0]),
+        sigma=np.array([2.5]),
+        row=np.array([0, 1], dtype=np.int32),
+        flat_idx=np.array([0 * ny * nx + 5, 1 * ny * nx + 5], dtype=np.int32),
+        w=np.array([1.0e-6, 1.0e-6]),
+        n_obs_max=1,
+        n_nnz_max=2,
+        product="cris_nh3",
+        species_index=0,
+        field_source="nr_aconc",
+        operator_kind="cris_log",
+        weight=1.0,
+        units="ln(VMR)",
+        cris_ln_xa=np.array([[-19.5, -20.5]]),
+        cris_ak=np.array([[[0.7, 0.1], [0.1, 0.5]]]),
+        cris_col_w=np.array([[0.6, 0.4]]),
+        cris_floor=1.0e-15,
+        evaluate_only=True,
+        lat=np.array([35.0]),
+        lon=np.array([-84.0]),
+        time_utc=np.array([1_656_698_400.0]),
+        as_jax=False,
+    )
+    prods_info = []
+    for b, m, ptype in (
+        (b_o3, m_o3, "surface_aqs"),
+        (b_pm, m_pm, "surface_aqs"),
+        (b_aod, m_aod, "aod"),
+        (b_cris, m_cris, "cris_nh3"),
+    ):
+        save_obs_hour_npz(obs_dir / b.product / "hour_0000.npz", b, m)
+        prods_info.append(
+            {
+                "product": b.product,
+                "type": ptype,
+                "units": b.units,
+                "weight": b.weight,
+                "evaluate_only": b.evaluate_only,
+                "counts_per_hour": [1],
+                "total_obs": 1,
+                "n_obs_max": 1,
+                "n_nnz_max": int(b.row.size),
+            }
+        )
+    write_obs_bundle_manifest(
+        obs_dir,
+        model_bundle_dir=tmp_path / "dummy_model",
+        grid_meta={"gdnam": "TEST", "sdate": 2022182, "stime": 0, "mech_name": "cb6r5_ae7_aq"},
+        grid_shape=(nz, ny, nx),
+        n_hours=1,
+        products_info=prods_info,
+    )
+
+    # Save float32 aconc_aelmo_hour_0000.npz just like run_12se1_gpu.py
+    aconc_dir = tmp_path / "aconc"
+    aconc_dir.mkdir()
+    np.savez(
+        aconc_dir / "aconc_aelmo_hour_0000.npz",
+        gas_aconc=gas_f64.astype(np.float32),
+        nr_aconc=nr_f64.astype(np.float32),
+        aod_550=aod_f64.astype(np.float32),
+        aelmo_PM25_TOT=pm25_f64.astype(np.float32),
+    )
+
+    # Run scripts/obs_equiv_offline.py via YAML config
+    out_dir = tmp_path / "offline_out"
+    cfg_path = tmp_path / "offline.yaml"
+    cfg_path.write_text(
+        f"aconc_dir: {aconc_dir}\n"
+        f"obs_bundle_dir: {obs_dir}\n"
+        f"output_dir: {out_dir}\n"
+        "write_obs_equiv: true\n",
+        encoding="utf-8",
+    )
+    import sys
+
+    spec_o = importlib.util.spec_from_file_location(
+        "_obs_equiv_offline_test",
+        Path(__file__).resolve().parents[1] / "scripts" / "obs_equiv_offline.py",
+    )
+    mod_o = importlib.util.module_from_spec(spec_o)  # type: ignore[arg-type]
+    sys.modules[spec_o.name] = mod_o  # type: ignore[union-attr]
+    try:
+        spec_o.loader.exec_module(mod_o)  # type: ignore[union-attr]
+    finally:
+        sys.modules.pop(spec_o.name, None)  # type: ignore[union-attr]
+    res = mod_o.main([str(cfg_path)])
+    assert res["hours_evaluated"] == [0]
+    assert res["equiv_files_written"] == 4
+
+    # Online reference on exact float64 state
+    hr_online = SimpleNamespace(
+        aconc=jnp.asarray(gas_f64, dtype=jnp.float64),
+        nr_aconc=jnp.asarray(nr_f64, dtype=jnp.float64),
+        aero_aconc=None,
+        aod_550=jnp.asarray(aod_f64, dtype=jnp.float64),
+        pm25_tot=jnp.asarray(pm25_f64, dtype=jnp.float64),
+    )
+    batches_jax = tuple(
+        pad_obs_batch(
+            y=b.y, sigma=b.sigma, row=b.row, flat_idx=b.flat_idx, w=b.w,
+            n_obs_max=1, n_nnz_max=int(b.row.size), product=b.product,
+            species_index=b.species_index, field_source=b.field_source,
+            operator_kind=b.operator_kind, weight=b.weight, units=b.units,
+            cris_ln_xa=b.cris_ln_xa, cris_ak=b.cris_ak, cris_col_w=b.cris_col_w,
+            cris_floor=b.cris_floor, evaluate_only=b.evaluate_only, as_jax=True,
+        )[0]
+        for b in (b_o3, b_pm, b_aod, b_cris)
+    )
+    h_online = compute_obs_equivalents(hr_online, batches_jax)
+    for b in (b_o3, b_pm, b_aod, b_cris):
+        eq_p = out_dir / "obs_equiv" / b.product / "obs_equiv_hour_0000.npz"
+        assert eq_p.is_file()
+        with np.load(eq_p) as d:
+            np.testing.assert_allclose(d["h"], h_online[b.product], rtol=1.0e-6, atol=1.0e-6)
+
+    summ = json.loads((out_dir / "obs_summary.json").read_text())
+    assert summ["products"]["cris_nh3"]["evaluate_only"] is True
+    assert summ["products"]["cris_nh3"]["cost"] == 0.0
+    assert summ["products"]["cris_nh3"]["n"] == 1
+    assert summ["total_cost"] > 0.0
+    assert summ["total_cost"] == pytest.approx(
+        summ["products"]["surface_aqs_O3"]["cost"]
+        + summ["products"]["surface_aqs_PM25"]["cost"]
+        + summ["products"]["aod"]["cost"]
+    )
