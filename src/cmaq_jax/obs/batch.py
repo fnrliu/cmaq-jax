@@ -40,6 +40,7 @@ SUPPORTED_PRODUCT_TYPES: tuple[str, ...] = (
     "tempo_hcho",
 )
 PHASE1_PRODUCT_TYPES: frozenset[str] = frozenset({"surface_aqs", "tropomi_no2"})
+IMPLEMENTED_PRODUCT_TYPES: frozenset[str] = frozenset(SUPPORTED_PRODUCT_TYPES)
 
 
 @dataclass(frozen=True)
@@ -60,6 +61,7 @@ class ObsProductConfig:
     error: dict[str, Any] = field(default_factory=dict)
     include_non_frm_pm25: bool = False
     drop_qualified: bool = False
+    daytime_only: bool = False
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> ObsProductConfig:
@@ -82,6 +84,7 @@ class ObsProductConfig:
             "error",
             "include_non_frm_pm25",
             "drop_qualified",
+            "daytime_only",
         }
         norm: dict[str, Any] = {}
         unknown: list[str] = []
@@ -124,7 +127,13 @@ class ObsProductConfig:
         if isinstance(buf, bool) or int(buf) < 0:
             raise ValueError(f"boundary_cells must be a non-negative integer, got {buf!r}.")
 
-        qa_min = float(norm.get("qa_min", 0.75))
+        if ptype == "cris_nh3":
+            default_qa = 0.1
+        elif ptype in ("tropomi_hcho", "aod"):
+            default_qa = 0.5
+        else:
+            default_qa = 0.75
+        qa_min = float(norm.get("qa_min", default_qa))
         if not (0.0 <= qa_min <= 1.0):
             raise ValueError(f"qa_min must be in [0, 1], got {qa_min!r}.")
 
@@ -164,6 +173,11 @@ class ObsProductConfig:
         if not isinstance(drop_q, bool):
             raise ValueError(f"drop_qualified must be a boolean, got {drop_q!r}.")
 
+        default_daytime = ptype == "cris_nh3"
+        daytime_only = norm.get("daytime_only", default_daytime)
+        if not isinstance(daytime_only, bool):
+            raise ValueError(f"daytime_only must be a boolean, got {daytime_only!r}.")
+
         return cls(
             type=ptype,
             input_dir=input_dir,
@@ -179,6 +193,7 @@ class ObsProductConfig:
             error=err_dict,
             include_non_frm_pm25=inc_non_frm,
             drop_qualified=drop_q,
+            daytime_only=daytime_only,
         )
 
     def expanded_product_names(self) -> tuple[str, ...]:
@@ -197,6 +212,7 @@ class ObservationsConfig:
     products: tuple[ObsProductConfig, ...] = ()
     write_obs_equiv: bool = True
     enabled: bool = True
+    return_aod_550: bool = False
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> ObservationsConfig:
@@ -204,7 +220,7 @@ class ObservationsConfig:
             raise ValueError(
                 f"Config block 'observations' must be a mapping, got {type(raw).__name__}."
             )
-        valid_keys = {"obs_bundle_dir", "products", "write_obs_equiv", "enabled"}
+        valid_keys = {"obs_bundle_dir", "products", "write_obs_equiv", "enabled", "return_aod_550"}
         norm: dict[str, Any] = {}
         unknown: list[str] = []
         for rk, rv in raw.items():
@@ -231,6 +247,10 @@ class ObservationsConfig:
         if not isinstance(write_eq, bool):
             raise ValueError(f"observations.write_obs_equiv must be a boolean, got {write_eq!r}.")
 
+        ret_aod = norm.get("return_aod_550", False)
+        if not isinstance(ret_aod, bool):
+            raise ValueError(f"observations.return_aod_550 must be a boolean, got {ret_aod!r}.")
+
         prods_raw = norm.get("products", ())
         if prods_raw is None:
             prods_tuple: tuple[ObsProductConfig, ...] = ()
@@ -246,6 +266,7 @@ class ObservationsConfig:
             products=prods_tuple,
             write_obs_equiv=write_eq,
             enabled=enabled,
+            return_aod_550=ret_aod,
         )
 
     def resolved_product_names(self) -> tuple[str, ...] | None:
@@ -835,6 +856,17 @@ class ObsBundleLoader:
             else {}
         )
         self.n_hours: int = int(self.metadata.get("n_hours", 0))
+
+    @property
+    def requires_aod_550(self) -> bool:
+        """Return ``True`` if any configured product reads ``field_source == 'aod_550'``."""
+        if not self.products or self.n_hours <= 0:
+            return False
+        for prod in self.products:
+            with np.load(self._hour_path(prod, 0)) as d:
+                if str(d["field_source"].item()) == "aod_550":
+                    return True
+        return False
 
     def _hour_path(self, product: str, hour_idx: int) -> Path:
         p = self.obs_bundle_dir / product / f"hour_{int(hour_idx):04d}.npz"

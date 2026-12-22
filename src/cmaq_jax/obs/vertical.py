@@ -235,6 +235,54 @@ def partial_column_mol_m2(
     )
 
 
+def tm5_midpoint_to_edges(
+    tm5_a: np.ndarray,
+    tm5_b: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Convert TM5 layer-midpoint hybrid coefficients ``(n_layer,)`` to ``(n_layer, 2)`` edges.
+
+    S5P TROPOMI L2 HCHO stores ``tm5_constant_a`` and ``tm5_constant_b`` at
+    layer midpoints ``(1, 34)`` rather than interface pairs ``(34, 2)`` (as in
+    TROPOMI NO2). Because TM5 interfaces satisfy ``a_edge[0] = 0``,
+    ``b_edge[0] = 1``, and ``c_mid[l] = 0.5 * (c_edge[l] + c_edge[l + 1])``,
+    the exact interface pairs are recovered by the forward recurrence
+    ``c_edge[l + 1] = 2 * c_mid[l] - c_edge[l]`` (matching S5P NO2's exact
+    ``(34, 2)`` edges to ``2e-3 Pa`` and ``1.2e-7`` on ``b``, i.e. float32 ULP).
+
+    If ``tm5_a`` and ``tm5_b`` already have shape ``(n_layer, 2)``, they are
+    returned unchanged as ``float64`` arrays.
+    """
+    a = np.asarray(tm5_a, dtype=np.float64)
+    b = np.asarray(tm5_b, dtype=np.float64)
+    if a.shape != b.shape:
+        raise ValueError(f"tm5_a shape {a.shape} != tm5_b shape {b.shape}.")
+    if a.ndim == 2 and a.shape[1] == 2:
+        return a, b
+    if a.ndim == 2 and a.shape[0] == 1:
+        a = a[0]
+        b = b[0]
+    if a.ndim != 1 or a.size < 1:
+        raise ValueError(
+            f"Expected 1D TM5 midpoint arrays (n_layer,) or (n_layer, 2), got {a.shape}."
+        )
+    n_layer = int(a.size)
+    a_edge = np.empty((n_layer + 1,), dtype=np.float64)
+    b_edge = np.empty((n_layer + 1,), dtype=np.float64)
+    a_edge[0] = 0.0
+    b_edge[0] = 1.0
+    for l in range(n_layer):
+        a_edge[l + 1] = 2.0 * a[l] - a_edge[l]
+        b_edge[l + 1] = 2.0 * b[l] - b_edge[l]
+    # Clamp tiny float32 drift at TOA / strictly zero stratospheric b
+    if abs(a_edge[-1]) < 1.0:
+        a_edge[-1] = 0.0
+    a_edge = np.maximum(a_edge, 0.0)
+    b_edge = np.clip(b_edge, 0.0, 1.0)
+    a_pairs = np.stack([a_edge[:-1], a_edge[1:]], axis=-1)
+    b_pairs = np.stack([b_edge[:-1], b_edge[1:]], axis=-1)
+    return a_pairs, b_pairs
+
+
 def tm5_pressure_edges(
     tm5_a: np.ndarray,
     tm5_b: np.ndarray,

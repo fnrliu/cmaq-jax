@@ -359,8 +359,9 @@ Observations are **off by default** and never change model physics or `aconc` ou
 ```yaml
 observations:
   obs_bundle_dir: ./data/obs_12se1           # written by scripts/preprocess_obs.py, read by the run
+  return_aod_550: false                      # true (or auto when `aod` is loaded): return 2D aod_550 even if phot_aero_optics is off
   products:
-    - type: surface_aqs                      # Phase 1: surface_aqs | tropomi_no2
+    - type: surface_aqs                      # supported: surface_aqs | tropomi_no2 | tropomi_hcho | cris_nh3 | aod | tempo_no2 | tempo_hcho
       input_dir: ~/cmaq_obs/aqs
       species: [O3, NO2, CO, SO2, PM25]
       horizontal: nearest                    # nearest | bilinear
@@ -371,6 +372,20 @@ observations:
       qa_min: 0.75
       footprint: subsample                   # subsample | center
       subsample_n: 5
+      superobs: true
+      error: {rel_repr: 0.1}
+    - type: tropomi_hcho
+      input_dir: ~/cmaq_obs/tropomi_hcho
+      qa_min: 0.5
+      superobs: true
+      error: {rel_repr: 0.1}
+    - type: cris_nh3
+      input_dir: ~/cmaq_obs/cris_nh3
+      qa_min: 0.1                            # minimum signal_dof
+      error: {rel_repr: 0.1}
+    - type: aod
+      input_dir: ~/cmaq_obs/viirs_aod
+      qa_min: 0.5                            # VIIRS Deep Blue Land_Ocean_Best_Estimate
       superobs: true
       error: {rel_repr: 0.1}
   write_obs_equiv: true                      # forward mode: obs_equiv_hour_*.npz + obs_summary.json

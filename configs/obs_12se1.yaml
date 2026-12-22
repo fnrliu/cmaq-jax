@@ -1,5 +1,5 @@
 # =============================================================================
-# CMAQ-JAX Observation Operator Preprocessing Config — 12SE1 (Phase 1: AQS + TROPOMI NO2)
+# CMAQ-JAX Observation Operator Preprocessing Config — 12SE1 (Phase 1 + Phase 2)
 # =============================================================================
 # Usage (CPU, NumPy + stdlib csv + optional netCDF4):
 #   python scripts/preprocess_obs.py configs/obs_12se1.yaml
@@ -12,19 +12,59 @@ bundle_dir: ./data/bundle_12se1_48h
 
 observations:
   obs_bundle_dir: ./data/obs_12se1           # written by scripts/preprocess_obs.py, read by the run
+  return_aod_550: true                       # ensure forward/adjoint runs return 2D aod_550 for `aod`
   products:
-    - type: surface_aqs                      # EPA AQS hourly CSVs (.csv, .csv.gz, or .zip)
+    - type: surface_aqs                      # P1: EPA AQS hourly CSVs (.csv, .csv.gz, or .zip)
       input_dir: ~/cmaq_obs/aqs
       species: [O3, NO2, CO, SO2, PM25]
       horizontal: nearest                    # nearest | bilinear
       boundary_cells: 3                      # drop sites within N cells of domain perimeter
       error: {rel: 0.1}                      # sigma = max(abs_floor, rel * |y|)
-    - type: tropomi_no2                      # Sentinel-5P TROPOMI L2 NO2 NetCDF-4 orbits
+    - type: tropomi_no2                      # P2: Sentinel-5P TROPOMI L2 NO2 NetCDF-4 orbits
       input_dir: ~/cmaq_obs/tropomi_no2
-      qa_min: 0.75                           # S5P PUM recommended cloud-free threshold
+      qa_min: 0.75                           # S5P NO2 PUM recommended threshold
       footprint: subsample                   # subsample | center
       subsample_n: 5                         # 5x5 lattice inside pixel quadrilateral
       superobs: true                         # cell-averaged super-observations per hour
       surface_handling: stretch              # stretch (align surface-to-surface) | clip
       error: {rel_repr: 0.1}                 # sigma^2 = precision^2/n + (rel_repr * y)^2
+    - type: tropomi_hcho                     # P3: Sentinel-5P TROPOMI L2 HCHO NetCDF-4 orbits
+      input_dir: ~/cmaq_obs/tropomi_hcho
+      qa_min: 0.5                            # S5P HCHO PUM recommended threshold (qa_value >= 0.5)
+      footprint: subsample
+      subsample_n: 5
+      superobs: true
+      surface_handling: stretch
+      error: {rel_repr: 0.1}
+    - type: cris_nh3                         # P4: NASA TROPESS CrIS L2 NH3 V1 (MUSES, log-space OE)
+      input_dir: ~/cmaq_obs/cris_nh3
+      qa_min: 0.1                            # minimum signal_dof (DOFS)
+      daytime_only: true                     # SZA < 90 deg at sounding (default true for cris_nh3)
+      horizontal: nearest                    # nearest | bilinear
+      boundary_cells: 3
+      error: {rel_repr: 0.1}                 # additive in ln(VMR): sqrt(w^T S_obs w + rel_repr^2)
+    - type: aod                              # P5: NASA VIIRS Deep Blue L2 550 nm AOD (NOAA-20 + SNPP)
+      input_dir: ~/cmaq_obs/viirs_aod
+      qa_min: 0.5                            # 0.5: Land_Ocean_Best_Estimate; >0.75: QA==3 only
+      footprint: subsample
+      subsample_n: 5
+      superobs: true
+      error: {rel_repr: 0.1}
+    # P6: TEMPO L2 NO2 / HCHO (2023+ campaigns only; uncomment for 2023+ bundles)
+    # - type: tempo_no2
+    #   input_dir: ~/cmaq_obs/tempo_no2
+    #   qa_min: 0.75                         # >=0.5: main_data_quality_flag == 0
+    #   footprint: subsample
+    #   subsample_n: 5
+    #   superobs: true
+    #   surface_handling: stretch
+    #   error: {rel_repr: 0.1}
+    # - type: tempo_hcho
+    #   input_dir: ~/cmaq_obs/tempo_hcho
+    #   qa_min: 0.75
+    #   footprint: subsample
+    #   subsample_n: 5
+    #   superobs: true
+    #   surface_handling: stretch
+    #   error: {rel_repr: 0.1}
   write_obs_equiv: true                      # forward mode: obs_equiv_hour_*.npz + obs_summary.json

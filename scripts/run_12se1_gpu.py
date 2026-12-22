@@ -1960,6 +1960,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                 args.mode == "forward"
                 and bool(getattr(getattr(args, "sanity", None), "enabled", True))
             ),
+            return_aod_550=obs_return_aod_550,
         )
 
     init_state_source = (
@@ -2010,6 +2011,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
     # Optional observation bundle loader (YAML-only `observations:` block)
     obs_cfg = getattr(args, "observations", None)
     obs_loader = None
+    obs_return_aod_550: bool | None = None
     if obs_cfg is not None and bool(getattr(obs_cfg, "enabled", True)):
         from cmaq_jax.obs.batch import ObsBundleLoader
 
@@ -2020,9 +2022,12 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             product_weights=obs_cfg.product_weight_map(),
             expected_grid_shape=(nz, ny, nx),
         )
+        if bool(getattr(obs_cfg, "return_aod_550", False)) or obs_loader.requires_aod_550:
+            obs_return_aod_550 = True
         print(
             f"Observations : {obs_cfg.obs_bundle_dir} | products={list(obs_loader.products)} "
-            f"| write_obs_equiv={obs_cfg.write_obs_equiv}",
+            f"| write_obs_equiv={obs_cfg.write_obs_equiv}"
+            + (f" | return_aod_550={obs_return_aod_550}" if obs_return_aod_550 is not None else ""),
             flush=True,
         )
     elif args.objective == "obs":

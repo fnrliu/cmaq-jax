@@ -36,7 +36,7 @@ from cmaq_jax.io_cmaq import (
     resolve_bundle_hour_timestamp,
 )
 from cmaq_jax.obs.batch import (
-    PHASE1_PRODUCT_TYPES,
+    IMPLEMENTED_PRODUCT_TYPES,
     ObservationsConfig,
     ObsProductConfig,
     pad_obs_batch,
@@ -44,15 +44,33 @@ from cmaq_jax.obs.batch import (
     write_obs_bundle_manifest,
 )
 from cmaq_jax.obs.grid_map import LCCProjection
+from cmaq_jax.obs.readers.aod import (
+    VIIRSAODPixels,
+    build_aod_hour_operator,
+    read_viirs_aod_directory,
+)
 from cmaq_jax.obs.readers.aqs import (
     build_aqs_hourly_operators,
     filter_and_average_aqs_records,
     map_utc_to_model_hour,
     read_aqs_directory,
 )
+from cmaq_jax.obs.readers.cris import (
+    CrISNH3Soundings,
+    build_cris_nh3_hour_operator,
+    read_cris_nh3_directory,
+)
+from cmaq_jax.obs.readers.tempo import (
+    TEMPOPixels,
+    build_tempo_hour_operator,
+    read_tempo_directory,
+)
 from cmaq_jax.obs.readers.tropomi import (
+    TROPOMIHCHOPixels,
     TROPOMINO2Pixels,
+    build_tropomi_hcho_hour_operator,
     build_tropomi_no2_hour_operator,
+    read_tropomi_hcho_directory,
     read_tropomi_no2_directory,
 )
 from cmaq_jax.obs.vertical import (
@@ -175,6 +193,92 @@ def _slice_tropomi_pixels(pix: TROPOMINO2Pixels, mask: np.ndarray) -> TROPOMINO2
         time_utc=pix.time_utc[mask],
         n_total_raw=int(np.sum(mask)),
         n_qa_rejected=0,
+        precision_var=pix.precision_var,
+    )
+
+
+def _slice_tropomi_hcho_pixels(pix: TROPOMIHCHOPixels, mask: np.ndarray) -> TROPOMIHCHOPixels:
+    """Subset a :class:`TROPOMIHCHOPixels` object by a boolean index mask."""
+    return TROPOMIHCHOPixels(
+        y=pix.y[mask],
+        precision=pix.precision[mask],
+        ak=pix.ak[mask],
+        apriori_vmr=pix.apriori_vmr[mask],
+        tropopause_idx=pix.tropopause_idx[mask],
+        tm5_a=pix.tm5_a,
+        tm5_b=pix.tm5_b,
+        surface_pressure=pix.surface_pressure[mask],
+        qa_value=pix.qa_value[mask],
+        lat=pix.lat[mask],
+        lon=pix.lon[mask],
+        lat_corners=pix.lat_corners[mask],
+        lon_corners=pix.lon_corners[mask],
+        time_utc=pix.time_utc[mask],
+        n_total_raw=int(np.sum(mask)),
+        n_qa_rejected=0,
+        precision_var=pix.precision_var,
+    )
+
+
+def _slice_viirs_aod_pixels(pix: VIIRSAODPixels, mask: np.ndarray) -> VIIRSAODPixels:
+    """Subset a :class:`VIIRSAODPixels` object by a boolean index mask."""
+    return VIIRSAODPixels(
+        y=pix.y[mask],
+        precision=pix.precision[mask],
+        qa_flag=pix.qa_flag[mask],
+        lat=pix.lat[mask],
+        lon=pix.lon[mask],
+        lat_corners=pix.lat_corners[mask],
+        lon_corners=pix.lon_corners[mask],
+        time_utc=pix.time_utc[mask],
+        n_total_raw=int(np.sum(mask)),
+        n_qa_rejected=0,
+        aod_var=pix.aod_var,
+        precision_var=pix.precision_var,
+    )
+
+
+def _slice_cris_soundings(snd: CrISNH3Soundings, mask: np.ndarray) -> CrISNH3Soundings:
+    """Subset a :class:`CrISNH3Soundings` object by a boolean index mask."""
+    return CrISNH3Soundings(
+        x=snd.x[mask],
+        xa=snd.xa[mask],
+        ak=snd.ak[mask],
+        obs_err=snd.obs_err[mask],
+        pressure_pa=snd.pressure_pa[mask],
+        signal_dof=snd.signal_dof[mask],
+        lat=snd.lat[mask],
+        lon=snd.lon[mask],
+        time_utc=snd.time_utc[mask],
+        target_id=snd.target_id[mask],
+        n_total_raw=int(np.sum(mask)),
+        n_qa_rejected=0,
+        error_var=snd.error_var,
+    )
+
+
+def _slice_tempo_pixels(pix: TEMPOPixels, mask: np.ndarray) -> TEMPOPixels:
+    """Subset a :class:`TEMPOPixels` object by a boolean index mask."""
+    return TEMPOPixels(
+        species=pix.species,
+        y=pix.y[mask],
+        precision=pix.precision[mask],
+        scattering_weights=pix.scattering_weights[mask],
+        amf=pix.amf[mask],
+        eta_a_pa=pix.eta_a_pa,
+        eta_b=pix.eta_b,
+        surface_pressure=pix.surface_pressure[mask],
+        tropopause_pressure=pix.tropopause_pressure[mask],
+        quality_flag=pix.quality_flag[mask],
+        lat=pix.lat[mask],
+        lon=pix.lon[mask],
+        lat_corners=pix.lat_corners[mask],
+        lon_corners=pix.lon_corners[mask],
+        time_utc=pix.time_utc[mask],
+        n_total_raw=int(np.sum(mask)),
+        n_qa_rejected=0,
+        column_var=pix.column_var,
+        uncertainty_var=pix.uncertainty_var,
     )
 
 
@@ -216,6 +320,10 @@ def _save_padded_product_hours(
             operator_kind=str(op["operator_kind"]),
             weight=weight,
             units=units,
+            cris_ln_xa=op.get("cris_ln_xa"),
+            cris_ak=op.get("cris_ak"),
+            cris_col_w=op.get("cris_col_w"),
+            cris_floor=float(op.get("cris_floor", 1.0e-6)),
             lat=op.get("lat"),
             lon=op.get("lon"),
             time_utc=op.get("time_utc"),
@@ -268,6 +376,12 @@ def preprocess_observations(
             "re-preprocess with current preprocess_cmaq.py."
         )
     species_index_map = {str(s): i for i, s in enumerate(species_names)}  # type: ignore[arg-type]
+    nr_names = grid_meta.get("nr_names")
+    nr_index_map = (
+        {str(s): i for i, s in enumerate(nr_names)}  # type: ignore[arg-type]
+        if nr_names is not None
+        else {}
+    )
 
     t_min_utc = float(hour_start_epochs[0])
     t_max_utc = float(hour_start_epochs[-1]) + 3600.0
@@ -282,10 +396,10 @@ def preprocess_observations(
     obs_dir.mkdir(parents=True, exist_ok=True)
 
     for prod in obs_cfg.products:
-        if prod.type not in PHASE1_PRODUCT_TYPES:
+        if prod.type not in IMPLEMENTED_PRODUCT_TYPES:
             raise NotImplementedError(
-                f"Observation product type {prod.type!r} is scheduled for Phase 2 "
-                f"(Phase 1 supports: {sorted(PHASE1_PRODUCT_TYPES)})."
+                f"Observation product type {prod.type!r} is not implemented yet "
+                f"(implemented: {sorted(IMPLEMENTED_PRODUCT_TYPES)})."
             )
         if prod.input_dir is None:
             raise ValueError(f"Product {prod.type!r} requires 'input_dir' for preprocessing.")
@@ -449,6 +563,418 @@ def preprocess_observations(
                     "boundary_cells": prod.boundary_cells,
                     "pixels_in_roi": pixels.n_total_raw,
                     "pixels_qa_rejected": pixels.n_qa_rejected,
+                    "max_air_mass_crosscheck_rel_diff": max_air_mass_rel,
+                    "max_hydrostatic_psfc_rel_diff": max_psfc_rel,
+                },
+                compress=compress,
+            )
+            products_info.append(info)
+
+        elif prod.type == "aod":
+            rel_repr = float(prod.error.get("rel_repr", 0.1))
+            pixels_aod = read_viirs_aod_directory(
+                prod.input_dir,
+                qa_min=prod.qa_min,
+                lat_bounds=lat_bounds,
+                lon_bounds=lon_bounds,
+                t_min_utc=t_min_utc,
+                t_max_utc=t_max_utc,
+            )
+            qa_rej_frac = (
+                float(pixels_aod.n_qa_rejected) / float(pixels_aod.n_total_raw)
+                if pixels_aod.n_total_raw > 0
+                else 0.0
+            )
+            h_idx_pix = map_utc_to_model_hour(pixels_aod.time_utc, hour_start_epochs)
+
+            hourly_ops = []
+            for h in range(n_hours):
+                in_h = h_idx_pix == h
+                pix_h = _slice_viirs_aod_pixels(pixels_aod, in_h)
+                op_h = build_aod_hour_operator(
+                    pix_h,
+                    proj=proj,
+                    footprint=prod.footprint,
+                    subsample_n=prod.subsample_n,
+                    boundary_cells=prod.boundary_cells,
+                    superobs=prod.superobs,
+                    rel_repr=rel_repr,
+                    weight=prod.weight,
+                )
+                hourly_ops.append(op_h)
+
+            info = _save_padded_product_hours(
+                obs_dir,
+                hourly_ops,
+                product_type="aod",
+                qa_rejection_fraction=qa_rej_frac,
+                extra_meta={
+                    "qa_min": prod.qa_min,
+                    "aod_var": pixels_aod.aod_var,
+                    "precision_var": pixels_aod.precision_var,
+                    "footprint": prod.footprint,
+                    "subsample_n": prod.subsample_n,
+                    "superobs": prod.superobs,
+                    "boundary_cells": prod.boundary_cells,
+                    "pixels_in_roi": pixels_aod.n_total_raw,
+                    "pixels_qa_rejected": pixels_aod.n_qa_rejected,
+                },
+                compress=compress,
+            )
+            products_info.append(info)
+
+        elif prod.type == "cris_nh3":
+            if "NH3" in species_index_map:
+                nh3_idx = int(species_index_map["NH3"])
+                nh3_src = "aconc"
+            elif "NH3" in nr_index_map:
+                nh3_idx = int(nr_index_map["NH3"])
+                nh3_src = "nr_aconc"
+            else:
+                raise ValueError(
+                    "Model bundle lacks 'NH3' in both species_names and nr_names required for cris_nh3."
+                )
+            rel_repr = float(prod.error.get("rel_repr", 0.1))
+
+            soundings = read_cris_nh3_directory(
+                prod.input_dir,
+                qa_min=prod.qa_min,
+                daytime_only=prod.daytime_only,
+                lat_bounds=lat_bounds,
+                lon_bounds=lon_bounds,
+                t_min_utc=t_min_utc,
+                t_max_utc=t_max_utc,
+            )
+            qa_rej_frac = (
+                float(soundings.n_qa_rejected) / float(soundings.n_total_raw)
+                if soundings.n_total_raw > 0
+                else 0.0
+            )
+            h_idx_snd = map_utc_to_model_hour(soundings.time_utc, hour_start_epochs)
+            n_lev_cris = int(soundings.x.shape[1])
+
+            hourly_ops = []
+            for h in range(n_hours):
+                in_h = h_idx_snd == h
+                if not np.any(in_h):
+                    hourly_ops.append(
+                        {
+                            "y": np.zeros((0,), dtype=np.float64),
+                            "sigma": np.zeros((0,), dtype=np.float64),
+                            "row": np.zeros((0,), dtype=np.int32),
+                            "flat_idx": np.zeros((0,), dtype=np.int32),
+                            "w": np.zeros((0,), dtype=np.float64),
+                            "offset": np.zeros((0,), dtype=np.float64),
+                            "cris_ln_xa": np.zeros((0, n_lev_cris), dtype=np.float64),
+                            "cris_ak": np.zeros((0, n_lev_cris, n_lev_cris), dtype=np.float64),
+                            "cris_col_w": np.zeros((0, n_lev_cris), dtype=np.float64),
+                            "cris_floor": 1.0e-15,
+                            "lat": np.zeros((0,), dtype=np.float64),
+                            "lon": np.zeros((0,), dtype=np.float64),
+                            "time_utc": np.zeros((0,), dtype=np.float64),
+                            "cell_j": np.zeros((0,), dtype=np.int32),
+                            "cell_i": np.zeros((0,), dtype=np.int32),
+                            "n_pixels": np.zeros((0,), dtype=np.int32),
+                            "site_id": np.zeros((0,), dtype=str),
+                            "product": "cris_nh3",
+                            "species_index": nh3_idx,
+                            "field_source": nh3_src,
+                            "operator_kind": "cris_log",
+                            "weight": float(prod.weight),
+                            "units": "ln(VMR)",
+                            "is_surface": False,
+                        }
+                    )
+                    continue
+
+                snd_h = _slice_cris_soundings(soundings, in_h)
+                hp = bundle_dir / "hourly" / f"hour_{h:04d}.npz"
+                with np.load(hp) as hd:
+                    if "pres" in hd:
+                        p_mid_3d = np.asarray(hd["pres"], dtype=np.float64) * 101325.0
+                    else:
+                        zf = np.asarray(hd["zf"], dtype=np.float64) if "zf" in hd else None
+                        airdens = np.asarray(hd["airdens"], dtype=np.float64) if "airdens" in hd else None
+                        rhoj = np.asarray(hd["rhoj"], dtype=np.float64) if "rhoj" in hd else None
+                        h2o_ppmv = np.asarray(hd["h2o"], dtype=np.float64) if "h2o" in hd else None
+                        am = compute_layer_air_mass(zf, airdens, rhoj=rhoj, x3face=x3face, msfd2=msfd2)
+                        pe = compute_interface_pressures(am, vgtop=vgtop, h2o_ppmv=h2o_ppmv)
+                        p_mid_3d = 0.5 * (pe[:-1] + pe[1:])
+
+                op_h = build_cris_nh3_hour_operator(
+                    snd_h,
+                    proj=proj,
+                    p_mid_3d=p_mid_3d,
+                    nh3_species_idx=nh3_idx,
+                    field_source=nh3_src,
+                    horizontal=prod.horizontal,
+                    boundary_cells=prod.boundary_cells,
+                    rel_repr=rel_repr,
+                    weight=prod.weight,
+                )
+                hourly_ops.append(op_h)
+
+            info = _save_padded_product_hours(
+                obs_dir,
+                hourly_ops,
+                product_type="cris_nh3",
+                qa_rejection_fraction=qa_rej_frac,
+                extra_meta={
+                    "qa_min_signal_dof": prod.qa_min,
+                    "daytime_only": prod.daytime_only,
+                    "quality_var": soundings.quality_var,
+                    "field_source": nh3_src,
+                    "horizontal": prod.horizontal,
+                    "boundary_cells": prod.boundary_cells,
+                    "error_var": soundings.error_var,
+                    "soundings_in_roi": soundings.n_total_raw,
+                    "soundings_day_roi": soundings.n_day_roi,
+                    "soundings_night_roi": soundings.n_night_roi,
+                    "soundings_day_accepted": soundings.n_day_accepted,
+                    "soundings_night_accepted": soundings.n_night_accepted,
+                    "soundings_quality_flag_rejected": soundings.n_quality_flag_rejected,
+                    "soundings_qa_rejected": soundings.n_qa_rejected,
+                },
+                compress=compress,
+            )
+            products_info.append(info)
+
+        elif prod.type in ("tempo_no2", "tempo_hcho"):
+            tempo_sp = "NO2" if prod.type == "tempo_no2" else "HCHO"
+            cmaq_sp = "NO2" if tempo_sp == "NO2" else "FORM"
+            if cmaq_sp not in species_index_map:
+                raise ValueError(
+                    f"Model bundle species_names lacks {cmaq_sp!r} required for {prod.type}."
+                )
+            sp_idx = int(species_index_map[cmaq_sp])
+            rel_repr = float(prod.error.get("rel_repr", 0.1))
+
+            pixels_tempo = read_tempo_directory(
+                prod.input_dir,
+                species=tempo_sp,
+                qa_min=prod.qa_min,
+                lat_bounds=lat_bounds,
+                lon_bounds=lon_bounds,
+                t_min_utc=t_min_utc,
+                t_max_utc=t_max_utc,
+            )
+            qa_rej_frac = (
+                float(pixels_tempo.n_qa_rejected) / float(pixels_tempo.n_total_raw)
+                if pixels_tempo.n_total_raw > 0
+                else 0.0
+            )
+            h_idx_pix = map_utc_to_model_hour(pixels_tempo.time_utc, hour_start_epochs)
+
+            hourly_ops = []
+            max_air_mass_rel = 0.0
+            max_psfc_rel = 0.0
+            for h in range(n_hours):
+                in_h = h_idx_pix == h
+                if not np.any(in_h):
+                    hourly_ops.append(
+                        {
+                            "y": np.zeros((0,), dtype=np.float64),
+                            "sigma": np.zeros((0,), dtype=np.float64),
+                            "row": np.zeros((0,), dtype=np.int32),
+                            "flat_idx": np.zeros((0,), dtype=np.int32),
+                            "w": np.zeros((0,), dtype=np.float64),
+                            "offset": np.zeros((0,), dtype=np.float64),
+                            "lat": np.zeros((0,), dtype=np.float64),
+                            "lon": np.zeros((0,), dtype=np.float64),
+                            "time_utc": np.zeros((0,), dtype=np.float64),
+                            "cell_j": np.zeros((0,), dtype=np.int32),
+                            "cell_i": np.zeros((0,), dtype=np.int32),
+                            "n_pixels": np.zeros((0,), dtype=np.int32),
+                            "site_id": np.zeros((0,), dtype=str),
+                            "product": prod.type,
+                            "species_index": sp_idx,
+                            "field_source": "aconc",
+                            "operator_kind": "linear",
+                            "weight": float(prod.weight),
+                            "units": "mol m^-2",
+                            "is_surface": False,
+                        }
+                    )
+                    continue
+
+                pix_h = _slice_tempo_pixels(pixels_tempo, in_h)
+                hp = bundle_dir / "hourly" / f"hour_{h:04d}.npz"
+                with np.load(hp) as hd:
+                    zf = np.asarray(hd["zf"], dtype=np.float64) if "zf" in hd else None
+                    airdens = np.asarray(hd["airdens"], dtype=np.float64) if "airdens" in hd else None
+                    rhoj = np.asarray(hd["rhoj"], dtype=np.float64) if "rhoj" in hd else None
+                    pres_atm = np.asarray(hd["pres"], dtype=np.float64) if "pres" in hd else None
+                    h2o_ppmv = np.asarray(hd["h2o"], dtype=np.float64) if "h2o" in hd else None
+                    prsfc = extract_surface_pressure(hd)
+
+                air_mass = compute_layer_air_mass(
+                    zf, airdens, rhoj=rhoj, x3face=x3face, msfd2=msfd2
+                )
+                if airdens is not None and zf is not None and rhoj is not None:
+                    m_rj = compute_layer_air_mass_from_rhoj(rhoj, x3face, msfd2=msfd2)
+                    chk_m = crosscheck_air_mass(air_mass, m_rj)
+                    max_air_mass_rel = max(max_air_mass_rel, float(chk_m["max_layer_rel_diff"]))
+                p_edges = compute_interface_pressures(
+                    air_mass, vgtop=vgtop, h2o_ppmv=h2o_ppmv
+                )
+                if prsfc is not None:
+                    chk_p = crosscheck_hydrostatic_pressure(
+                        p_edges, prsfc_pa=prsfc, pres_atm=pres_atm
+                    )
+                    if chk_p["max_sfc_rel_diff"] is not None:
+                        max_psfc_rel = max(max_psfc_rel, float(chk_p["max_sfc_rel_diff"]))
+
+                op_h = build_tempo_hour_operator(
+                    pix_h,
+                    proj=proj,
+                    air_mass_3d=air_mass,
+                    p_edges_3d=p_edges,
+                    species_idx=sp_idx,
+                    footprint=prod.footprint,
+                    subsample_n=prod.subsample_n,
+                    boundary_cells=prod.boundary_cells,
+                    superobs=prod.superobs,
+                    surface_handling=prod.surface_handling,
+                    rel_repr=rel_repr,
+                    weight=prod.weight,
+                    product_name=prod.type,
+                )
+                hourly_ops.append(op_h)
+
+            info = _save_padded_product_hours(
+                obs_dir,
+                hourly_ops,
+                product_type=prod.type,
+                qa_rejection_fraction=qa_rej_frac,
+                extra_meta={
+                    "qa_min": prod.qa_min,
+                    "column_var": pixels_tempo.column_var,
+                    "uncertainty_var": pixels_tempo.uncertainty_var,
+                    "footprint": prod.footprint,
+                    "subsample_n": prod.subsample_n,
+                    "superobs": prod.superobs,
+                    "surface_handling": prod.surface_handling,
+                    "boundary_cells": prod.boundary_cells,
+                    "pixels_in_roi": pixels_tempo.n_total_raw,
+                    "pixels_qa_rejected": pixels_tempo.n_qa_rejected,
+                    "max_air_mass_crosscheck_rel_diff": max_air_mass_rel,
+                    "max_hydrostatic_psfc_rel_diff": max_psfc_rel,
+                },
+                compress=compress,
+            )
+            products_info.append(info)
+
+        elif prod.type == "tropomi_hcho":
+            if "FORM" not in species_index_map:
+                raise ValueError("Model bundle species_names lacks 'FORM' required for tropomi_hcho.")
+            form_idx = int(species_index_map["FORM"])
+            rel_repr = float(prod.error.get("rel_repr", 0.1))
+
+            pixels_hcho = read_tropomi_hcho_directory(
+                prod.input_dir,
+                qa_min=prod.qa_min,
+                lat_bounds=lat_bounds,
+                lon_bounds=lon_bounds,
+                t_min_utc=t_min_utc,
+                t_max_utc=t_max_utc,
+            )
+            qa_rej_frac = (
+                float(pixels_hcho.n_qa_rejected) / float(pixels_hcho.n_total_raw)
+                if pixels_hcho.n_total_raw > 0
+                else 0.0
+            )
+            h_idx_pix = map_utc_to_model_hour(pixels_hcho.time_utc, hour_start_epochs)
+
+            hourly_ops = []
+            max_air_mass_rel = 0.0
+            max_psfc_rel = 0.0
+            for h in range(n_hours):
+                in_h = h_idx_pix == h
+                if not np.any(in_h):
+                    hourly_ops.append(
+                        {
+                            "y": np.zeros((0,), dtype=np.float64),
+                            "sigma": np.zeros((0,), dtype=np.float64),
+                            "row": np.zeros((0,), dtype=np.int32),
+                            "flat_idx": np.zeros((0,), dtype=np.int32),
+                            "w": np.zeros((0,), dtype=np.float64),
+                            "offset": np.zeros((0,), dtype=np.float64),
+                            "lat": np.zeros((0,), dtype=np.float64),
+                            "lon": np.zeros((0,), dtype=np.float64),
+                            "time_utc": np.zeros((0,), dtype=np.float64),
+                            "cell_j": np.zeros((0,), dtype=np.int32),
+                            "cell_i": np.zeros((0,), dtype=np.int32),
+                            "n_pixels": np.zeros((0,), dtype=np.int32),
+                            "site_id": np.zeros((0,), dtype=str),
+                            "product": "tropomi_hcho",
+                            "species_index": form_idx,
+                            "field_source": "aconc",
+                            "operator_kind": "linear",
+                            "weight": float(prod.weight),
+                            "units": "mol m^-2",
+                            "is_surface": False,
+                        }
+                    )
+                    continue
+
+                pix_h = _slice_tropomi_hcho_pixels(pixels_hcho, in_h)
+                hp = bundle_dir / "hourly" / f"hour_{h:04d}.npz"
+                with np.load(hp) as hd:
+                    zf = np.asarray(hd["zf"], dtype=np.float64) if "zf" in hd else None
+                    airdens = np.asarray(hd["airdens"], dtype=np.float64) if "airdens" in hd else None
+                    rhoj = np.asarray(hd["rhoj"], dtype=np.float64) if "rhoj" in hd else None
+                    pres_atm = np.asarray(hd["pres"], dtype=np.float64) if "pres" in hd else None
+                    h2o_ppmv = np.asarray(hd["h2o"], dtype=np.float64) if "h2o" in hd else None
+                    prsfc = extract_surface_pressure(hd)
+
+                air_mass = compute_layer_air_mass(
+                    zf, airdens, rhoj=rhoj, x3face=x3face, msfd2=msfd2
+                )
+                if airdens is not None and zf is not None and rhoj is not None:
+                    m_rj = compute_layer_air_mass_from_rhoj(rhoj, x3face, msfd2=msfd2)
+                    chk_m = crosscheck_air_mass(air_mass, m_rj)
+                    max_air_mass_rel = max(max_air_mass_rel, float(chk_m["max_layer_rel_diff"]))
+                p_edges = compute_interface_pressures(
+                    air_mass, vgtop=vgtop, h2o_ppmv=h2o_ppmv
+                )
+                if prsfc is not None:
+                    chk_p = crosscheck_hydrostatic_pressure(
+                        p_edges, prsfc_pa=prsfc, pres_atm=pres_atm
+                    )
+                    if chk_p["max_sfc_rel_diff"] is not None:
+                        max_psfc_rel = max(max_psfc_rel, float(chk_p["max_sfc_rel_diff"]))
+
+                op_h = build_tropomi_hcho_hour_operator(
+                    pix_h,
+                    proj=proj,
+                    air_mass_3d=air_mass,
+                    p_edges_3d=p_edges,
+                    form_species_idx=form_idx,
+                    footprint=prod.footprint,
+                    subsample_n=prod.subsample_n,
+                    boundary_cells=prod.boundary_cells,
+                    superobs=prod.superobs,
+                    surface_handling=prod.surface_handling,
+                    rel_repr=rel_repr,
+                    weight=prod.weight,
+                )
+                hourly_ops.append(op_h)
+
+            info = _save_padded_product_hours(
+                obs_dir,
+                hourly_ops,
+                product_type="tropomi_hcho",
+                qa_rejection_fraction=qa_rej_frac,
+                extra_meta={
+                    "qa_min": prod.qa_min,
+                    "precision_var": pixels_hcho.precision_var,
+                    "footprint": prod.footprint,
+                    "subsample_n": prod.subsample_n,
+                    "superobs": prod.superobs,
+                    "surface_handling": prod.surface_handling,
+                    "boundary_cells": prod.boundary_cells,
+                    "pixels_in_roi": pixels_hcho.n_total_raw,
+                    "pixels_qa_rejected": pixels_hcho.n_qa_rejected,
                     "max_air_mass_crosscheck_rel_diff": max_air_mass_rel,
                     "max_hydrostatic_psfc_rel_diff": max_psfc_rel,
                 },
