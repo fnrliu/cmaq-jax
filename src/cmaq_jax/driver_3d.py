@@ -6378,8 +6378,6 @@ def run_hourly_hvp(
                 ros3_diag_fwd_hours += 1
                 ros3_diag_fwd = _merge_opt_ros3_step_diagnostics(ros3_diag_fwd, out_h.ros3_diag)
             _abort_if_ros3_unfinished(ros3_diag_fwd, out_h.ros3_diag, phase="forward", hour=h)
-            if on_forward_hour is not None:
-                on_forward_hour(h, out_h, aux_h)
             fwd_total_loss = fwd_total_loss + loss_h
             fwd_total_loss_dot = fwd_total_loss_dot + loss_dot_h
             state_cur = out_h.state_end
