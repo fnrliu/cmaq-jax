@@ -315,28 +315,74 @@ def read_aqs_csv_file(
 
     records: list[AQSRecord] = []
     stats = {"rows_total": 0, "rows_accepted": 0, "rows_invalid": 0, "rows_out_of_time": 0}
-    p = Path(path)
+    p = Path(path).expanduser()
+
+    # Precompute allowed YYYY-MM-DD GMT dates when [t_min_utc, t_max_utc) is given
+    # so full-year US AQS files (~10M rows) skip out-of-window rows without strptime.
+    allowed_gmt_dates: set[str] | None = None
+    if t_min_utc is not None and t_max_utc is not None and float(t_max_utc) > float(t_min_utc):
+        d0 = datetime.fromtimestamp(float(t_min_utc), tz=timezone.utc).date()
+        d1 = datetime.fromtimestamp(float(t_max_utc) - 1.0e-6, tz=timezone.utc).date()
+        allowed_gmt_dates = set()
+        cur = d0
+        while cur <= d1:
+            allowed_gmt_dates.add(cur.isoformat())
+            cur += timedelta(days=1)
 
     for stream in _iter_csv_text_streams(p):
-        reader = csv.DictReader(stream)
-        for raw_row in reader:
-            stats["rows_total"] += 1
-            row = _normalize_row(raw_row)
+        reader = csv.reader(stream)
+        header = next(reader, None)
+        if header is None:
+            continue
+        col_idx = {str(h).strip().lower(): i for i, h in enumerate(header)}
+        idx_pcode = col_idx.get("parameter code", -1)
+        idx_val = col_idx.get("sample measurement", -1)
+        idx_lat = col_idx.get("latitude", -1)
+        idx_lon = col_idx.get("longitude", -1)
+        idx_unit = col_idx.get("units of measure", -1)
+        idx_qual = col_idx.get("qualifier", -1)
+        idx_dgmt = col_idx.get("date gmt", -1)
+        idx_tgmt = col_idx.get("time gmt", -1)
+        idx_dloc = col_idx.get("date local", -1)
+        idx_tloc = col_idx.get("time local", -1)
+        idx_goff = col_idx.get("gmt offset", col_idx.get("gmt_offset", col_idx.get("utc offset", -1)))
+        idx_st = col_idx.get("state code", -1)
+        idx_cty = col_idx.get("county code", -1)
+        idx_site = col_idx.get("site num", -1)
+        idx_poc = col_idx.get("poc", -1)
 
-            pcode = row.get("parameter code", "")
+        if idx_pcode < 0 or idx_val < 0 or idx_lat < 0 or idx_lon < 0:
+            continue
+
+        use_fast_gmt = (allowed_gmt_dates is not None) and (idx_dgmt >= 0) and (idx_tgmt >= 0)
+        n_cols_min = max(idx_pcode, idx_val, idx_lat, idx_lon)
+
+        for raw_cells in reader:
+            stats["rows_total"] += 1
+            if len(raw_cells) <= n_cols_min:
+                stats["rows_invalid"] += 1
+                continue
+
+            if use_fast_gmt:
+                dg_raw = raw_cells[idx_dgmt].strip()
+                if dg_raw and dg_raw not in allowed_gmt_dates:  # type: ignore[operator]
+                    stats["rows_out_of_time"] += 1
+                    continue
+
+            pcode = raw_cells[idx_pcode].strip()
             if pcode not in code_to_species:
                 continue
             sp = code_to_species[pcode]
 
-            if drop_qualified and row.get("qualifier", ""):
+            if drop_qualified and idx_qual >= 0 and raw_cells[idx_qual].strip():
                 stats["rows_invalid"] += 1
                 continue
 
             try:
-                val_raw = float(row["sample measurement"])
-                lat = float(row["latitude"])
-                lon = float(row["longitude"])
-            except (KeyError, ValueError):
+                val_raw = float(raw_cells[idx_val])
+                lat = float(raw_cells[idx_lat])
+                lon = float(raw_cells[idx_lon])
+            except ValueError:
                 stats["rows_invalid"] += 1
                 continue
 
@@ -345,15 +391,11 @@ def read_aqs_csv_file(
                 continue
 
             # Resolve UTC timestamp (hour-beginning)
-            date_gmt = row.get("date gmt", "")
-            time_gmt = row.get("time gmt", "")
-            date_loc = row.get("date local", "")
-            time_loc = row.get("time local", "")
-            gmt_off_str = (
-                row.get("gmt offset", "")
-                or row.get("gmt_offset", "")
-                or row.get("utc offset", "")
-            )
+            date_gmt = raw_cells[idx_dgmt].strip() if idx_dgmt >= 0 else ""
+            time_gmt = raw_cells[idx_tgmt].strip() if idx_tgmt >= 0 else ""
+            date_loc = raw_cells[idx_dloc].strip() if idx_dloc >= 0 else ""
+            time_loc = raw_cells[idx_tloc].strip() if idx_tloc >= 0 else ""
+            gmt_off_str = raw_cells[idx_goff].strip() if idx_goff >= 0 else ""
             try:
                 if date_gmt and time_gmt:
                     t_utc = aqs_gmt_to_utc_epoch(date_gmt, time_gmt)
@@ -373,13 +415,13 @@ def read_aqs_csv_file(
                 stats["rows_out_of_time"] += 1
                 continue
 
-            raw_unit = row.get("units of measure", "")
+            raw_unit = raw_cells[idx_unit].strip() if idx_unit >= 0 else ""
             val_conv = _convert_aqs_unit(val_raw, raw_unit, sp)
 
-            state = row.get("state code", "00").zfill(2)
-            county = row.get("county code", "000").zfill(3)
-            site = row.get("site num", "0000").zfill(4)
-            poc = row.get("poc", "1")
+            state = (raw_cells[idx_st].strip() if idx_st >= 0 else "00").zfill(2)
+            county = (raw_cells[idx_cty].strip() if idx_cty >= 0 else "000").zfill(3)
+            site = (raw_cells[idx_site].strip() if idx_site >= 0 else "0000").zfill(4)
+            poc = (raw_cells[idx_poc].strip() if idx_poc >= 0 else "1") or "1"
             site_id = f"{state}-{county}-{site}-{poc}"
 
             records.append(
