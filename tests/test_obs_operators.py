@@ -1376,3 +1376,234 @@ def test_p5_viirs_deep_blue_aod_reader_operator_and_return_aod_550(tmp_path: Pat
     assert float(np.min(np.asarray(hr_on.aod_550))) >= 0.0
     # Bitwise-identical physics: return_aod_550=True does not alter aconc
     assert np.asarray(hr_off.aconc).tobytes() == np.asarray(hr_on.aconc).tobytes()
+
+
+def test_p4_tropess_cris_nh3_reader_operator_gradient_and_cli(tmp_path: Path) -> None:
+    """P4 NASA TROPESS CrIS NH3 V1: reader, missing bottom level, exact a-priori recovery, AD grad vs FD, and CLI."""
+    import importlib.util
+
+    netCDF4 = pytest.importorskip("netCDF4")
+
+    from cmaq_jax.obs.cost import obs_batch_cost
+    from cmaq_jax.obs.operators import apply_cris_log
+    from cmaq_jax.obs.readers.aod import TAI93_TO_UTC_LEAP_S, TAI93_UNIX_EPOCH
+    from cmaq_jax.obs.readers.cris import (
+        build_cris_nh3_hour_operator,
+        read_cris_nh3_file,
+    )
+
+    proj = _small_proj(ny=8, nx=8)
+    nz, ny, nx = 5, proj.ny, proj.nx
+    lat_grid, lon_grid = proj.cell_center_latlon()
+    p_mid_1d = np.array([980_000.0, 850_000.0, 700_000.0, 500_000.0, 250_000.0]) * 0.1  # Pa: 980..250 hPa
+    p_mid_3d = np.broadcast_to(p_mid_1d[:, None, None], (nz, ny, nx)).copy()
+
+    # Create a synthetic TROPESS CrIS NH3 V1 NetCDF-4 file with 3 soundings (n_lev=5):
+    #   sounding 0: all 5 levels valid, DOF=0.8 (accepted)
+    #   sounding 1: level 0 missing (-999.0, elevated terrain), DOF=0.5 (accepted)
+    #   sounding 2: DOF=0.02 < 0.1 (rejected)
+    cris_dir = tmp_path / "raw_cris"
+    cris_dir.mkdir()
+    nc_path = cris_dir / "TROPESS_CrIS-JPSS1_L2_Standard_NH3_20220701_TEST.nc"
+    t_utc_ref = datetime(2022, 7, 1, 18, 25, 0, tzinfo=timezone.utc).timestamp()
+    tai93_val = (t_utc_ref - TAI93_UNIX_EPOCH) + TAI93_TO_UTC_LEAP_S
+
+    p_hpa = np.array(
+        [
+            [980.0, 850.0, 700.0, 500.0, 250.0],
+            [-999.0, 850.0, 700.0, 500.0, 250.0],
+            [980.0, 850.0, 700.0, 500.0, 250.0],
+        ],
+        dtype=np.float32,
+    )
+    xa_arr = np.array(
+        [
+            [1.0e-8, 5.0e-9, 2.0e-9, 5.0e-10, 5.0e-11],
+            [-999.0, 4.0e-9, 1.5e-9, 4.0e-10, 4.0e-11],
+            [1.0e-8, 5.0e-9, 2.0e-9, 5.0e-10, 5.0e-11],
+        ],
+        dtype=np.float32,
+    )
+    x_arr = xa_arr.copy()
+    x_arr[0] = xa_arr[0] * 1.5
+    x_arr[1, 1:] = xa_arr[1, 1:] * 0.8
+
+    ak_base = np.array(
+        [
+            [0.05, 0.05, 0.02, 0.00, 0.00],
+            [0.05, 0.25, 0.15, 0.05, 0.00],
+            [0.02, 0.15, 0.35, 0.10, 0.02],
+            [0.00, 0.05, 0.10, 0.12, 0.02],
+            [0.00, 0.00, 0.02, 0.02, 0.01],
+        ],
+        dtype=np.float32,
+    )
+    ak_arr = np.stack([ak_base, ak_base.copy(), ak_base.copy()], axis=0)
+    ak_arr[1, 0, :] = -999.0
+    ak_arr[1, :, 0] = -999.0
+
+    # Positive-definite observation error covariance in ln(VMR)
+    oe_base = np.diag([0.16, 0.25, 0.36, 0.25, 0.09]).astype(np.float32)
+    oe_base[1, 2] = oe_base[2, 1] = 0.10
+    oe_arr = np.stack([oe_base, oe_base.copy(), oe_base.copy()], axis=0)
+    oe_arr[1, 0, :] = -999.0
+    oe_arr[1, :, 0] = -999.0
+
+    with netCDF4.Dataset(str(nc_path), "w") as ds:
+        ds.createDimension("target", 3)
+        ds.createDimension("level", 5)
+        ds.createVariable("latitude", "f4", ("target",))[:] = [
+            lat_grid[4, 4],
+            lat_grid[4, 5],
+            lat_grid[3, 3],
+        ]
+        ds.createVariable("longitude", "f4", ("target",))[:] = [
+            lon_grid[4, 4],
+            lon_grid[4, 5],
+            lon_grid[3, 3],
+        ]
+        ds.createVariable("time", "f8", ("target",))[:] = tai93_val
+        ds.createVariable("target_id", "i8", ("target",))[:] = [1001, 1002, 1003]
+        vp = ds.createVariable("pressure", "f4", ("target", "level"), fill_value=np.float32(-999.0))
+        vp.units = "hPa"
+        vp[:] = p_hpa
+        ds.createVariable("x", "f4", ("target", "level"), fill_value=np.float32(-999.0))[:] = x_arr
+        ops = ds.createGroup("observation_ops")
+        ops.createVariable("xa", "f4", ("target", "level"), fill_value=np.float32(-999.0))[:] = xa_arr
+        ops.createVariable(
+            "averaging_kernel", "f4", ("target", "level", "level"), fill_value=np.float32(-999.0)
+        )[:] = ak_arr
+        ops.createVariable(
+            "observation_error", "f4", ("target", "level", "level"), fill_value=np.float32(-999.0)
+        )[:] = oe_arr
+        ops.createVariable("signal_dof", "f4", ("target",))[:] = [0.80, 0.50, 0.02]
+
+    snd = read_cris_nh3_file(nc_path, qa_min=0.1)
+    assert snd.n_total_raw == 3
+    assert snd.n_qa_rejected == 1
+    assert snd.lat.size == 2
+
+    op = build_cris_nh3_hour_operator(
+        snd,
+        proj=proj,
+        p_mid_3d=p_mid_3d,
+        nh3_species_idx=0,
+        field_source="nr_aconc",
+        horizontal="nearest",
+        boundary_cells=1,
+        rel_repr=0.1,
+    )
+    assert op["operator_kind"] == "cris_log"
+    assert op["field_source"] == "nr_aconc"
+    assert op["y"].size == 2
+    assert op["cris_ak"].shape == (2, 5, 5)
+
+    batch, _ = pad_obs_batch(
+        y=op["y"],
+        sigma=op["sigma"],
+        row=op["row"],
+        flat_idx=op["flat_idx"],
+        w=op["w"],
+        offset=op["offset"],
+        cris_ln_xa=op["cris_ln_xa"],
+        cris_ak=op["cris_ak"],
+        cris_col_w=op["cris_col_w"],
+        cris_floor=op["cris_floor"],
+        n_obs_max=4,
+        n_nnz_max=max(1, op["row"].size + 5),
+        product="cris_nh3",
+        species_index=0,
+        field_source="nr_aconc",
+        operator_kind="cris_log",
+    )
+
+    # 1. Exact a-priori recovery when model NH3 == xa (converted from VMR to ppmV via * 1e6)
+    nh3_ap = np.full((nz, ny, nx), 1.0e-3, dtype=np.float64)
+    nh3_ap[:, 4, 4] = xa_arr[0].astype(np.float64) * 1.0e6
+    nh3_ap[1:, 4, 5] = xa_arr[1, 1:].astype(np.float64) * 1.0e6
+    nh3_ap[0, 4, 5] = 999.0  # Below-surface level must have ZERO effect on sounding 1!
+    h_ap = np.asarray(apply_cris_log(jnp.asarray(nh3_ap), batch))
+    expected_ln_xa = np.sum(op["cris_col_w"] * op["cris_ln_xa"], axis=-1)
+    np.testing.assert_allclose(h_ap[:2], expected_ln_xa, rtol=1.0e-12, atol=1.0e-13)
+
+    # 2. Gradient of obs_batch_cost w.r.t. model NH3 matches central finite differences (rtol 1e-5)
+    rng = np.random.default_rng(404)
+    nh3_test = jnp.asarray(rng.uniform(1.0e-4, 2.0e-2, size=(nz, ny, nx)), dtype=jnp.float64)
+    grad_fn = jax.grad(lambda f: obs_batch_cost(apply_cris_log(f, batch), batch))
+    g_ad = np.asarray(grad_fn(nh3_test))
+    assert np.all(np.isfinite(g_ad))
+    # Below-surface cell (0, 4, 5) has zero gradient because level 0 is masked for sounding 1
+    assert g_ad[0, 4, 5] == 0.0
+    eps = 1.0e-6
+    for k, j, i in [(2, 4, 4), (1, 4, 5), (3, 4, 5)]:
+        f_p = nh3_test.at[k, j, i].add(eps)
+        f_m = nh3_test.at[k, j, i].add(-eps)
+        fd = float((obs_batch_cost(apply_cris_log(f_p, batch), batch) - obs_batch_cost(apply_cris_log(f_m, batch), batch)) / (2.0 * eps))
+        np.testing.assert_allclose(g_ad[k, j, i], fd, rtol=1.0e-5, atol=1.0e-10)
+
+    # 3. End-to-end preprocess_obs.py with NH3 in nr_names + uniform padded shapes on empty hour 1
+    model_dir = tmp_path / "model_cris"
+    (model_dir / "hourly").mkdir(parents=True)
+    np.savez(
+        model_dir / "grid.npz",
+        dx1=np.asarray(proj.xcell),
+        dx2=np.asarray(proj.ycell),
+        x3face=np.linspace(1.0, 0.0, nz + 1),
+        lat=lat_grid.astype(np.float32),
+        lon=lon_grid.astype(np.float32),
+        gdtyp=np.asarray(2, dtype=np.int32),
+        p_alp=np.asarray(proj.p_alp),
+        p_bet=np.asarray(proj.p_bet),
+        p_gam=np.asarray(proj.p_gam),
+        xcent=np.asarray(proj.xcent),
+        ycent=np.asarray(proj.ycent),
+        xorig=np.asarray(proj.xorig),
+        yorig=np.asarray(proj.yorig),
+        xcell=np.asarray(proj.xcell),
+        ycell=np.asarray(proj.ycell),
+        vgtop=np.asarray(5_000.0),
+        gdnam=np.asarray("TEST_CRIS"),
+        mech_name=np.asarray("cb6r5_ae7_aq"),
+        sdate=np.asarray(2022182, dtype=np.int32),
+        stime=np.asarray(180000, dtype=np.int32),
+        tstep=np.asarray(10000, dtype=np.int32),
+        n_hours=np.asarray(2, dtype=np.int32),
+        hour_jdate=np.asarray([2022182, 2022182], dtype=np.int32),
+        hour_jtime=np.asarray([180000, 190000], dtype=np.int32),
+        species_names=np.asarray(["O3", "NO2"], dtype=str),
+        nr_names=np.asarray(["NH3"], dtype=str),
+    )
+    for h in range(2):
+        np.savez(
+            model_dir / "hourly" / f"hour_{h:04d}.npz",
+            temp=np.full((nz, ny, nx), 295.0, dtype=np.float32),
+            pres=(p_mid_3d / 101_325.0).astype(np.float32),
+        )
+    obs_out = tmp_path / "obs_cris_out"
+    cfg_yaml = tmp_path / "cris.yaml"
+    cfg_yaml.write_text(
+        f"bundle_dir: {model_dir}\n"
+        "observations:\n"
+        f"  obs_bundle_dir: {obs_out}\n"
+        "  products:\n"
+        "    - type: cris_nh3\n"
+        f"      input_dir: {cris_dir}\n"
+        "      boundary_cells: 1\n",
+        encoding="utf-8",
+    )
+    spec_p = importlib.util.spec_from_file_location(
+        "_preprocess_obs_cris", Path(__file__).resolve().parents[1] / "scripts" / "preprocess_obs.py"
+    )
+    mod_p = importlib.util.module_from_spec(spec_p)  # type: ignore[arg-type]
+    spec_p.loader.exec_module(mod_p)  # type: ignore[union-attr]
+    res = mod_p.main([str(cfg_yaml)])
+    assert res["products"][0]["product"] == "cris_nh3"
+    assert res["products"][0]["counts_per_hour"] == [2, 0]
+
+    loader = ObsBundleLoader(obs_out, model_bundle_dir=model_dir, expected_grid_shape=(nz, ny, nx))
+    b0 = loader.load_hour_batches(0)[0]
+    b1 = loader.load_hour_batches(1)[0]
+    assert b0.field_source == "nr_aconc" and b0.species_index == 0
+    assert b0.cris_ak.shape == b1.cris_ak.shape == (2, 5, 5)
+    assert b0.cris_ln_xa.shape == b1.cris_ln_xa.shape == (2, 5)
+    assert float(obs_batch_cost(apply_cris_log(nh3_test, b1), b1)) == 0.0

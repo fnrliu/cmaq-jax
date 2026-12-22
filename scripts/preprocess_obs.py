@@ -55,6 +55,11 @@ from cmaq_jax.obs.readers.aqs import (
     map_utc_to_model_hour,
     read_aqs_directory,
 )
+from cmaq_jax.obs.readers.cris import (
+    CrISNH3Soundings,
+    build_cris_nh3_hour_operator,
+    read_cris_nh3_directory,
+)
 from cmaq_jax.obs.readers.tropomi import (
     TROPOMIHCHOPixels,
     TROPOMINO2Pixels,
@@ -228,6 +233,25 @@ def _slice_viirs_aod_pixels(pix: VIIRSAODPixels, mask: np.ndarray) -> VIIRSAODPi
     )
 
 
+def _slice_cris_soundings(snd: CrISNH3Soundings, mask: np.ndarray) -> CrISNH3Soundings:
+    """Subset a :class:`CrISNH3Soundings` object by a boolean index mask."""
+    return CrISNH3Soundings(
+        x=snd.x[mask],
+        xa=snd.xa[mask],
+        ak=snd.ak[mask],
+        obs_err=snd.obs_err[mask],
+        pressure_pa=snd.pressure_pa[mask],
+        signal_dof=snd.signal_dof[mask],
+        lat=snd.lat[mask],
+        lon=snd.lon[mask],
+        time_utc=snd.time_utc[mask],
+        target_id=snd.target_id[mask],
+        n_total_raw=int(np.sum(mask)),
+        n_qa_rejected=0,
+        error_var=snd.error_var,
+    )
+
+
 def _save_padded_product_hours(
     obs_bundle_dir: Path,
     hourly_ops: Sequence[Mapping[str, Any]],
@@ -266,6 +290,10 @@ def _save_padded_product_hours(
             operator_kind=str(op["operator_kind"]),
             weight=weight,
             units=units,
+            cris_ln_xa=op.get("cris_ln_xa"),
+            cris_ak=op.get("cris_ak"),
+            cris_col_w=op.get("cris_col_w"),
+            cris_floor=float(op.get("cris_floor", 1.0e-6)),
             lat=op.get("lat"),
             lon=op.get("lon"),
             time_utc=op.get("time_utc"),
@@ -318,6 +346,12 @@ def preprocess_observations(
             "re-preprocess with current preprocess_cmaq.py."
         )
     species_index_map = {str(s): i for i, s in enumerate(species_names)}  # type: ignore[arg-type]
+    nr_names = grid_meta.get("nr_names")
+    nr_index_map = (
+        {str(s): i for i, s in enumerate(nr_names)}  # type: ignore[arg-type]
+        if nr_names is not None
+        else {}
+    )
 
     t_min_utc = float(hour_start_epochs[0])
     t_max_utc = float(hour_start_epochs[-1]) + 3600.0
@@ -559,6 +593,114 @@ def preprocess_observations(
             )
             products_info.append(info)
 
+        elif prod.type == "cris_nh3":
+            if "NH3" in species_index_map:
+                nh3_idx = int(species_index_map["NH3"])
+                nh3_src = "aconc"
+            elif "NH3" in nr_index_map:
+                nh3_idx = int(nr_index_map["NH3"])
+                nh3_src = "nr_aconc"
+            else:
+                raise ValueError(
+                    "Model bundle lacks 'NH3' in both species_names and nr_names required for cris_nh3."
+                )
+            rel_repr = float(prod.error.get("rel_repr", 0.1))
+
+            soundings = read_cris_nh3_directory(
+                prod.input_dir,
+                qa_min=prod.qa_min,
+                lat_bounds=lat_bounds,
+                lon_bounds=lon_bounds,
+                t_min_utc=t_min_utc,
+                t_max_utc=t_max_utc,
+            )
+            qa_rej_frac = (
+                float(soundings.n_qa_rejected) / float(soundings.n_total_raw)
+                if soundings.n_total_raw > 0
+                else 0.0
+            )
+            h_idx_snd = map_utc_to_model_hour(soundings.time_utc, hour_start_epochs)
+            n_lev_cris = int(soundings.x.shape[1])
+
+            hourly_ops = []
+            for h in range(n_hours):
+                in_h = h_idx_snd == h
+                if not np.any(in_h):
+                    hourly_ops.append(
+                        {
+                            "y": np.zeros((0,), dtype=np.float64),
+                            "sigma": np.zeros((0,), dtype=np.float64),
+                            "row": np.zeros((0,), dtype=np.int32),
+                            "flat_idx": np.zeros((0,), dtype=np.int32),
+                            "w": np.zeros((0,), dtype=np.float64),
+                            "offset": np.zeros((0,), dtype=np.float64),
+                            "cris_ln_xa": np.zeros((0, n_lev_cris), dtype=np.float64),
+                            "cris_ak": np.zeros((0, n_lev_cris, n_lev_cris), dtype=np.float64),
+                            "cris_col_w": np.zeros((0, n_lev_cris), dtype=np.float64),
+                            "cris_floor": 1.0e-15,
+                            "lat": np.zeros((0,), dtype=np.float64),
+                            "lon": np.zeros((0,), dtype=np.float64),
+                            "time_utc": np.zeros((0,), dtype=np.float64),
+                            "cell_j": np.zeros((0,), dtype=np.int32),
+                            "cell_i": np.zeros((0,), dtype=np.int32),
+                            "n_pixels": np.zeros((0,), dtype=np.int32),
+                            "site_id": np.zeros((0,), dtype=str),
+                            "product": "cris_nh3",
+                            "species_index": nh3_idx,
+                            "field_source": nh3_src,
+                            "operator_kind": "cris_log",
+                            "weight": float(prod.weight),
+                            "units": "ln(VMR)",
+                            "is_surface": False,
+                        }
+                    )
+                    continue
+
+                snd_h = _slice_cris_soundings(soundings, in_h)
+                hp = bundle_dir / "hourly" / f"hour_{h:04d}.npz"
+                with np.load(hp) as hd:
+                    if "pres" in hd:
+                        p_mid_3d = np.asarray(hd["pres"], dtype=np.float64) * 101325.0
+                    else:
+                        zf = np.asarray(hd["zf"], dtype=np.float64) if "zf" in hd else None
+                        airdens = np.asarray(hd["airdens"], dtype=np.float64) if "airdens" in hd else None
+                        rhoj = np.asarray(hd["rhoj"], dtype=np.float64) if "rhoj" in hd else None
+                        h2o_ppmv = np.asarray(hd["h2o"], dtype=np.float64) if "h2o" in hd else None
+                        am = compute_layer_air_mass(zf, airdens, rhoj=rhoj, x3face=x3face, msfd2=msfd2)
+                        pe = compute_interface_pressures(am, vgtop=vgtop, h2o_ppmv=h2o_ppmv)
+                        p_mid_3d = 0.5 * (pe[:-1] + pe[1:])
+
+                op_h = build_cris_nh3_hour_operator(
+                    snd_h,
+                    proj=proj,
+                    p_mid_3d=p_mid_3d,
+                    nh3_species_idx=nh3_idx,
+                    field_source=nh3_src,
+                    horizontal=prod.horizontal,
+                    boundary_cells=prod.boundary_cells,
+                    rel_repr=rel_repr,
+                    weight=prod.weight,
+                )
+                hourly_ops.append(op_h)
+
+            info = _save_padded_product_hours(
+                obs_dir,
+                hourly_ops,
+                product_type="cris_nh3",
+                qa_rejection_fraction=qa_rej_frac,
+                extra_meta={
+                    "qa_min_signal_dof": prod.qa_min,
+                    "field_source": nh3_src,
+                    "horizontal": prod.horizontal,
+                    "boundary_cells": prod.boundary_cells,
+                    "error_var": soundings.error_var,
+                    "soundings_in_roi": soundings.n_total_raw,
+                    "soundings_qa_rejected": soundings.n_qa_rejected,
+                },
+                compress=compress,
+            )
+            products_info.append(info)
+
         elif prod.type == "tropomi_hcho":
             if "FORM" not in species_index_map:
                 raise ValueError("Model bundle species_names lacks 'FORM' required for tropomi_hcho.")
@@ -725,6 +867,114 @@ def preprocess_observations(
                     "boundary_cells": prod.boundary_cells,
                     "pixels_in_roi": pixels_aod.n_total_raw,
                     "pixels_qa_rejected": pixels_aod.n_qa_rejected,
+                },
+                compress=compress,
+            )
+            products_info.append(info)
+
+        elif prod.type == "cris_nh3":
+            if "NH3" in species_index_map:
+                nh3_idx = int(species_index_map["NH3"])
+                nh3_src = "aconc"
+            elif "NH3" in nr_index_map:
+                nh3_idx = int(nr_index_map["NH3"])
+                nh3_src = "nr_aconc"
+            else:
+                raise ValueError(
+                    "Model bundle lacks 'NH3' in both species_names and nr_names required for cris_nh3."
+                )
+            rel_repr = float(prod.error.get("rel_repr", 0.1))
+
+            soundings = read_cris_nh3_directory(
+                prod.input_dir,
+                qa_min=prod.qa_min,
+                lat_bounds=lat_bounds,
+                lon_bounds=lon_bounds,
+                t_min_utc=t_min_utc,
+                t_max_utc=t_max_utc,
+            )
+            qa_rej_frac = (
+                float(soundings.n_qa_rejected) / float(soundings.n_total_raw)
+                if soundings.n_total_raw > 0
+                else 0.0
+            )
+            h_idx_snd = map_utc_to_model_hour(soundings.time_utc, hour_start_epochs)
+            n_lev_cris = int(soundings.x.shape[1])
+
+            hourly_ops = []
+            for h in range(n_hours):
+                in_h = h_idx_snd == h
+                if not np.any(in_h):
+                    hourly_ops.append(
+                        {
+                            "y": np.zeros((0,), dtype=np.float64),
+                            "sigma": np.zeros((0,), dtype=np.float64),
+                            "row": np.zeros((0,), dtype=np.int32),
+                            "flat_idx": np.zeros((0,), dtype=np.int32),
+                            "w": np.zeros((0,), dtype=np.float64),
+                            "offset": np.zeros((0,), dtype=np.float64),
+                            "cris_ln_xa": np.zeros((0, n_lev_cris), dtype=np.float64),
+                            "cris_ak": np.zeros((0, n_lev_cris, n_lev_cris), dtype=np.float64),
+                            "cris_col_w": np.zeros((0, n_lev_cris), dtype=np.float64),
+                            "cris_floor": 1.0e-15,
+                            "lat": np.zeros((0,), dtype=np.float64),
+                            "lon": np.zeros((0,), dtype=np.float64),
+                            "time_utc": np.zeros((0,), dtype=np.float64),
+                            "cell_j": np.zeros((0,), dtype=np.int32),
+                            "cell_i": np.zeros((0,), dtype=np.int32),
+                            "n_pixels": np.zeros((0,), dtype=np.int32),
+                            "site_id": np.zeros((0,), dtype=str),
+                            "product": "cris_nh3",
+                            "species_index": nh3_idx,
+                            "field_source": nh3_src,
+                            "operator_kind": "cris_log",
+                            "weight": float(prod.weight),
+                            "units": "ln(VMR)",
+                            "is_surface": False,
+                        }
+                    )
+                    continue
+
+                snd_h = _slice_cris_soundings(soundings, in_h)
+                hp = bundle_dir / "hourly" / f"hour_{h:04d}.npz"
+                with np.load(hp) as hd:
+                    if "pres" in hd:
+                        p_mid_3d = np.asarray(hd["pres"], dtype=np.float64) * 101325.0
+                    else:
+                        zf = np.asarray(hd["zf"], dtype=np.float64) if "zf" in hd else None
+                        airdens = np.asarray(hd["airdens"], dtype=np.float64) if "airdens" in hd else None
+                        rhoj = np.asarray(hd["rhoj"], dtype=np.float64) if "rhoj" in hd else None
+                        h2o_ppmv = np.asarray(hd["h2o"], dtype=np.float64) if "h2o" in hd else None
+                        am = compute_layer_air_mass(zf, airdens, rhoj=rhoj, x3face=x3face, msfd2=msfd2)
+                        pe = compute_interface_pressures(am, vgtop=vgtop, h2o_ppmv=h2o_ppmv)
+                        p_mid_3d = 0.5 * (pe[:-1] + pe[1:])
+
+                op_h = build_cris_nh3_hour_operator(
+                    snd_h,
+                    proj=proj,
+                    p_mid_3d=p_mid_3d,
+                    nh3_species_idx=nh3_idx,
+                    field_source=nh3_src,
+                    horizontal=prod.horizontal,
+                    boundary_cells=prod.boundary_cells,
+                    rel_repr=rel_repr,
+                    weight=prod.weight,
+                )
+                hourly_ops.append(op_h)
+
+            info = _save_padded_product_hours(
+                obs_dir,
+                hourly_ops,
+                product_type="cris_nh3",
+                qa_rejection_fraction=qa_rej_frac,
+                extra_meta={
+                    "qa_min_signal_dof": prod.qa_min,
+                    "field_source": nh3_src,
+                    "horizontal": prod.horizontal,
+                    "boundary_cells": prod.boundary_cells,
+                    "error_var": soundings.error_var,
+                    "soundings_in_roi": soundings.n_total_raw,
+                    "soundings_qa_rejected": soundings.n_qa_rejected,
                 },
                 compress=compress,
             )

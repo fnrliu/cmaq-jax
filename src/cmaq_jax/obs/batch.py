@@ -41,7 +41,7 @@ SUPPORTED_PRODUCT_TYPES: tuple[str, ...] = (
 )
 PHASE1_PRODUCT_TYPES: frozenset[str] = frozenset({"surface_aqs", "tropomi_no2"})
 IMPLEMENTED_PRODUCT_TYPES: frozenset[str] = frozenset(
-    {"surface_aqs", "tropomi_no2", "tropomi_hcho", "aod"}
+    {"surface_aqs", "tropomi_no2", "tropomi_hcho", "aod", "cris_nh3"}
 )
 
 
@@ -127,7 +127,12 @@ class ObsProductConfig:
         if isinstance(buf, bool) or int(buf) < 0:
             raise ValueError(f"boundary_cells must be a non-negative integer, got {buf!r}.")
 
-        default_qa = 0.5 if ptype in ("tropomi_hcho", "aod") else 0.75
+        if ptype == "cris_nh3":
+            default_qa = 0.1
+        elif ptype in ("tropomi_hcho", "aod"):
+            default_qa = 0.5
+        else:
+            default_qa = 0.75
         qa_min = float(norm.get("qa_min", default_qa))
         if not (0.0 <= qa_min <= 1.0):
             raise ValueError(f"qa_min must be in [0, 1], got {qa_min!r}.")
