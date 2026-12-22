@@ -54,6 +54,7 @@ from .vertical import (
     crosscheck_air_mass,
     extract_surface_pressure,
     partial_column_mol_m2,
+    tm5_midpoint_to_edges,
     tm5_pressure_edges,
 )
 
@@ -94,6 +95,7 @@ __all__ = [
     "partial_column_mol_m2",
     "save_obs_equiv_hour",
     "superob_linear_rows",
+    "tm5_midpoint_to_edges",
     "tm5_pressure_edges",
     "validate_obs_bundle_compatibility",
 ]

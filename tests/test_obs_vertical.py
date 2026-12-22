@@ -16,6 +16,7 @@ from cmaq_jax.obs.vertical import (
     crosscheck_air_mass,
     crosscheck_hydrostatic_pressure,
     partial_column_mol_m2,
+    tm5_midpoint_to_edges,
     tm5_pressure_edges,
 )
 
@@ -142,3 +143,24 @@ def test_logp_interp_matrix_exact_on_log_linear_profile() -> None:
     # Out-of-range points clamped to boundary model layers
     np.testing.assert_allclose(interp[0], prof[0], rtol=1.0e-14)
     np.testing.assert_allclose(interp[-1], prof[-1], rtol=1.0e-14)
+
+
+def test_tm5_midpoint_to_edges_round_trip() -> None:
+    """TM5 midpoint hybrid coefficients (TROPOMI HCHO) invert exactly to interface pairs."""
+    a_edge_ref = np.array([0.0, 22.8359375, 424.4140625, 1387.546875, 5000.0, 1000.0, 0.0])
+    b_edge_ref = np.array([1.0, 0.99198401, 0.969513, 0.93188101, 0.5, 0.0, 0.0])
+    a_mid = 0.5 * (a_edge_ref[:-1] + a_edge_ref[1:])
+    b_mid = 0.5 * (b_edge_ref[:-1] + b_edge_ref[1:])
+
+    a_pairs, b_pairs = tm5_midpoint_to_edges(a_mid[None, :], b_mid[None, :])
+    assert a_pairs.shape == (6, 2)
+    assert b_pairs.shape == (6, 2)
+    np.testing.assert_allclose(a_pairs[:, 0], a_edge_ref[:-1], atol=1.0e-12)
+    np.testing.assert_allclose(a_pairs[:, 1], a_edge_ref[1:], atol=1.0e-12)
+    np.testing.assert_allclose(b_pairs[:, 0], b_edge_ref[:-1], atol=1.0e-12)
+    np.testing.assert_allclose(b_pairs[:, 1], b_edge_ref[1:], atol=1.0e-12)
+
+    # Pass-through when already (n_layer, 2)
+    a_pt, b_pt = tm5_midpoint_to_edges(a_pairs, b_pairs)
+    np.testing.assert_array_equal(a_pt, a_pairs)
+    np.testing.assert_array_equal(b_pt, b_pairs)

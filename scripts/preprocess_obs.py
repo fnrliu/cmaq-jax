@@ -36,7 +36,7 @@ from cmaq_jax.io_cmaq import (
     resolve_bundle_hour_timestamp,
 )
 from cmaq_jax.obs.batch import (
-    PHASE1_PRODUCT_TYPES,
+    IMPLEMENTED_PRODUCT_TYPES,
     ObservationsConfig,
     ObsProductConfig,
     pad_obs_batch,
@@ -51,8 +51,11 @@ from cmaq_jax.obs.readers.aqs import (
     read_aqs_directory,
 )
 from cmaq_jax.obs.readers.tropomi import (
+    TROPOMIHCHOPixels,
     TROPOMINO2Pixels,
+    build_tropomi_hcho_hour_operator,
     build_tropomi_no2_hour_operator,
+    read_tropomi_hcho_directory,
     read_tropomi_no2_directory,
 )
 from cmaq_jax.obs.vertical import (
@@ -175,6 +178,30 @@ def _slice_tropomi_pixels(pix: TROPOMINO2Pixels, mask: np.ndarray) -> TROPOMINO2
         time_utc=pix.time_utc[mask],
         n_total_raw=int(np.sum(mask)),
         n_qa_rejected=0,
+        precision_var=pix.precision_var,
+    )
+
+
+def _slice_tropomi_hcho_pixels(pix: TROPOMIHCHOPixels, mask: np.ndarray) -> TROPOMIHCHOPixels:
+    """Subset a :class:`TROPOMIHCHOPixels` object by a boolean index mask."""
+    return TROPOMIHCHOPixels(
+        y=pix.y[mask],
+        precision=pix.precision[mask],
+        ak=pix.ak[mask],
+        apriori_vmr=pix.apriori_vmr[mask],
+        tropopause_idx=pix.tropopause_idx[mask],
+        tm5_a=pix.tm5_a,
+        tm5_b=pix.tm5_b,
+        surface_pressure=pix.surface_pressure[mask],
+        qa_value=pix.qa_value[mask],
+        lat=pix.lat[mask],
+        lon=pix.lon[mask],
+        lat_corners=pix.lat_corners[mask],
+        lon_corners=pix.lon_corners[mask],
+        time_utc=pix.time_utc[mask],
+        n_total_raw=int(np.sum(mask)),
+        n_qa_rejected=0,
+        precision_var=pix.precision_var,
     )
 
 
@@ -282,10 +309,10 @@ def preprocess_observations(
     obs_dir.mkdir(parents=True, exist_ok=True)
 
     for prod in obs_cfg.products:
-        if prod.type not in PHASE1_PRODUCT_TYPES:
+        if prod.type not in IMPLEMENTED_PRODUCT_TYPES:
             raise NotImplementedError(
-                f"Observation product type {prod.type!r} is scheduled for Phase 2 "
-                f"(Phase 1 supports: {sorted(PHASE1_PRODUCT_TYPES)})."
+                f"Observation product type {prod.type!r} is not implemented yet "
+                f"(implemented: {sorted(IMPLEMENTED_PRODUCT_TYPES)})."
             )
         if prod.input_dir is None:
             raise ValueError(f"Product {prod.type!r} requires 'input_dir' for preprocessing.")
@@ -449,6 +476,124 @@ def preprocess_observations(
                     "boundary_cells": prod.boundary_cells,
                     "pixels_in_roi": pixels.n_total_raw,
                     "pixels_qa_rejected": pixels.n_qa_rejected,
+                    "max_air_mass_crosscheck_rel_diff": max_air_mass_rel,
+                    "max_hydrostatic_psfc_rel_diff": max_psfc_rel,
+                },
+                compress=compress,
+            )
+            products_info.append(info)
+
+        elif prod.type == "tropomi_hcho":
+            if "FORM" not in species_index_map:
+                raise ValueError("Model bundle species_names lacks 'FORM' required for tropomi_hcho.")
+            form_idx = int(species_index_map["FORM"])
+            rel_repr = float(prod.error.get("rel_repr", 0.1))
+
+            pixels_hcho = read_tropomi_hcho_directory(
+                prod.input_dir,
+                qa_min=prod.qa_min,
+                lat_bounds=lat_bounds,
+                lon_bounds=lon_bounds,
+                t_min_utc=t_min_utc,
+                t_max_utc=t_max_utc,
+            )
+            qa_rej_frac = (
+                float(pixels_hcho.n_qa_rejected) / float(pixels_hcho.n_total_raw)
+                if pixels_hcho.n_total_raw > 0
+                else 0.0
+            )
+            h_idx_pix = map_utc_to_model_hour(pixels_hcho.time_utc, hour_start_epochs)
+
+            hourly_ops = []
+            max_air_mass_rel = 0.0
+            max_psfc_rel = 0.0
+            for h in range(n_hours):
+                in_h = h_idx_pix == h
+                if not np.any(in_h):
+                    hourly_ops.append(
+                        {
+                            "y": np.zeros((0,), dtype=np.float64),
+                            "sigma": np.zeros((0,), dtype=np.float64),
+                            "row": np.zeros((0,), dtype=np.int32),
+                            "flat_idx": np.zeros((0,), dtype=np.int32),
+                            "w": np.zeros((0,), dtype=np.float64),
+                            "offset": np.zeros((0,), dtype=np.float64),
+                            "lat": np.zeros((0,), dtype=np.float64),
+                            "lon": np.zeros((0,), dtype=np.float64),
+                            "time_utc": np.zeros((0,), dtype=np.float64),
+                            "cell_j": np.zeros((0,), dtype=np.int32),
+                            "cell_i": np.zeros((0,), dtype=np.int32),
+                            "n_pixels": np.zeros((0,), dtype=np.int32),
+                            "site_id": np.zeros((0,), dtype=str),
+                            "product": "tropomi_hcho",
+                            "species_index": form_idx,
+                            "field_source": "aconc",
+                            "operator_kind": "linear",
+                            "weight": float(prod.weight),
+                            "units": "mol m^-2",
+                            "is_surface": False,
+                        }
+                    )
+                    continue
+
+                pix_h = _slice_tropomi_hcho_pixels(pixels_hcho, in_h)
+                hp = bundle_dir / "hourly" / f"hour_{h:04d}.npz"
+                with np.load(hp) as hd:
+                    zf = np.asarray(hd["zf"], dtype=np.float64) if "zf" in hd else None
+                    airdens = np.asarray(hd["airdens"], dtype=np.float64) if "airdens" in hd else None
+                    rhoj = np.asarray(hd["rhoj"], dtype=np.float64) if "rhoj" in hd else None
+                    pres_atm = np.asarray(hd["pres"], dtype=np.float64) if "pres" in hd else None
+                    h2o_ppmv = np.asarray(hd["h2o"], dtype=np.float64) if "h2o" in hd else None
+                    prsfc = extract_surface_pressure(hd)
+
+                air_mass = compute_layer_air_mass(
+                    zf, airdens, rhoj=rhoj, x3face=x3face, msfd2=msfd2
+                )
+                if airdens is not None and zf is not None and rhoj is not None:
+                    m_rj = compute_layer_air_mass_from_rhoj(rhoj, x3face, msfd2=msfd2)
+                    chk_m = crosscheck_air_mass(air_mass, m_rj)
+                    max_air_mass_rel = max(max_air_mass_rel, float(chk_m["max_layer_rel_diff"]))
+                p_edges = compute_interface_pressures(
+                    air_mass, vgtop=vgtop, h2o_ppmv=h2o_ppmv
+                )
+                if prsfc is not None:
+                    chk_p = crosscheck_hydrostatic_pressure(
+                        p_edges, prsfc_pa=prsfc, pres_atm=pres_atm
+                    )
+                    if chk_p["max_sfc_rel_diff"] is not None:
+                        max_psfc_rel = max(max_psfc_rel, float(chk_p["max_sfc_rel_diff"]))
+
+                op_h = build_tropomi_hcho_hour_operator(
+                    pix_h,
+                    proj=proj,
+                    air_mass_3d=air_mass,
+                    p_edges_3d=p_edges,
+                    form_species_idx=form_idx,
+                    footprint=prod.footprint,
+                    subsample_n=prod.subsample_n,
+                    boundary_cells=prod.boundary_cells,
+                    superobs=prod.superobs,
+                    surface_handling=prod.surface_handling,
+                    rel_repr=rel_repr,
+                    weight=prod.weight,
+                )
+                hourly_ops.append(op_h)
+
+            info = _save_padded_product_hours(
+                obs_dir,
+                hourly_ops,
+                product_type="tropomi_hcho",
+                qa_rejection_fraction=qa_rej_frac,
+                extra_meta={
+                    "qa_min": prod.qa_min,
+                    "precision_var": pixels_hcho.precision_var,
+                    "footprint": prod.footprint,
+                    "subsample_n": prod.subsample_n,
+                    "superobs": prod.superobs,
+                    "surface_handling": prod.surface_handling,
+                    "boundary_cells": prod.boundary_cells,
+                    "pixels_in_roi": pixels_hcho.n_total_raw,
+                    "pixels_qa_rejected": pixels_hcho.n_qa_rejected,
                     "max_air_mass_crosscheck_rel_diff": max_air_mass_rel,
                     "max_hydrostatic_psfc_rel_diff": max_psfc_rel,
                 },
