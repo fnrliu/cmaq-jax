@@ -52,6 +52,15 @@ from cmaq_jax.config import (
     save_resolved_config,
 )
 from cmaq_jax.hardware import format_auto_chunk_summary, resolve_auto_chunk_profile
+from cmaq_jax.inversion.controls import (
+    apply_layer_scale_3d4d as _apply_layer_scale_3d4d,
+    apply_layer_scale_aero as _apply_layer_scale_aero,
+    scale_met_emissions as _scale_met_emissions,
+)
+from cmaq_jax.inversion.fourdvar import (
+    make_hour_step_core as _make_hour_step_core,
+    strip_disabled_met as _strip_disabled_met_impl,
+)
 from cmaq_jax.driver_3d import (
     scale_met_biog_emissions,
     EBIStepDiagnostics,
@@ -303,129 +312,6 @@ def _peak_vram_gb() -> float | None:
     except Exception:
         pass
     return None
-
-
-def _apply_layer_scale_3d4d(
-    arr: jax.Array,
-    scale_k: jax.Array,
-    idx: int,
-    layer_mode: str,
-) -> jax.Array:
-    """Scale a single species in a 3D ``(ny, nx, n_spc)`` or 4D ``(lays, ny, nx, n_spc)`` array."""
-    if arr.ndim == 3:
-        if layer_mode == "elevated":
-            return arr
-        return arr.at[..., idx].multiply(scale_k)
-    if layer_mode == "all":
-        return arr.at[..., idx].multiply(scale_k)
-    if layer_mode == "surface":
-        return arr.at[0, ..., idx].multiply(scale_k)
-    if layer_mode == "elevated":
-        if arr.shape[0] <= 1:
-            return arr
-        return arr.at[1:, ..., idx].multiply(scale_k)
-    raise ValueError(f"Unsupported emis_layer_mode {layer_mode!r}.")
-
-
-def _apply_layer_scale_aero(
-    mass: jax.Array,
-    scale_k: jax.Array,
-    idx: int,
-    layer_mode: str,
-) -> jax.Array:
-    """Scale aerosol mass ``(ny, nx, n_aerospc, 3)`` or ``(lays, ny, nx, n_aerospc, 3)``.
-
-    ``idx == -2`` scales all aerosol species; ``idx >= 0`` scales a single bulk species.
-    """
-    if mass.ndim == 4:
-        if layer_mode == "elevated":
-            return mass
-        if idx == -2:
-            return mass * scale_k[..., None, None]
-        return mass.at[..., idx, :].multiply(scale_k[..., None])
-    if layer_mode == "all":
-        if idx == -2:
-            return mass * scale_k[..., None, None]
-        return mass.at[..., idx, :].multiply(scale_k[..., None])
-    if layer_mode == "surface":
-        if idx == -2:
-            return mass.at[0].multiply(scale_k[..., None, None])
-        return mass.at[0, ..., idx, :].multiply(scale_k[..., None])
-    if layer_mode == "elevated":
-        if mass.shape[0] <= 1:
-            return mass
-        if idx == -2:
-            return mass.at[1:].multiply(scale_k[..., None, None])
-        return mass.at[1:, ..., idx, :].multiply(scale_k[..., None])
-    raise ValueError(f"Unsupported emis_layer_mode {layer_mode!r}.")
-
-
-def _scale_met_emissions(
-    met: Met3D,
-    scale: jax.Array,
-    ctrl_gas_idx: Sequence[int],
-    ctrl_nr_idx: Sequence[int],
-    ctrl_aero_idx: Sequence[int] | None = None,
-    *,
-    scale_aero_moments: bool = True,
-    emis_layer_mode: str = "all",
-) -> Met3D:
-    """Scale selected gas, NR, and/or aerosol emission species by differentiable control ``scale``.
-
-    Args:
-        met: Single-hour 3D meteorological and emissions container with
-            ``met.emis: (ny, nx, n_spc)`` or ``(lays, ny, nx, n_spc)`` ``[ppmV s^-1]``,
-            optional ``met.nr_emis``, and optional ``met.aero_emis``.
-        scale: Emission scaling factors, either domain-uniform ``(n_ctrl,)`` or
-            spatially resolved ``(ny, nx, n_ctrl)`` ``[dimensionless]``.
-        ctrl_gas_idx: Mechanism gas species indices per control (``-1`` if none).
-        ctrl_nr_idx: Mechanism NR species indices per control (``-1`` if none).
-        ctrl_aero_idx: Optional ``aero_table`` species indices per control
-            (``-1`` if none, ``-2`` for ``AERO_ALL``).
-        scale_aero_moments: If ``True`` (default), proportionally scale
-            ``aero_emis.num`` and ``aero_emis.srf`` by the per-mode mass ratio.
-        emis_layer_mode: One of ``"all"``, ``"surface"`` (layer 0 only), or
-            ``"elevated"`` (layers ``1:`` only).
-
-    Returns:
-        Updated :class:`Met3D` with scaled emissions (same shapes/units).
-    """
-    emis = met.emis
-    nr_emis = met.nr_emis
-    aero_emis = met.aero_emis
-    aero_idx_seq = ctrl_aero_idx if ctrl_aero_idx is not None else (-1,) * len(ctrl_gas_idx)
-
-    aero_mass_before = aero_emis.mass if aero_emis is not None else None
-    aero_mass = aero_mass_before
-
-    for k, (gi, ni, ai) in enumerate(zip(ctrl_gas_idx, ctrl_nr_idx, aero_idx_seq)):
-        s_k = scale[..., k]
-        if gi >= 0:
-            emis = _apply_layer_scale_3d4d(emis, s_k, gi, emis_layer_mode)
-        if ni >= 0 and nr_emis is not None:
-            nr_emis = _apply_layer_scale_3d4d(nr_emis, s_k, ni, emis_layer_mode)
-        if (ai >= 0 or ai == -2) and aero_mass is not None:
-            aero_mass = _apply_layer_scale_aero(aero_mass, s_k, ai, emis_layer_mode)
-
-    if aero_emis is not None and aero_mass is not aero_mass_before:
-        if scale_aero_moments:
-            m_before = jnp.sum(aero_mass_before, axis=-2)
-            m_after = jnp.sum(aero_mass, axis=-2)
-            ratio = jnp.where(m_before > 0.0, m_after / jnp.maximum(m_before, 1.0e-30), 1.0)
-            aero_emis = dataclasses.replace(
-                aero_emis,
-                mass=aero_mass,
-                num=aero_emis.num * ratio,
-                srf=aero_emis.srf * ratio,
-            )
-        else:
-            aero_emis = dataclasses.replace(aero_emis, mass=aero_mass)
-
-    met = dataclasses.replace(met, emis=emis, nr_emis=nr_emis, aero_emis=aero_emis)
-    # Per-step BEIS4 biogenics live in met.beis_met, not in emis (CMAQ GET_BEIS timing)
-    return scale_met_biog_emissions(
-        met, scale, ctrl_gas_idx, emis_layer_mode=emis_layer_mode
-    )
 
 
 def _build_receptor_mask(
@@ -1866,101 +1752,17 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
     }
 
     def _strip_disabled_met(m: Met3D, *, hour_idx: int | None = None) -> Met3D:
-        if (not cldproc_enabled) and (not phot_cloud_optics_enabled) and m.cloud_met is not None:
-            m = dataclasses.replace(m, cloud_met=None)
-        if (not online_aero_depv_enabled) and m.stage_aero_met is not None:
-            if sfc_hono_enabled and m.lai is None:
-                m = dataclasses.replace(m, lai=m.stage_aero_met.lai)
-            m = dataclasses.replace(m, stage_aero_met=None)
-        if (not abflux_enabled) and m.stage_bidi_met is not None:
-            m = dataclasses.replace(m, stage_bidi_met=None)
-        elif (
-            force_abflux_fert_h0
-            and hour_idx is not None
-            and hour_idx == args.start_hour
-            and m.stage_bidi_met is not None
-        ):
-            m = dataclasses.replace(
-                m,
-                stage_bidi_met=dataclasses.replace(
-                    m.stage_bidi_met,
-                    apply_daily_fert=jnp.asarray(True, dtype=jnp.bool_),
-                ),
-            )
-        if (not pvo3_enabled) and (
-            m.pv is not None or m.pvo3_lat is not None or m.pvo3_gc is not None
-        ):
-            m = dataclasses.replace(m, pv=None, pvo3_lat=None, pvo3_gc=None)
-        return m
-
-    def _run_hour_core(st: State3D, met_s: Met3D, met_e: Met3D) -> HourlyStepOutput:
-        met_s = _strip_disabled_met(met_s)
-        met_e = _strip_disabled_met(met_e)
-        return run_3d_hour(
-            model.rtab,
-            model.ktab,
-            st,
-            met_s,
-            grid,
-            met_end=met_e,
-            n_steps=args.steps_per_hour,
-            dt_sec=args.dt_sec,
-            ros3_config=ros3_cfg,
-            chem_solver=args.chem_solver,
-            sparse_pattern=model.sparse_lu,
-            chem_chunk_size=chem_chunk,
-            chem_checkpoint_chunks=ckpt_chunks,
-            checkpoint_operators=ckpt_ops,
-            vdiff_max_substeps=args.vdiff_max_substeps,
-            vdiff_n_substeps=args.vdiff_n_substeps,
-            hadv_max_substeps=args.hadv_max_substeps,
-            hadv_cfl=args.hadv_cfl,
-            hadv_n_substeps=args.hadv_n_substeps,
-            hdiff_max_substeps=args.hdiff_max_substeps,
-            hdiff_n_substeps=args.hdiff_n_substeps,
-            aero_map=aero_map if aero_enabled else None,
-            enable_aero=aero_enabled,
-            aero_chunk_z=aero_chunk,
-            aero_checkpoint_chunks=ckpt_chunks,
-            volinorg_n_substeps=args.volinorg_n_substeps,
-            aero_icbc_check=args.aero_icbc_check,
-            bc_aero_m2wet=args.bc_aero_m2wet,
-            bc_aero_m2use=args.bc_aero_m2use,
-            isorropia_compat=iso_compat,
-            volinorg_stop_grad_coarse_rev=volinorg_stop_grad_coarse_rev,
-            enable_grav_setl=grav_setl_enabled,
-            grav_setl_max_substeps=args.grav_setl_max_substeps,
-            grav_setl_n_substeps=args.grav_setl_n_substeps,
-            enable_pvo3=pvo3_enabled,
-            enable_sfc_hono=sfc_hono_enabled,
-            hono_idx=hono_idx,
-            hno3_idx=hno3_idx,
-            phot_table=phot_table,
-            optics_table=optics_table,
-            o3_idx=o3_idx,
-            no2_idx=no2_idx,
-            enable_inline_phot=(met_s.phot_met is not None),
-            enable_phot_cloud_optics=phot_cloud_optics_enabled,
-            phot_use_acm_cloud=phot_use_acm_cloud,
-            enable_phot_aero_optics=phot_aero_optics_enabled,
-            phot_chunk_y=phot_chunk,
-            phot_checkpoint_chunks=ckpt_chunks,
-            aq_table=aq_table if cldproc_enabled else None,
-            enable_cldproc=cldproc_enabled,
-            cld_chunk_y=cld_chunk,
-            cld_checkpoint_chunks=ckpt_chunks,
-            cld_res_batch_size=args.cld_res_batch_size,
-            cld_conv_batch_size=args.cld_conv_batch_size,
-            aqchem_max_substeps=args.aqchem_max_substeps,
-            aqchem_smooth_ph=aqchem_smooth_ph,
-            precision=args.precision,
-            return_ros3_diagnostics=True,
-            track_ros3_clamped_mass=track_ros3_clamped_mass,
-            return_sanity_diagnostics=(
-                args.mode == "forward"
-                and bool(getattr(getattr(args, "sanity", None), "enabled", True))
-            ),
-            return_aod_550=obs_return_aod_550,
+        return _strip_disabled_met_impl(
+            m,
+            cldproc_enabled=cldproc_enabled,
+            phot_cloud_optics_enabled=phot_cloud_optics_enabled,
+            online_aero_depv_enabled=online_aero_depv_enabled,
+            sfc_hono_enabled=sfc_hono_enabled,
+            abflux_enabled=abflux_enabled,
+            pvo3_enabled=pvo3_enabled,
+            force_abflux_fert_h0=force_abflux_fert_h0,
+            start_hour=args.start_hour,
+            hour_idx=hour_idx,
         )
 
     init_state_source = (
@@ -2034,6 +1836,64 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         raise ValueError(
             "objective: 'obs' requires an enabled 'observations:' block in the YAML config."
         )
+
+    _run_hour_core = _make_hour_step_core(
+        model=model,
+        grid=grid,
+        steps_per_hour=args.steps_per_hour,
+        dt_sec=args.dt_sec,
+        ros3_cfg=ros3_cfg,
+        chem_solver=args.chem_solver,
+        chem_chunk=chem_chunk,
+        aero_chunk=aero_chunk,
+        phot_chunk=phot_chunk,
+        cld_chunk=cld_chunk,
+        ckpt_chunks=ckpt_chunks,
+        ckpt_ops=ckpt_ops,
+        vdiff_max_substeps=args.vdiff_max_substeps,
+        vdiff_n_substeps=args.vdiff_n_substeps,
+        hadv_max_substeps=args.hadv_max_substeps,
+        hadv_cfl=args.hadv_cfl,
+        hadv_n_substeps=args.hadv_n_substeps,
+        hdiff_max_substeps=args.hdiff_max_substeps,
+        hdiff_n_substeps=args.hdiff_n_substeps,
+        aero_map=aero_map,
+        aero_enabled=aero_enabled,
+        volinorg_n_substeps=args.volinorg_n_substeps,
+        aero_icbc_check=args.aero_icbc_check,
+        bc_aero_m2wet=args.bc_aero_m2wet,
+        bc_aero_m2use=args.bc_aero_m2use,
+        iso_compat=iso_compat,
+        volinorg_stop_grad_coarse_rev=volinorg_stop_grad_coarse_rev,
+        grav_setl_enabled=grav_setl_enabled,
+        grav_setl_max_substeps=args.grav_setl_max_substeps,
+        grav_setl_n_substeps=args.grav_setl_n_substeps,
+        pvo3_enabled=pvo3_enabled,
+        sfc_hono_enabled=sfc_hono_enabled,
+        hono_idx=hono_idx,
+        hno3_idx=hno3_idx,
+        phot_table=phot_table,
+        optics_table=optics_table,
+        o3_idx=o3_idx,
+        no2_idx=no2_idx,
+        phot_cloud_optics_enabled=phot_cloud_optics_enabled,
+        phot_use_acm_cloud=phot_use_acm_cloud,
+        phot_aero_optics_enabled=phot_aero_optics_enabled,
+        aq_table=aq_table,
+        cldproc_enabled=cldproc_enabled,
+        cld_res_batch_size=args.cld_res_batch_size,
+        cld_conv_batch_size=args.cld_conv_batch_size,
+        aqchem_max_substeps=args.aqchem_max_substeps,
+        aqchem_smooth_ph=aqchem_smooth_ph,
+        precision=args.precision,
+        track_ros3_clamped_mass=track_ros3_clamped_mass,
+        return_sanity_diagnostics=(
+            args.mode == "forward"
+            and bool(getattr(getattr(args, "sanity", None), "enabled", True))
+        ),
+        return_aod_550=obs_return_aod_550,
+        strip_met_fn=_strip_disabled_met,
+    )
 
     git_sha, git_dirty = _get_git_provenance()
     summary: dict[str, object] = {

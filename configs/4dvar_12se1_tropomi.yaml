@@ -1,0 +1,77 @@
+# =============================================================================
+# CMAQ-JAX 4D-Var Real-Data Configuration — 12SE1 (TROPOMI NO2 + AQS NO2)
+# =============================================================================
+# Usage (GPU or CPU):
+#   python scripts/run_4dvar.py configs/4dvar_12se1_tropomi.yaml
+#
+# Note: a 24–48h benchmark window is a technical demonstration only and is too
+# short to support emission-inventory conclusions.
+# =============================================================================
+
+run:
+  bundle_dir: ./data/bundle_12se1_48h
+  cache_dir: ./outputs/xla_cache
+  precision: fp64
+  start_hour: 0
+  hours: 24
+  dt_sec: 300.0
+  steps_per_hour: 12
+
+  physics:
+    aero: true
+    grav_setl: true
+    pvo3: false
+    cldproc: true
+    phot_cloud_optics: true
+    phot_acm_cloud: true
+    phot_aero_optics: true
+    online_aero_depv: true
+    abflux: true
+    sfc_hono: true
+    isorropia_reverse_bugfix: false
+    aero_icbc_check: true
+    bc_aero_m2wet: false
+    bc_aero_m2use: true
+
+  advanced:
+    chem_chunk_size: auto
+    aero_chunk_z: auto
+    phot_chunk_y: auto
+    cld_chunk_y: auto
+    checkpoint_chunks: auto
+    checkpoint_operators: auto
+    chem_solver: ros3
+    rtol: 1.0e-3
+    atol: 1.0e-7
+    ros3_dt_min: 1.0e-6
+    ros3_max_steps: 128
+    hadv_cfl: 0.95
+    isorropia_sulfate_poor: cmaq
+
+observations:
+  obs_bundle_dir: ./data/obs_12se1
+  products:
+    - type: surface_aqs
+      species: [NO2]
+      weight: 1.0
+    - type: tropomi_no2
+      weight: 1.0
+
+inversion:
+  inversion_dir: ./outputs/4dvar_12se1_tropomi
+  controls:
+    NOX: [NO, NO2, HONO]
+  emis_layer_mode: all
+  spatial: true
+  time_blocks: window
+  prior_rel_error: 0.5
+  correlation: exponential
+  length_scale_km: 50.0
+  zero_emission_cells: fix
+  max_iter: 20
+  gtol_rel: 1.0e-2
+  ftol_rel: 1.0e-3
+  lbfgs_memory: 8
+  resume: true
+  allow_ros3_unfinished: false
+  plots: true

@@ -5493,6 +5493,7 @@ def run_hourly_adjoint(
     allow_checkpoint_mismatch: bool = False,
     fail_on_ros3_unfinished: bool = False,
     kernel_cache: dict[str, Any] | None = None,
+    on_forward_hour: Callable[[int, HourlyStepOutput, Any], None] | None = None,
 ) -> HourlyAdjointResult:
     """Compute exact multi-hour reverse adjoint gradients with host-CPU or disk checkpointing.
 
@@ -5787,6 +5788,8 @@ def run_hourly_adjoint(
                         ros3_diag_fwd_hours += 1
                         ros3_diag_fwd = _merge_opt_ros3_step_diagnostics(ros3_diag_fwd, out_h.ros3_diag)
                     _abort_if_ros3_unfinished(ros3_diag_fwd, out_h.ros3_diag, phase="forward", hour=h)
+                    if on_forward_hour is not None:
+                        on_forward_hour(h, out_h, aux_h)
                     if start_idx == 0:
                         fwd_total_loss = fwd_total_loss + loss_h
                     state_cur = out_h.state_end
@@ -5826,6 +5829,8 @@ def run_hourly_adjoint(
                     ros3_diag_fwd_hours += 1
                     ros3_diag_fwd = _merge_opt_ros3_step_diagnostics(ros3_diag_fwd, out_h.ros3_diag)
                 _abort_if_ros3_unfinished(ros3_diag_fwd, out_h.ros3_diag, phase="forward", hour=h)
+                if on_forward_hour is not None:
+                    on_forward_hour(h, out_h, aux_h)
                 fwd_total_loss = fwd_total_loss + loss_h
                 state_cur = out_h.state_end
                 # Write ROS3 sidecar BEFORE fwd_state so a crash cannot leave a state without its sidecar
@@ -5858,6 +5863,8 @@ def run_hourly_adjoint(
                 ros3_diag_fwd_hours += 1
                 ros3_diag_fwd = _merge_opt_ros3_step_diagnostics(ros3_diag_fwd, out_h.ros3_diag)
             _abort_if_ros3_unfinished(ros3_diag_fwd, out_h.ros3_diag, phase="forward", hour=h)
+            if on_forward_hour is not None:
+                on_forward_hour(h, out_h, aux_h)
             fwd_total_loss = fwd_total_loss + loss_h
             state_cur = out_h.state_end
             if outputs is not None:
@@ -6371,6 +6378,8 @@ def run_hourly_hvp(
                 ros3_diag_fwd_hours += 1
                 ros3_diag_fwd = _merge_opt_ros3_step_diagnostics(ros3_diag_fwd, out_h.ros3_diag)
             _abort_if_ros3_unfinished(ros3_diag_fwd, out_h.ros3_diag, phase="forward", hour=h)
+            if on_forward_hour is not None:
+                on_forward_hour(h, out_h, aux_h)
             fwd_total_loss = fwd_total_loss + loss_h
             fwd_total_loss_dot = fwd_total_loss_dot + loss_dot_h
             state_cur = out_h.state_end

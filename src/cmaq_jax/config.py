@@ -24,7 +24,7 @@ from typing import Any, Mapping, Sequence
 from .obs.batch import ObservationsConfig
 from .sanity import SanityConfig
 
-KNOWN_SECTIONS: tuple[str, ...] = ("preprocess", "run", "evaluate", "verify")
+KNOWN_SECTIONS: tuple[str, ...] = ("preprocess", "run", "evaluate", "verify", "inversion")
 _SHARED_KEYS: tuple[str, ...] = ("shared", "common")
 # Structured nested YAML blocks preserved as mappings (not flattened into top-level keys)
 _NESTED_STRUCTURED_KEYS: frozenset[str] = frozenset({"sanity", "observations"})
