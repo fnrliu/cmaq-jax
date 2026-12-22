@@ -1,21 +1,24 @@
 # =============================================================================
-# CMAQ-JAX 4D-Var Twin Experiment Configuration — 12SE1 (24h NOx Inversion)
+# CMAQ-JAX 4D-Var Twin Experiment Configuration — 12SE1 (8h, Hours 11-18 UTC)
 # =============================================================================
-# Usage (GPU or CPU):
-#   python scripts/run_4dvar.py configs/4dvar_12se1_twin.yaml
-#
-# Uses synthetic observations generated from a known "true" NOx scale-factor
-# field at the real TROPOMI NO2 super-observation and AQS NO2 locations/times.
+# 1. Generate synthetic twin observations (EBI forward + perturbed NOX_LOW &
+#    NOX_LIGHTNING, sampled at real TROPOMI locations + noise at stored sigma):
+#      python scripts/make_twin_obs.py configs/4dvar_12se1_twin.yaml
+# 2. Run 4D-Var inversion (ROS3 from hour-11 restart):
+#      python scripts/run_4dvar.py configs/4dvar_12se1_twin.yaml
 # =============================================================================
 
 run:
-  bundle_dir: ./data/bundle_12se1_48h
+  bundle_dir: ./data/bundle_12se1_48h_v3
   cache_dir: ./outputs/xla_cache
   precision: fp64
-  start_hour: 0
-  hours: 24
+  start_hour: 11                     # 8-hour window: hours 11..18 UTC
+  hours: 8
   dt_sec: 300.0
   steps_per_hour: 12
+
+  restart:
+    resume_from: ./outputs/ros3_restart_h11/restart_hour_0011.npz
 
   physics:
     aero: true
@@ -43,31 +46,46 @@ run:
     chem_solver: ros3
     rtol: 1.0e-3
     atol: 1.0e-7
-    ros3_dt_min: 1.0e-6
+    ros3_dt_min: 1.0e-15             # matches ROS3Config().dt_min
     ros3_max_steps: 128
     hadv_cfl: 0.95
     isorropia_sulfate_poor: cmaq
 
 observations:
   obs_bundle_dir: ./data/obs_12se1_twin
+  return_aod_550: true
   products:
-    - type: surface_aqs
-      species: [NO2]
-      weight: 1.0
     - type: tropomi_no2
       weight: 1.0
+      evaluate_only: false           # assimilated product
+    - type: surface_aqs
+      species: [O3, NO2, CO, SO2, PM25]
+      evaluate_only: true
+    - type: tropomi_hcho
+      evaluate_only: true
+    - type: cris_nh3
+      evaluate_only: true
+    - type: aod
+      evaluate_only: true
 
 inversion:
   inversion_dir: ./outputs/4dvar_12se1_twin
   controls:
-    NOX: [NO, NO2, HONO]
+    NOX_LOW:
+      species: [NO, NO2, HONO]
+      z_max_km: 4.0                  # mid-layer height zh < 4 km
+      prior_rel_error: 0.5
+    NOX_LIGHTNING:
+      species: [NO]
+      z_min_km: 4.0                  # mid-layer height zh >= 4 km
+      prior_rel_error: 1.0
   emis_layer_mode: all
   spatial: true
   time_blocks: window
-  prior_rel_error: 0.5
-  correlation: exponential
+  correlation: gaussian
   length_scale_km: 50.0
   zero_emission_cells: fix
+  zero_emission_rel_threshold: 1.0e-6
   max_iter: 20
   gtol_rel: 1.0e-2
   ftol_rel: 1.0e-3
@@ -75,3 +93,21 @@ inversion:
   resume: true
   allow_ros3_unfinished: false
   plots: true
+
+twin:
+  source_obs_bundle_dir: ./data/obs_12se1_v3_all
+  output_obs_bundle_dir: ./data/obs_12se1_twin
+  seed: 2026
+  add_noise: true
+  chem_solver: ebi
+  truth_fields:
+    NOX_LOW:
+      pattern: east_west             # smooth 1.5 (west) -> 0.7 (east)
+      scale_a: 1.5
+      scale_b: 0.7
+      smooth_sigma_cells: 3.0
+    NOX_LIGHTNING:
+      pattern: north_south           # smooth 1.4 (south) -> 0.6 (north)
+      scale_a: 1.4
+      scale_b: 0.6
+      smooth_sigma_cells: 3.0

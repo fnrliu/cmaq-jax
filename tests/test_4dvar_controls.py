@@ -140,12 +140,64 @@ def test_control_unit_helpers(small_3d_chain_setup) -> None:
     assert group_spec.n_members == 2
     assert group_spec.member_group_idx == (0, 0)
 
-    # Reject duplicate species across groups
+    # Reject duplicate species across groups with overlapping height ranges
     with pytest.raises(ValueError, match="more than once"):
         resolve_species_groups(
             {"G1": ["NO", "NO2"], "G2": ["NO2"]},
             gas_species_index=model.mech.species_index,
         )
+    with pytest.raises(ValueError, match="overlapping height ranges"):
+        resolve_species_groups(
+            {
+                "G1": {"species": ["NO"], "z_max_km": 5.0},
+                "G2": {"species": ["NO"], "z_min_km": 3.0},
+            },
+            gas_species_index=model.mech.species_index,
+        )
+
+    # Allow same species NO in disjoint height ranges: NOX_LOW (< 4 km) & NOX_LIGHTNING (>= 4 km)
+    split_spec = resolve_species_groups(
+        {
+            "NOX_LOW": {"species": ["NO", "NO2", "HONO"], "z_max_km": 4.0},
+            "NOX_LIGHTNING": {"species": ["NO"], "z_min_km": 4.0},
+        },
+        gas_species_index=model.mech.species_index,
+    )
+    assert split_spec.group_names == ("NOX_LOW", "NOX_LIGHTNING")
+    assert split_spec.group_z_min_m == (None, 4000.0)
+    assert split_spec.group_z_max_m == (4000.0, None)
+
+    # Verify height-range scaling isolates layers < 4 km vs >= 4 km and fixes cells < 1e-6 of domain max
+    zh_3d = np.zeros((3, 2, 2), dtype=np.float64)
+    zh_3d[0] = 500.0
+    zh_3d[1] = 2500.0
+    zh_3d[2] = 6000.0
+    emis_4d = np.zeros((3, 2, 2, model.mech.n_species), dtype=np.float64)
+    no_idx = model.mech.species_index["NO"]
+    no2_idx = model.mech.species_index["NO2"]
+    emis_4d[0, :, :, no_idx] = 1.0e-5
+    emis_4d[0, 0, 1, no_idx] = 1.0e-12  # 1e-7 of domain max -> below 1e-6 threshold
+    emis_4d[0, :, :, no2_idx] = 5.0e-6
+    emis_4d[0, 0, 1, no2_idx] = 0.0
+    emis_4d[2, 1, :, no_idx] = 2.0e-5   # lightning above 4 km only in row y=1
+    emis_4d[2, 0, 0, no_idx] = 1.0e-12  # 5e-8 of lightning max -> below 1e-6 threshold
+    met_4d = dataclasses.replace(mets[0], zh=jnp.asarray(zh_3d), emis=jnp.asarray(emis_4d))
+
+    met_scaled = scale_met_emissions_by_groups(
+        met_4d, jnp.array([2.0, 3.0], dtype=jnp.float64), split_spec
+    )
+    np.testing.assert_allclose(met_scaled.emis[0, :, :, no_idx], 2.0 * emis_4d[0, :, :, no_idx])
+    np.testing.assert_allclose(met_scaled.emis[0, :, :, no2_idx], 2.0 * emis_4d[0, :, :, no2_idx])
+    np.testing.assert_allclose(met_scaled.emis[2, :, :, no_idx], 3.0 * emis_4d[2, :, :, no_idx])
+
+    active_split = compute_active_emission_mask([met_4d], split_spec, rel_threshold=1.0e-6)
+    assert active_split.shape == (2, 2, 2)
+    # NOX_LOW: (0, 1) has 1e-12 < 1e-6 * 1.5e-5 -> fixed (False); others True
+    assert not bool(active_split[0, 1, 0])
+    assert bool(active_split[0, 0, 0]) and bool(active_split[1, 0, 0]) and bool(active_split[1, 1, 0])
+    # NOX_LIGHTNING: row 0 fixed (0 or 1e-12 < 1e-6 * 2e-5); row 1 active
+    assert not bool(active_split[0, 0, 1]) and not bool(active_split[0, 1, 1])
+    assert bool(active_split[1, 0, 1]) and bool(active_split[1, 1, 1])
 
     # Time blocks: window, daily (explicit jdates & fallback), hourly
     T_win, lbl_win = build_time_block_matrix(3, "window")

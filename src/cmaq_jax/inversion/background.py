@@ -196,7 +196,7 @@ def build_background_transform(
     ny: int = 1,
     nx: int = 1,
     prior_rel_error: float | Mapping[str, float] = 0.5,
-    correlation: str = "exponential",
+    correlation: str = "gaussian",
     length_scale_km: float = 50.0,
     dx_m: float = 12_000.0,
     dy_m: float = 12_000.0,

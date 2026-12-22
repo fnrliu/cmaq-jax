@@ -22,7 +22,10 @@ from .background import (
 )
 from .controls import (
     ControlLayout,
+    DEFAULT_ZERO_EMIS_REL_THRESHOLD,
     SpeciesGroupSpec,
+    accumulate_group_emission_magnitude,
+    active_mask_from_emission_magnitude,
     apply_layer_scale_3d4d,
     apply_layer_scale_aero,
     build_time_block_matrix,
@@ -55,6 +58,7 @@ from .lbfgs import (
 __all__ = [
     "BackgroundTransform",
     "ControlLayout",
+    "DEFAULT_ZERO_EMIS_REL_THRESHOLD",
     "FourDVarResult",
     "InversionConfig",
     "LBFGSConfig",
@@ -62,6 +66,8 @@ __all__ = [
     "LBFGSState",
     "ObsResidualCollector",
     "SpeciesGroupSpec",
+    "accumulate_group_emission_magnitude",
+    "active_mask_from_emission_magnitude",
     "apply_layer_scale_3d4d",
     "apply_layer_scale_aero",
     "build_background_transform",

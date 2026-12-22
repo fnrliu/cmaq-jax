@@ -44,6 +44,7 @@ from ..solvers.ros3 import ROS3Config
 from .background import BackgroundTransform, VALID_CORRELATIONS
 from .controls import (
     ControlLayout,
+    DEFAULT_ZERO_EMIS_REL_THRESHOLD,
     SpeciesGroupSpec,
     VALID_EMIS_LAYER_MODES,
     VALID_TIME_BLOCKS,
@@ -298,14 +299,17 @@ class InversionConfig:
 
     inversion_dir: Path
     controls: dict[str, tuple[str, ...]]
+    control_z_ranges_km: dict[str, tuple[float | None, float | None]] = field(default_factory=dict)
+    control_prior_rel_errors: dict[str, float] = field(default_factory=dict)
     emis_layer_mode: str = "all"
     scale_aero_moments: bool = True
     spatial: bool = True
     time_blocks: str = "window"
     prior_rel_error: float | dict[str, float] = 0.5
-    correlation: str = "exponential"
+    correlation: str = "gaussian"
     length_scale_km: float = 50.0
     zero_emission_cells: str = "fix"
+    zero_emission_rel_threshold: float = DEFAULT_ZERO_EMIS_REL_THRESHOLD
     scale_bounds: tuple[float, float] | None = None
     max_iter: int = 20
     gtol_rel: float = 1.0e-2
@@ -338,6 +342,11 @@ class InversionConfig:
             raise ValueError(
                 f"inversion.zero_emission_cells must be 'fix' or 'free', got {self.zero_emission_cells!r}."
             )
+        if not np.isfinite(self.zero_emission_rel_threshold) or self.zero_emission_rel_threshold < 0.0:
+            raise ValueError(
+                f"inversion.zero_emission_rel_threshold must be finite and >= 0, "
+                f"got {self.zero_emission_rel_threshold!r}."
+            )
         if self.scale_bounds is not None:
             lo, hi = float(self.scale_bounds[0]), float(self.scale_bounds[1])
             if not (np.isfinite(lo) and np.isfinite(hi) and 0.0 < lo < hi):
@@ -355,10 +364,46 @@ class InversionConfig:
             return None
         return (math.log(float(self.scale_bounds[0])), math.log(float(self.scale_bounds[1])))
 
+    def controls_for_resolver(self) -> dict[str, Any]:
+        """Return controls dict (including per-group ``z_min_km``/``z_max_km``) for ``resolve_species_groups``."""
+        out: dict[str, Any] = {}
+        for g_name, sp_tuple in self.controls.items():
+            zr = self.control_z_ranges_km.get(g_name)
+            if zr is None or (zr[0] is None and zr[1] is None):
+                out[g_name] = list(sp_tuple)
+            else:
+                entry: dict[str, Any] = {"species": list(sp_tuple)}
+                if zr[0] is not None:
+                    entry["z_min_km"] = float(zr[0])
+                if zr[1] is not None:
+                    entry["z_max_km"] = float(zr[1])
+                out[g_name] = entry
+        return out
+
+    def resolved_prior_rel_error(self) -> dict[str, float]:
+        """Return per-group ``prior_rel_error`` merging group-level overrides over top-level default."""
+        out: dict[str, float] = {}
+        for g_name in self.controls:
+            if g_name in self.control_prior_rel_errors:
+                out[g_name] = float(self.control_prior_rel_errors[g_name])
+            elif isinstance(self.prior_rel_error, Mapping):
+                if g_name not in self.prior_rel_error:
+                    raise ValueError(
+                        f"Missing prior_rel_error for control group {g_name!r}."
+                    )
+                out[g_name] = float(self.prior_rel_error[g_name])
+            else:
+                out[g_name] = float(self.prior_rel_error)
+        return out
+
     def to_json_dict(self) -> dict[str, Any]:
         return {
             "inversion_dir": str(self.inversion_dir),
             "controls": {k: list(v) for k, v in self.controls.items()},
+            "control_z_ranges_km": {
+                k: [v[0], v[1]] for k, v in self.control_z_ranges_km.items()
+            },
+            "resolved_prior_rel_error": self.resolved_prior_rel_error(),
             "emis_layer_mode": self.emis_layer_mode,
             "scale_aero_moments": bool(self.scale_aero_moments),
             "spatial": bool(self.spatial),
@@ -371,6 +416,7 @@ class InversionConfig:
             "correlation": self.correlation,
             "length_scale_km": float(self.length_scale_km),
             "zero_emission_cells": self.zero_emission_cells,
+            "zero_emission_rel_threshold": float(self.zero_emission_rel_threshold),
             "scale_bounds": list(self.scale_bounds) if self.scale_bounds is not None else None,
             "max_iter": int(self.max_iter),
             "gtol_rel": float(self.gtol_rel),
@@ -399,6 +445,7 @@ class InversionConfig:
             "correlation",
             "length_scale_km",
             "zero_emission_cells",
+            "zero_emission_rel_threshold",
             "scale_bounds",
             "max_iter",
             "gtol_rel",
@@ -429,23 +476,73 @@ class InversionConfig:
             raise ValueError("Config block 'inversion' requires 'inversion_dir'.")
         if "controls" not in norm or not isinstance(norm["controls"], Mapping):
             raise ValueError(
-                "Config block 'inversion' requires 'controls' mapping group_name -> species list."
+                "Config block 'inversion' requires 'controls' mapping group_name -> species list or dict."
             )
 
         controls_dict: dict[str, tuple[str, ...]] = {}
-        for g_name, sp_val in norm["controls"].items():
-            if isinstance(sp_val, str):
-                sp_tuple = tuple(s.strip().upper() for s in sp_val.split(",") if s.strip())
-            elif isinstance(sp_val, Sequence):
-                sp_tuple = tuple(str(s).strip().upper() for s in sp_val if str(s).strip())
+        z_ranges_km: dict[str, tuple[float | None, float | None]] = {}
+        group_prior_errs: dict[str, float] = {}
+        valid_group_keys = {"species", "z_min_km", "z_max_km", "z_min_m", "z_max_m", "prior_rel_error"}
+        for raw_g_name, sp_val in norm["controls"].items():
+            g_name = str(raw_g_name).strip()
+            if isinstance(sp_val, Mapping):
+                gnorm: dict[str, Any] = {}
+                g_unknown: list[str] = []
+                for gk, gv in sp_val.items():
+                    nk = str(gk).strip().replace("-", "_")
+                    if nk not in valid_group_keys:
+                        g_unknown.append(nk)
+                        continue
+                    gnorm[nk] = gv
+                if g_unknown:
+                    raise ValueError(
+                        f"Unknown key(s) in inversion.controls.{g_name}: {sorted(g_unknown)}. "
+                        f"Valid keys: {sorted(valid_group_keys)}."
+                    )
+                if "species" not in gnorm:
+                    raise ValueError(f"inversion.controls.{g_name} mapping requires 'species'.")
+                raw_sp = gnorm["species"]
+                if "z_min_km" in gnorm and "z_min_m" in gnorm:
+                    raise ValueError(f"inversion.controls.{g_name}: specify z_min_km or z_min_m, not both.")
+                if "z_max_km" in gnorm and "z_max_m" in gnorm:
+                    raise ValueError(f"inversion.controls.{g_name}: specify z_max_km or z_max_m, not both.")
+                zlo_km = (
+                    float(gnorm["z_min_km"])
+                    if gnorm.get("z_min_km") is not None
+                    else (float(gnorm["z_min_m"]) / 1000.0 if gnorm.get("z_min_m") is not None else None)
+                )
+                zhi_km = (
+                    float(gnorm["z_max_km"])
+                    if gnorm.get("z_max_km") is not None
+                    else (float(gnorm["z_max_m"]) / 1000.0 if gnorm.get("z_max_m") is not None else None)
+                )
+                if zlo_km is not None and zhi_km is not None and zlo_km >= zhi_km:
+                    raise ValueError(
+                        f"inversion.controls.{g_name} requires z_min_km < z_max_km, got [{zlo_km}, {zhi_km})."
+                    )
+                if zlo_km is not None or zhi_km is not None:
+                    z_ranges_km[g_name] = (zlo_km, zhi_km)
+                if gnorm.get("prior_rel_error") is not None:
+                    if isinstance(gnorm["prior_rel_error"], bool):
+                        raise ValueError(
+                            f"inversion.controls.{g_name}.prior_rel_error must be numeric."
+                        )
+                    group_prior_errs[g_name] = float(gnorm["prior_rel_error"])
+            else:
+                raw_sp = sp_val
+
+            if isinstance(raw_sp, str):
+                sp_tuple = tuple(s.strip().upper() for s in raw_sp.split(",") if s.strip())
+            elif isinstance(raw_sp, Sequence):
+                sp_tuple = tuple(str(s).strip().upper() for s in raw_sp if str(s).strip())
             else:
                 raise ValueError(
-                    f"inversion.controls.{g_name} must be a species list or string, "
-                    f"got {type(sp_val).__name__}."
+                    f"inversion.controls.{g_name} species must be a list or string, "
+                    f"got {type(raw_sp).__name__}."
                 )
             if not sp_tuple:
                 raise ValueError(f"inversion.controls.{g_name} cannot be empty.")
-            controls_dict[str(g_name).strip()] = sp_tuple
+            controls_dict[g_name] = sp_tuple
 
         def _req_bool(key: str, default: bool) -> bool:
             val = norm.get(key, default)
@@ -487,14 +584,19 @@ class InversionConfig:
         return cls(
             inversion_dir=Path(str(norm["inversion_dir"])).expanduser(),
             controls=controls_dict,
+            control_z_ranges_km=z_ranges_km,
+            control_prior_rel_errors=group_prior_errs,
             emis_layer_mode=str(norm.get("emis_layer_mode", "all")).strip().lower(),
             scale_aero_moments=_req_bool("scale_aero_moments", True),
             spatial=_req_bool("spatial", True),
             time_blocks=str(norm.get("time_blocks", "window")).strip().lower(),
             prior_rel_error=prior_rel,
-            correlation=str(norm.get("correlation", "exponential")).strip().lower(),
+            correlation=str(norm.get("correlation", "gaussian")).strip().lower(),
             length_scale_km=_req_float("length_scale_km", 50.0),
             zero_emission_cells=str(norm.get("zero_emission_cells", "fix")).strip().lower(),
+            zero_emission_rel_threshold=_req_float(
+                "zero_emission_rel_threshold", DEFAULT_ZERO_EMIS_REL_THRESHOLD
+            ),
             scale_bounds=scale_bounds,
             max_iter=_req_int("max_iter", 20),
             gtol_rel=_req_float("gtol_rel", 1.0e-2),
@@ -701,6 +803,8 @@ def run_4dvar(
         def _on_fwd_hour(h: int, out_h: HourlyStepOutput, aux_h: Any) -> None:
             batches_h: Sequence[ObsBatch] = (aux_h,) if isinstance(aux_h, ObsBatch) else aux_h
             for batch in batches_h:
+                if bool(batch.evaluate_only):
+                    continue
                 h_val = apply_operator(out_h, batch, aero_table=aero_table)
                 c_p = float(obs_batch_cost(h_val, batch))
                 prod = str(batch.product)

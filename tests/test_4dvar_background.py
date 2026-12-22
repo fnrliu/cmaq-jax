@@ -182,6 +182,17 @@ def test_1_domain_wide_and_first_step_scale_and_cost() -> None:
     for g in range(2):
         assert float(np.max(np.abs(du[..., g]))) <= 0.5 * bg.sigma_b_groups[g] + 1.0e-14
 
+    # Verify default correlation is gaussian
+    bg_def = build_background_transform(
+        n_blocks=1,
+        group_names=("NOX_LOW", "NOX_LIGHTNING"),
+        spatial=True,
+        ny=3,
+        nx=3,
+        prior_rel_error={"NOX_LOW": 0.5, "NOX_LIGHTNING": 1.0},
+    )
+    assert bg_def.correlation == "gaussian"
+
     # Small direction is not amplified above 1.0
     p_small = np.full((bg.size,), 0.01, dtype=np.float64)
     assert bg.max_first_step_scale(p_small, max_sigma_frac=0.5) == 1.0

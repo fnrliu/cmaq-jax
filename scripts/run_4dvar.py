@@ -42,8 +42,9 @@ from cmaq_jax.hardware import format_auto_chunk_summary, resolve_auto_chunk_prof
 from cmaq_jax.inversion.background import build_background_transform
 from cmaq_jax.inversion.controls import (
     ControlLayout,
+    accumulate_group_emission_magnitude,
+    active_mask_from_emission_magnitude,
     build_time_block_matrix,
-    compute_active_emission_mask,
     resolve_species_groups,
 )
 from cmaq_jax.inversion.fourdvar import (
@@ -399,6 +400,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> FourDVarResult:
         model_bundle_dir=args.bundle_dir,
         products=obs_cfg.resolved_product_names(),
         product_weights=obs_cfg.product_weight_map(),
+        product_evaluate_only=obs_cfg.product_evaluate_only_map(),
         expected_grid_shape=(nz, ny, nx),
     )
     obs_return_aod_550: bool | None = (
@@ -471,9 +473,9 @@ def main(argv: Sequence[str] | str | Path | None = None) -> FourDVarResult:
         strip_met_fn=strip_fn,
     )
 
-    # Controls, time blocks, and background covariance B^{1/2}
+    # Controls, height ranges, time blocks, and background covariance B^{1/2}
     group_spec = resolve_species_groups(
-        inv_cfg.controls,
+        inv_cfg.controls_for_resolver(),
         gas_species_index=model.mech.species_index,
         nr_species_index=aero_map.nr_index,
         aero_species=aero_table.species,
@@ -503,15 +505,19 @@ def main(argv: Sequence[str] | str | Path | None = None) -> FourDVarResult:
         u_bounds=inv_cfg.u_bounds,
     )
 
-    # Active emission mask (scanned hour-by-hour so we never hold all Met3D hours in RAM)
+    # Active emission mask (scanned hour-by-hour so we never hold all Met3D hours in RAM,
+    # then thresholded against rel_threshold * domain_max per group)
     active_mask: np.ndarray | None = None
     if inv_cfg.spatial and inv_cfg.zero_emission_cells == "fix":
-        active_mask = np.zeros((ny, nx, group_spec.n_groups), dtype=np.bool_)
+        emis_mag = np.zeros((ny, nx, group_spec.n_groups), dtype=np.float64)
         for o in range(n_hours):
             m_h = loader.load_hour(int(args.start_hour) + o)
-            active_mask |= compute_active_emission_mask(
-                [m_h], group_spec, emis_layer_mode=inv_cfg.emis_layer_mode
+            emis_mag += accumulate_group_emission_magnitude(
+                m_h, group_spec, emis_layer_mode=inv_cfg.emis_layer_mode
             )
+        active_mask = active_mask_from_emission_magnitude(
+            emis_mag, rel_threshold=inv_cfg.zero_emission_rel_threshold
+        )
 
     background = build_background_transform(
         n_blocks=layout.n_blocks,
@@ -519,7 +525,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> FourDVarResult:
         spatial=inv_cfg.spatial,
         ny=ny,
         nx=nx,
-        prior_rel_error=inv_cfg.prior_rel_error,
+        prior_rel_error=inv_cfg.resolved_prior_rel_error(),
         correlation=inv_cfg.correlation,
         length_scale_km=inv_cfg.length_scale_km,
         dx_m=float(np.mean(np.asarray(grid.dx1, dtype=np.float64))),
@@ -562,6 +568,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> FourDVarResult:
         "obs_bundle_dir": str(obs_cfg.obs_bundle_dir),
         "obs_bundle_manifest_sha256": _obs_manifest_sha256(Path(obs_cfg.obs_bundle_dir)),
         "obs_products": list(obs_loader.products),
+        "obs_evaluate_only": dict(obs_loader.product_evaluate_only),
+        "resume_from": str(resolved_resume_path) if resolved_resume_path is not None else None,
         "grid_shape": [nz, ny, nx],
         "start_hour": int(args.start_hour),
         "n_hours": int(n_hours),
