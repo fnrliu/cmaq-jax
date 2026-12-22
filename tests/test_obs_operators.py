@@ -280,6 +280,21 @@ def test_5b_tropomi_netcdf_reader_qa_and_variables(tmp_path: Path) -> None:
     )
     np.testing.assert_allclose(pix_kern.precision, 5.5e-6, rtol=1.0e-6)
 
+    # Actual S5P RPRO v2.4.0 location: PRODUCT/nitrogendioxide_tropospheric_column_precision_kernel
+    with netCDF4.Dataset(str(nc_path), "a") as ds:
+        ds.groups["PRODUCT"].createVariable(
+            "nitrogendioxide_tropospheric_column_precision_kernel",
+            "f4",
+            ("time", "scanline", "ground_pixel"),
+        )[0] = 4.2e-6
+
+    pix_prod_kern = read_tropomi_no2_file(nc_path, qa_min=0.75)
+    assert (
+        pix_prod_kern.precision_var
+        == "PRODUCT/nitrogendioxide_tropospheric_column_precision_kernel"
+    )
+    np.testing.assert_allclose(pix_prod_kern.precision, 4.2e-6, rtol=1.0e-6)
+
 
 def test_6_linearity_of_linear_point_and_aod_operators() -> None:
     """Validation Test 6 (§6.6): H(a*x1 + b*x2) = a*H(x1) + b*H(x2) to 1e-12."""

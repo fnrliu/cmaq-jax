@@ -38,7 +38,8 @@ Model-comparison equation (quoted from PUM):
 NetCDF variables read (S5P L2 NO2 v1.x/v2.x)
 --------------------------------------------
 - ``PRODUCT/nitrogendioxide_tropospheric_column`` ``(time, scanline, ground_pixel)`` ``[mol m^-2]``
-- ``PRODUCT/SUPPORT_DATA/DETAILED_RESULTS/nitrogendioxide_tropospheric_column_precision_kernel``
+- ``PRODUCT/nitrogendioxide_tropospheric_column_precision_kernel`` (or
+  ``PRODUCT/SUPPORT_DATA/DETAILED_RESULTS/nitrogendioxide_tropospheric_column_precision_kernel``)
   ``(time, scanline, ground_pixel)`` ``[mol m^-2]`` (preferred for ``sigma`` when present;
   falls back to ``PRODUCT/nitrogendioxide_tropospheric_column_precision``)
 - ``PRODUCT/nitrogendioxide_tropospheric_column_precision`` ``(time, scanline, ground_pixel)`` ``[mol m^-2]``
@@ -264,7 +265,14 @@ def read_tropomi_no2_file(
 
         y_2d = _squeeze_time0(_filled_f64(prod.variables["nitrogendioxide_tropospheric_column"]), 2, "no2")
         detailed = support.groups.get("DETAILED_RESULTS") if hasattr(support, "groups") else None
-        if (
+        if "nitrogendioxide_tropospheric_column_precision_kernel" in prod.variables:
+            prec_2d = _squeeze_time0(
+                _filled_f64(prod.variables["nitrogendioxide_tropospheric_column_precision_kernel"]),
+                2,
+                "no2_precision_kernel",
+            )
+            precision_var = "PRODUCT/nitrogendioxide_tropospheric_column_precision_kernel"
+        elif (
             detailed is not None
             and "nitrogendioxide_tropospheric_column_precision_kernel" in detailed.variables
         ):
