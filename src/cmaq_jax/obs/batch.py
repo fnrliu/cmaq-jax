@@ -61,6 +61,7 @@ class ObsProductConfig:
     error: dict[str, Any] = field(default_factory=dict)
     include_non_frm_pm25: bool = False
     drop_qualified: bool = False
+    daytime_only: bool = False
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> ObsProductConfig:
@@ -83,6 +84,7 @@ class ObsProductConfig:
             "error",
             "include_non_frm_pm25",
             "drop_qualified",
+            "daytime_only",
         }
         norm: dict[str, Any] = {}
         unknown: list[str] = []
@@ -171,6 +173,11 @@ class ObsProductConfig:
         if not isinstance(drop_q, bool):
             raise ValueError(f"drop_qualified must be a boolean, got {drop_q!r}.")
 
+        default_daytime = ptype == "cris_nh3"
+        daytime_only = norm.get("daytime_only", default_daytime)
+        if not isinstance(daytime_only, bool):
+            raise ValueError(f"daytime_only must be a boolean, got {daytime_only!r}.")
+
         return cls(
             type=ptype,
             input_dir=input_dir,
@@ -186,6 +193,7 @@ class ObsProductConfig:
             error=err_dict,
             include_non_frm_pm25=inc_non_frm,
             drop_qualified=drop_q,
+            daytime_only=daytime_only,
         )
 
     def expanded_product_names(self) -> tuple[str, ...]:

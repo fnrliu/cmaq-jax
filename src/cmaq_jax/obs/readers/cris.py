@@ -66,6 +66,7 @@ from typing import Any
 
 import numpy as np
 
+from ..cost import solar_elevation_deg
 from ..grid_map import LCCProjection, compute_point_weights
 from ..vertical import build_logp_interp_matrix
 from .aod import tai93_to_utc_epoch
@@ -90,7 +91,13 @@ class CrISNH3Soundings:
     target_id: np.ndarray      # (n,) int64
     n_total_raw: int = 0
     n_qa_rejected: int = 0
+    n_day_roi: int = 0
+    n_night_roi: int = 0
+    n_day_accepted: int = 0
+    n_night_accepted: int = 0
+    n_quality_flag_rejected: int = 0
     error_var: str = "observation_ops/observation_error"
+    quality_var: str = "none (pre-filtered Standard Product)"
 
 
 def _filled_f64(var) -> np.ndarray:
@@ -111,6 +118,12 @@ def _empty_cris_soundings(
     *,
     n_total_raw: int = 0,
     n_qa_rejected: int = 0,
+    n_day_roi: int = 0,
+    n_night_roi: int = 0,
+    n_day_accepted: int = 0,
+    n_night_accepted: int = 0,
+    n_quality_flag_rejected: int = 0,
+    quality_var: str = "none (pre-filtered Standard Product)",
 ) -> CrISNH3Soundings:
     e0 = np.zeros((0,), dtype=np.float64)
     return CrISNH3Soundings(
@@ -126,6 +139,12 @@ def _empty_cris_soundings(
         target_id=np.zeros((0,), dtype=np.int64),
         n_total_raw=n_total_raw,
         n_qa_rejected=n_qa_rejected,
+        n_day_roi=n_day_roi,
+        n_night_roi=n_night_roi,
+        n_day_accepted=n_day_accepted,
+        n_night_accepted=n_night_accepted,
+        n_quality_flag_rejected=n_quality_flag_rejected,
+        quality_var=quality_var,
     )
 
 
@@ -192,19 +211,47 @@ def compute_cris_rvmr_weights_and_obs(
     return ln_xa, ak_clean, col_w, y_ln, sig_prec, valid
 
 
+def _find_optional_quality_flag(ds) -> tuple[np.ndarray | None, str]:
+    """Return ``(quality_array, var_path)`` if a TROPESS quality flag variable exists, else ``(None, ...)``."""
+    candidates: list[tuple[Any, str, str]] = [
+        (ds, "quality", "quality"),
+        (ds, "quality_flag", "quality_flag"),
+        (ds, "retrieval_quality", "retrieval_quality"),
+    ]
+    for grp_name in ("retrieval", "observation_ops", "geophysical"):
+        if grp_name in ds.groups:
+            g = ds.groups[grp_name]
+            for vname in ("quality", "quality_flag", "retrieval_quality"):
+                candidates.append((g, vname, f"{grp_name}/{vname}"))
+    for grp, vname, label in candidates:
+        if vname in grp.variables:
+            arr = _filled_f64(grp.variables[vname]).ravel()
+            return arr, label
+    return None, "none (pre-filtered Standard Product)"
+
+
 def read_cris_nh3_file(
     path: str | Path,
     *,
     qa_min: float = 0.1,
+    daytime_only: bool = True,
+    max_sza_deg: float = 90.0,
     lat_bounds: tuple[float, float] | None = None,
     lon_bounds: tuple[float, float] | None = None,
     t_min_utc: float | None = None,
     t_max_utc: float | None = None,
 ) -> CrISNH3Soundings:
-    """Read and DOFS-filter one NASA TROPESS CrIS L2 NH3 V1 Standard Product NetCDF-4 file.
+    """Read and QA/DOFS/SZA-filter one NASA TROPESS CrIS L2 NH3 V1 NetCDF-4 file.
 
-    TROPESS Standard Products pre-filter failed retrievals (``quality == 1``);
-    ``qa_min`` (default ``0.1``) filters soundings by ``observation_ops/signal_dof >= qa_min``.
+    Filtering applied to in-ROI soundings:
+      1. If a product ``quality`` flag variable exists (e.g. ``quality``,
+         ``retrieval/quality``), requires ``quality == 1`` (TROPESS Standard
+         Products pre-filter to ``quality == 1`` and omit the variable).
+      2. If ``daytime_only=True`` (default), requires solar zenith angle at the
+         sounding ``SZA = 90 - solar_elevation_deg(lat, lon, time_utc) < max_sza_deg``
+         (default ``90.0`` deg, avoiding low-thermal-contrast nighttime boundary layers).
+      3. Requires ``observation_ops/signal_dof >= qa_min`` (default ``0.1``) and
+         valid positive AK sensitivity & observation error variance.
     """
     try:
         import netCDF4
@@ -233,6 +280,7 @@ def read_cris_nh3_file(
         ak = _filled_f64(ops.variables["averaging_kernel"])
         obs_err = _filled_f64(ops.variables["observation_error"])
         dof = _filled_f64(ops.variables["signal_dof"]).ravel()
+        qual_arr, quality_var = _find_optional_quality_flag(ds)
 
     n_lev = int(x.shape[1]) if x.ndim == 2 else DEFAULT_CRIS_N_LEVELS
     in_roi = np.isfinite(lat) & np.isfinite(lon) & np.isfinite(time_utc)
@@ -248,21 +296,55 @@ def read_cris_nh3_file(
     roi_idx = np.nonzero(in_roi)[0]
     n_roi = int(roi_idx.size)
     if n_roi == 0:
-        return _empty_cris_soundings(n_lev=n_lev, n_total_raw=0, n_qa_rejected=0)
+        return _empty_cris_soundings(
+            n_lev=n_lev,
+            n_total_raw=0,
+            n_qa_rejected=0,
+            quality_var=quality_var,
+        )
+
+    sza_roi = 90.0 - solar_elevation_deg(lat[roi_idx], lon[roi_idx], time_utc[roi_idx])
+    is_day_roi = sza_roi < float(max_sza_deg)
+    n_day_roi = int(np.sum(is_day_roi))
+    n_night_roi = n_roi - n_day_roi
 
     keep: list[int] = []
+    n_day_acc = 0
+    n_night_acc = 0
+    n_qual_rej = 0
     qa_thr = float(qa_min)
-    for i in roi_idx:
+    for pos, i in enumerate(roi_idx):
+        if qual_arr is not None:
+            if not (np.isfinite(qual_arr[i]) and int(round(qual_arr[i])) == 1):
+                n_qual_rej += 1
+                continue
+        is_day = bool(is_day_roi[pos])
+        if daytime_only and not is_day:
+            continue
         if not (np.isfinite(dof[i]) and dof[i] >= qa_thr):
             continue
         chk = compute_cris_rvmr_weights_and_obs(x[i], xa[i], ak[i], obs_err[i], p_pa[i])
         if chk is not None:
             keep.append(int(i))
+            if is_day:
+                n_day_acc += 1
+            else:
+                n_night_acc += 1
 
     n_acc = len(keep)
     n_rej = n_roi - n_acc
     if n_acc == 0:
-        return _empty_cris_soundings(n_lev=n_lev, n_total_raw=n_roi, n_qa_rejected=n_rej)
+        return _empty_cris_soundings(
+            n_lev=n_lev,
+            n_total_raw=n_roi,
+            n_qa_rejected=n_rej,
+            n_day_roi=n_day_roi,
+            n_night_roi=n_night_roi,
+            n_day_accepted=0,
+            n_night_accepted=0,
+            n_quality_flag_rejected=n_qual_rej,
+            quality_var=quality_var,
+        )
 
     sel = np.asarray(keep, dtype=np.int64)
     return CrISNH3Soundings(
@@ -278,6 +360,12 @@ def read_cris_nh3_file(
         target_id=tid[sel],
         n_total_raw=n_roi,
         n_qa_rejected=n_rej,
+        n_day_roi=n_day_roi,
+        n_night_roi=n_night_roi,
+        n_day_accepted=n_day_acc,
+        n_night_accepted=n_night_acc,
+        n_quality_flag_rejected=n_qual_rej,
+        quality_var=quality_var,
     )
 
 
@@ -285,6 +373,8 @@ def read_cris_nh3_directory(
     input_dir: str | Path,
     *,
     qa_min: float = 0.1,
+    daytime_only: bool = True,
+    max_sza_deg: float = 90.0,
     lat_bounds: tuple[float, float] | None = None,
     lon_bounds: tuple[float, float] | None = None,
     t_min_utc: float | None = None,
@@ -302,11 +392,19 @@ def read_cris_nh3_directory(
     chunks: list[CrISNH3Soundings] = []
     tot_raw = 0
     tot_rej = 0
+    tot_day_roi = 0
+    tot_night_roi = 0
+    tot_day_acc = 0
+    tot_night_acc = 0
+    tot_qual_rej = 0
+    qual_vars_seen: list[str] = []
     n_lev: int | None = None
     for fp in files:
         snd = read_cris_nh3_file(
             fp,
             qa_min=qa_min,
+            daytime_only=daytime_only,
+            max_sza_deg=max_sza_deg,
             lat_bounds=lat_bounds,
             lon_bounds=lon_bounds,
             t_min_utc=t_min_utc,
@@ -314,6 +412,13 @@ def read_cris_nh3_directory(
         )
         tot_raw += snd.n_total_raw
         tot_rej += snd.n_qa_rejected
+        tot_day_roi += snd.n_day_roi
+        tot_night_roi += snd.n_night_roi
+        tot_day_acc += snd.n_day_accepted
+        tot_night_acc += snd.n_night_accepted
+        tot_qual_rej += snd.n_quality_flag_rejected
+        if snd.quality_var not in qual_vars_seen:
+            qual_vars_seen.append(snd.quality_var)
         if n_lev is None:
             n_lev = int(snd.x.shape[1])
         elif int(snd.x.shape[1]) != n_lev:
@@ -324,8 +429,19 @@ def read_cris_nh3_directory(
             chunks.append(snd)
 
     n_lev_out = n_lev if n_lev is not None else DEFAULT_CRIS_N_LEVELS
+    qual_label = ", ".join(qual_vars_seen) if qual_vars_seen else "none (pre-filtered Standard Product)"
     if not chunks:
-        return _empty_cris_soundings(n_lev=n_lev_out, n_total_raw=tot_raw, n_qa_rejected=tot_rej)
+        return _empty_cris_soundings(
+            n_lev=n_lev_out,
+            n_total_raw=tot_raw,
+            n_qa_rejected=tot_rej,
+            n_day_roi=tot_day_roi,
+            n_night_roi=tot_night_roi,
+            n_day_accepted=tot_day_acc,
+            n_night_accepted=tot_night_acc,
+            n_quality_flag_rejected=tot_qual_rej,
+            quality_var=qual_label,
+        )
 
     return CrISNH3Soundings(
         x=np.concatenate([c.x for c in chunks], axis=0),
@@ -340,6 +456,12 @@ def read_cris_nh3_directory(
         target_id=np.concatenate([c.target_id for c in chunks]),
         n_total_raw=tot_raw,
         n_qa_rejected=tot_rej,
+        n_day_roi=tot_day_roi,
+        n_night_roi=tot_night_roi,
+        n_day_accepted=tot_day_acc,
+        n_night_accepted=tot_night_acc,
+        n_quality_flag_rejected=tot_qual_rej,
+        quality_var=qual_label,
     )
 
 

@@ -1823,3 +1823,127 @@ def test_p6_tempo_no2_and_hcho_synthetic_readers_operators_and_cli(tmp_path: Pat
     b_map = {b.product: b for b in loader.load_hour_batches(0)}
     assert b_map["tempo_no2"].species_index == 1
     assert b_map["tempo_hcho"].species_index == 2
+
+
+def test_p4_cris_sigma_formula_ln_vmr_daytime_only_and_quality_flag(tmp_path: Path) -> None:
+    """Verify CrIS y and sigma=sqrt(w^T S_obs w + r_repr^2) in ln(VMR), daytime_only (SZA), and quality flag."""
+    netCDF4 = pytest.importorskip("netCDF4")
+
+    from cmaq_jax.obs.batch import ObservationsConfig
+    from cmaq_jax.obs.readers.aod import TAI93_TO_UTC_LEAP_S, TAI93_UNIX_EPOCH
+    from cmaq_jax.obs.readers.cris import (
+        build_cris_nh3_hour_operator,
+        read_cris_nh3_file,
+    )
+
+    proj = _small_proj(ny=8, nx=8)
+    nz, ny, nx = 5, proj.ny, proj.nx
+    lat_grid, lon_grid = proj.cell_center_latlon()
+    p_mid_1d = np.array([98_000.0, 85_000.0, 70_000.0, 50_000.0, 25_000.0])
+    p_mid_3d = np.broadcast_to(p_mid_1d[:, None, None], (nz, ny, nx)).copy()
+
+    # Sounding times over Southeast US (~84W, 33N):
+    #   0: 2022-07-01 18:00 UTC (~13:00 LST -> daytime, SZA < 90, quality=1)
+    #   1: 2022-07-01 06:00 UTC (~01:00 LST -> nighttime, SZA > 90, quality=1)
+    #   2: 2022-07-01 18:00 UTC (daytime, quality=0 -> rejected by quality flag)
+    t_day = datetime(2022, 7, 1, 18, 0, 0, tzinfo=timezone.utc).timestamp()
+    t_night = datetime(2022, 7, 1, 6, 0, 0, tzinfo=timezone.utc).timestamp()
+    tai_day = (t_day - TAI93_UNIX_EPOCH) + TAI93_TO_UTC_LEAP_S
+    tai_night = (t_night - TAI93_UNIX_EPOCH) + TAI93_TO_UTC_LEAP_S
+
+    p_hpa = np.tile(np.array([980.0, 850.0, 700.0, 500.0, 250.0], dtype=np.float32), (3, 1))
+    xa_row = np.array([1.0e-8, 5.0e-9, 2.0e-9, 5.0e-10, 5.0e-11], dtype=np.float64)
+    x_row = np.array([1.5e-8, 7.0e-9, 3.0e-9, 6.0e-10, 5.5e-11], dtype=np.float64)
+
+    ak_m = np.array(
+        [
+            [0.05, 0.05, 0.00, 0.00, 0.00],
+            [0.05, 0.25, 0.10, 0.00, 0.00],
+            [0.00, 0.15, 0.30, 0.05, 0.00],
+            [0.00, 0.00, 0.05, 0.10, 0.00],
+            [0.00, 0.00, 0.00, 0.00, 0.00],
+        ],
+        dtype=np.float64,
+    )
+    # Symmetric covariance S_obs with non-zero off-diagonals in ln(VMR)^2
+    s_obs = np.array(
+        [
+            [0.16, 0.04, 0.01, 0.00, 0.00],
+            [0.04, 0.25, 0.12, 0.02, 0.00],
+            [0.01, 0.12, 0.36, 0.05, 0.00],
+            [0.00, 0.02, 0.05, 0.20, 0.00],
+            [0.00, 0.00, 0.00, 0.00, 0.04],
+        ],
+        dtype=np.float64,
+    )
+
+    nc_path = tmp_path / "cris_day_night_qual.nc"
+    with netCDF4.Dataset(str(nc_path), "w") as ds:
+        ds.createDimension("target", 3)
+        ds.createDimension("level", 5)
+        ds.createVariable("latitude", "f4", ("target",))[:] = [lat_grid[4, 4]] * 3
+        ds.createVariable("longitude", "f4", ("target",))[:] = [lon_grid[4, 4]] * 3
+        ds.createVariable("time", "f8", ("target",))[:] = [tai_day, tai_night, tai_day]
+        ds.createVariable("target_id", "i8", ("target",))[:] = [1, 2, 3]
+        vp = ds.createVariable("pressure", "f4", ("target", "level"))
+        vp.units = "hPa"
+        vp[:] = p_hpa
+        ds.createVariable("x", "f8", ("target", "level"))[:] = np.tile(x_row, (3, 1))
+        ds.createVariable("quality", "i2", ("target",))[:] = [1, 1, 0]
+        ops = ds.createGroup("observation_ops")
+        ops.createVariable("xa", "f8", ("target", "level"))[:] = np.tile(xa_row, (3, 1))
+        ops.createVariable("averaging_kernel", "f8", ("target", "level", "level"))[:] = np.tile(ak_m, (3, 1, 1))
+        ops.createVariable("observation_error", "f8", ("target", "level", "level"))[:] = np.tile(s_obs, (3, 1, 1))
+        ops.createVariable("signal_dof", "f4", ("target",))[:] = [0.75, 0.70, 0.80]
+
+    # 1. Default daytime_only=True keeps sounding 0 (daytime, quality=1); drops sounding 1 (night) & 2 (quality=0)
+    snd_day = read_cris_nh3_file(nc_path, qa_min=0.1, daytime_only=True)
+    assert snd_day.quality_var == "quality"
+    assert snd_day.n_total_raw == 3
+    assert snd_day.n_day_roi == 2 and snd_day.n_night_roi == 1
+    assert snd_day.n_day_accepted == 1 and snd_day.n_night_accepted == 0
+    assert snd_day.n_quality_flag_rejected == 1
+    assert snd_day.target_id.tolist() == [1]
+
+    # 2. daytime_only=False keeps both sounding 0 (day) and sounding 1 (night), still rejecting quality=0
+    snd_all = read_cris_nh3_file(nc_path, qa_min=0.1, daytime_only=False)
+    assert snd_all.n_day_accepted == 1 and snd_all.n_night_accepted == 1
+    assert snd_all.n_quality_flag_rejected == 1
+    assert snd_all.target_id.tolist() == [1, 2]
+
+    # 3. Verify y and sigma = sqrt(w^T S_obs w + r_repr^2) in ln(VMR) units for two rel_repr values
+    row_sums = np.maximum(np.sum(ak_m, axis=1), 0.0)
+    w_expected = row_sums / np.sum(row_sums)
+    y_expected = float(np.sum(w_expected * np.log(x_row)))
+    var_obs_expected = float(w_expected @ s_obs @ w_expected)
+
+    for r_repr in (0.0, 0.1, 0.25):
+        op = build_cris_nh3_hour_operator(
+            snd_day,
+            proj=proj,
+            p_mid_3d=p_mid_3d,
+            nh3_species_idx=0,
+            field_source="nr_aconc",
+            horizontal="nearest",
+            boundary_cells=1,
+            rel_repr=r_repr,
+        )
+        assert op["units"] == "ln(VMR)"
+        np.testing.assert_allclose(op["y"][0], y_expected, rtol=1.0e-12, atol=1.0e-14)
+        # Verify y is genuinely in ln(VMR) (~ -19.2 for ~4.6 ppbV)
+        assert -25.0 < float(op["y"][0]) < -15.0
+        sig_expected = float(np.sqrt(var_obs_expected + r_repr * r_repr))
+        np.testing.assert_allclose(op["sigma"][0], sig_expected, rtol=1.0e-12, atol=1.0e-14)
+
+    # 4. Verify ObsProductConfig defaults daytime_only=True for cris_nh3 and respects explicit false
+    cfg_def = ObservationsConfig.from_mapping(
+        {"obs_bundle_dir": str(tmp_path / "b"), "products": [{"type": "cris_nh3", "input_dir": str(tmp_path)}]}
+    )
+    assert cfg_def.products[0].daytime_only is True
+    cfg_false = ObservationsConfig.from_mapping(
+        {
+            "obs_bundle_dir": str(tmp_path / "b"),
+            "products": [{"type": "cris_nh3", "input_dir": str(tmp_path), "daytime_only": False}],
+        }
+    )
+    assert cfg_false.products[0].daytime_only is False

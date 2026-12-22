@@ -39,6 +39,7 @@ observations:
     - type: cris_nh3                         # P4: NASA TROPESS CrIS L2 NH3 V1 (MUSES, log-space OE)
       input_dir: ~/cmaq_obs/cris_nh3
       qa_min: 0.1                            # minimum signal_dof (DOFS)
+      daytime_only: true                     # SZA < 90 deg at sounding (default true for cris_nh3)
       horizontal: nearest                    # nearest | bilinear
       boundary_cells: 3
       error: {rel_repr: 0.1}                 # additive in ln(VMR): sqrt(w^T S_obs w + rel_repr^2)
