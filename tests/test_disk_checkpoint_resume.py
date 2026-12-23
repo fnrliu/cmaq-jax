@@ -900,7 +900,7 @@ def test_hourly_bundle_loader_enforces_contiguous_hours(tmp_path: Path) -> None:
         dx1=12000.0,
         dx2=12000.0,
         x3face=jnp.linspace(1.0, 0.0, nz + 1, dtype=jnp.float64),
-        msfd2=jnp.ones((ny, nx), dtype=jnp.float64),
+        msfd2=jnp.ones((ny + 1, nx + 1), dtype=jnp.float64),
     )
     st = State3D(
         conc=jnp.ones((nz, ny, nx, n_spc), dtype=jnp.float64),
@@ -1225,7 +1225,7 @@ def test_hourly_bundle_loader_validates_filenames_shapes_and_emis_idx(tmp_path: 
             dx1=12000.0,
             dx2=12000.0,
             x3face=jnp.linspace(1.0, 0.0, nz + 1, dtype=jnp.float64),
-            msfd2=jnp.ones((ny, nx), dtype=jnp.float64),
+            msfd2=jnp.ones((ny + 1, nx + 1), dtype=jnp.float64),
         )
         st = State3D(
             conc=jnp.ones((nz, ny, nx, n_spc), dtype=jnp.float64),
@@ -1298,7 +1298,7 @@ def test_runner_resume_from_metadata_validation_and_hour_duration_warning(
         dx1=12000.0,
         dx2=12000.0,
         x3face=jnp.linspace(1.0, 0.0, nz + 1, dtype=jnp.float64),
-        msfd2=jnp.ones((ny, nx), dtype=jnp.float64),
+        msfd2=jnp.ones((ny + 1, nx + 1), dtype=jnp.float64),
     )
     st0 = State3D(
         conc=jnp.full((nz, ny, nx, n_spc), 1.0e-3, dtype=jnp.float64),
