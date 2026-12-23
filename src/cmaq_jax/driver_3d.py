@@ -48,6 +48,8 @@ chemistry, and modal aerosol microphysics operators inside a checkpointed
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
 import math
 import os
@@ -4481,6 +4483,97 @@ def _normalize_state3d(
     )
 
 
+@partial(
+    jax.tree_util.register_dataclass,
+    data_fields=[
+        "state_init",
+        "conc_sum0",
+        "nr_sum0",
+        "aero_sum0",
+        "chem_diag0",
+        "sanity_diag0",
+        "aod_sum0",
+    ],
+    meta_fields=[],
+)
+@dataclass(frozen=True)
+class _HourInitPayload:
+    """Internal PyTree returned by `run_3d_hour` in stepwise `init` decomposition mode."""
+
+    state_init: State3D
+    conc_sum0: jax.Array
+    nr_sum0: jax.Array | None
+    aero_sum0: AeroState | None
+    chem_diag0: ROS3StepDiagnostics | EBIStepDiagnostics | None
+    sanity_diag0: SanityDiagnostics | None
+    aod_sum0: jax.Array | None
+
+
+@partial(
+    jax.tree_util.register_dataclass,
+    data_fields=["state_next", "step_aod", "step_diag", "step_sanity"],
+    meta_fields=[],
+)
+@dataclass(frozen=True)
+class _HourSingleStepPayload:
+    """Internal PyTree returned by `run_3d_hour` in stepwise `step` decomposition mode."""
+
+    state_next: State3D
+    step_aod: jax.Array | None
+    step_diag: ROS3StepDiagnostics | EBIStepDiagnostics | None
+    step_sanity: SanityDiagnostics | None
+
+
+@dataclass
+class _Run3DHourContext:
+    """Execution context allowing `run_hourly_adjoint`/`run_hourly_hvp` to control `run_3d_hour`."""
+
+    mode: Literal["normal", "init", "step", "finalize"] = "normal"
+    checkpoint_segments: int | None = None
+    step_index: jax.Array | None = None
+    expected_state_in: Any = None
+    fin_state_init: State3D | None = None
+    fin_state_end: State3D | None = None
+    fin_conc_sum: jax.Array | None = None
+    fin_nr_sum: jax.Array | None = None
+    fin_aero_sum: AeroState | None = None
+    fin_chem_diag: ROS3StepDiagnostics | EBIStepDiagnostics | None = None
+    fin_sanity_diag: SanityDiagnostics | None = None
+    fin_aod_sum: jax.Array | None = None
+    seen_calls: int = 0
+    n_steps: int | None = None
+    chem_solver: ChemSolver | None = None
+
+
+_RUN_3D_HOUR_CTX: contextvars.ContextVar[_Run3DHourContext | None] = contextvars.ContextVar(
+    "_RUN_3D_HOUR_CTX", default=None
+)
+
+
+@contextlib.contextmanager
+def _run_3d_hour_context(ctx: _Run3DHourContext):
+    token = _RUN_3D_HOUR_CTX.set(ctx)
+    try:
+        yield ctx
+    finally:
+        _RUN_3D_HOUR_CTX.reset(token)
+
+
+def _validate_checkpoint_segments(checkpoint_segments: int | None) -> int | None:
+    if checkpoint_segments is None:
+        return None
+    if isinstance(checkpoint_segments, bool):
+        raise ValueError(
+            f"checkpoint_segments must be a positive integer or None, got {checkpoint_segments!r}"
+        )
+    seg = int(checkpoint_segments)
+    if seg < 1:
+        raise ValueError(
+            f"checkpoint_segments must be >= 1 or None, got {checkpoint_segments!r}"
+        )
+    return seg
+
+
 def run_3d_hour(
     rtab: RateTable,
     ktab: KineticsTable,
@@ -4499,6 +4592,7 @@ def run_3d_hour(
     chem_chunk_size: int | None = None,
     chem_checkpoint_chunks: bool = False,
     checkpoint_operators: bool = False,
+    checkpoint_segments: int | None = None,
     hdiff_bc: BoundaryCondition = "zero_flux",
     vdiff_max_substeps: int = 1024,
     vdiff_n_substeps: int | None = None,
@@ -4598,6 +4692,11 @@ def run_3d_hour(
         chem_checkpoint_chunks: If `True`, checkpoint scanned chemistry chunks.
         checkpoint_operators: If `True`, wrap `VDIFF`, transport, `KHETERO`,
             `CHEM`, and `AERO` individually in `jax.checkpoint` per step.
+        checkpoint_segments: Optional positive integer `S` enabling nested
+            checkpointed `jax.lax.scan` over `S` outer segments of sync steps
+            (default `None`, flat single scan). Reduces reverse-mode carry
+            memory across the hour from `n_steps` to roughly `S + n_steps / S`
+            with mathematically identical results.
         hdiff_bc: Lateral BC for `HDIFF`.
         vdiff_max_substeps: Bounded substep budget for `VDIFF`.
         vdiff_n_substeps: Optional static substep count for `VDIFF`.
@@ -4640,6 +4739,17 @@ def run_3d_hour(
         raise ValueError(
             f"Unsupported splitting={splitting!r}; expected 'strang' or 'sequential'."
         )
+    seg_arg = _validate_checkpoint_segments(checkpoint_segments)
+    ctx = _RUN_3D_HOUR_CTX.get()
+    if ctx is not None:
+        ctx.seen_calls += 1
+        ctx.n_steps = n_steps_int
+        ctx.chem_solver = chem_solver
+    eff_segments = (
+        seg_arg
+        if seg_arg is not None
+        else (_validate_checkpoint_segments(ctx.checkpoint_segments) if ctx is not None else None)
+    )
 
     aero_active = _resolve_aero_active(state0, aero_map, enable_aero)
     phot_active = _resolve_inline_phot_active(
@@ -4664,211 +4774,308 @@ def run_3d_hour(
         )
 
     state_dtype = _resolve_precision_dtype(precision)
-    state_init = _normalize_state3d(state0, init_wdep=cldproc_active, state_dtype=state_dtype)
-    abflux_active = (
-        state_init.nr_conc is not None
-        and state_init.abflux_state is not None
-        and met_start.stage_bidi_met is not None
-        and met_start.stage_aero_met is not None
-    )
-    if abflux_active:
-        assert state_init.abflux_state is not None and met_start.stage_bidi_met is not None
-        state_init = replace(
-            state_init,
-            abflux_state=apply_daily_abflux_fert(
-                state_init.abflux_state, met_start.stage_bidi_met
-            ),
+
+    if ctx is not None and ctx.mode == "finalize":
+        assert ctx.fin_state_init is not None and ctx.fin_state_end is not None
+        assert ctx.fin_conc_sum is not None
+        state_init = ctx.fin_state_init
+        state_end = ctx.fin_state_end
+        conc_sum = ctx.fin_conc_sum
+        nr_sum = ctx.fin_nr_sum
+        aero_sum = ctx.fin_aero_sum
+        chem_diag_end = ctx.fin_chem_diag
+        sanity_diag_end = ctx.fin_sanity_diag
+        aod_sum_end = ctx.fin_aod_sum
+        abflux_active = (
+            state_init.nr_conc is not None
+            and state_init.abflux_state is not None
+            and met_start.stage_bidi_met is not None
+            and met_start.stage_aero_met is not None
+        )
+    else:
+        step_kwargs = dict(
+            splitting=splitting,
+            ros3_config=ros3_config,
+            chem_solver=chem_solver,
+            sparse_pattern=sparse_pattern,
+            chem_chunk_size=chem_chunk_size,
+            chem_checkpoint_chunks=chem_checkpoint_chunks,
+            checkpoint_operators=checkpoint_operators,
+            hdiff_bc=hdiff_bc,
+            vdiff_max_substeps=vdiff_max_substeps,
+            vdiff_n_substeps=vdiff_n_substeps,
+            hadv_max_substeps=hadv_max_substeps,
+            hadv_cfl=hadv_cfl,
+            hadv_n_substeps=hadv_n_substeps,
+            hdiff_max_substeps=hdiff_max_substeps,
+            hdiff_n_substeps=hdiff_n_substeps,
+            zadv_epsf=zadv_epsf,
+            zadv_max_vel_iter=zadv_max_vel_iter,
+            zadv_max_cfl_iter=zadv_max_cfl_iter,
+            zadv_zero_top_flux=zadv_zero_top_flux,
+            dd_conv=dd_conv,
+            dens1=dens1,
+            aero_map=aero_map,
+            enable_aero=enable_aero,
+            aero_chunk_z=aero_chunk_z,
+            aero_checkpoint_chunks=aero_checkpoint_chunks,
+            volinorg_dt_substep_max=volinorg_dt_substep_max,
+            volinorg_n_substeps=resolved_vol_n_substeps,
+            aero_fastcoag=aero_fastcoag,
+            aero_coag_moments=aero_coag_moments,
+            aero_do_modemerge=aero_do_modemerge,
+            aero_minchk=aero_minchk,
+            aero_icbc_check=aero_icbc_check,
+            bc_aero_m2wet=bc_aero_m2wet,
+            bc_aero_m2use=bc_aero_m2use,
+            isorropia_compat=isorropia_compat,
+            volinorg_stop_grad_coarse_rev=volinorg_stop_grad_coarse_rev,
+            phot_table=phot_table,
+            optics_table=optics_table,
+            o3_idx=o3_idx,
+            no2_idx=no2_idx,
+            enable_inline_phot=enable_inline_phot,
+            enable_phot_cloud_optics=enable_phot_cloud_optics,
+            phot_use_acm_cloud=phot_use_acm_cloud,
+            enable_phot_aero_optics=enable_phot_aero_optics,
+            phot_chunk_y=phot_chunk_y,
+            phot_checkpoint_chunks=phot_checkpoint_chunks,
+            aq_table=aq_table,
+            enable_cldproc=enable_cldproc,
+            cld_chunk_y=cld_chunk_y,
+            cld_checkpoint_chunks=cld_checkpoint_chunks,
+            cld_res_batch_size=cld_res_batch_size,
+            cld_conv_batch_size=cld_conv_batch_size,
+            acm_max_substeps=acm_max_substeps,
+            aqchem_max_substeps=aqchem_max_substeps,
+            aqchem_smooth_ph=aqchem_smooth_ph,
+            cld_check_convergence=cld_check_convergence,
+            enable_grav_setl=enable_grav_setl,
+            grav_setl_max_substeps=grav_setl_max_substeps,
+            grav_setl_n_substeps=grav_setl_n_substeps,
+            enable_pvo3=enable_pvo3,
+            enable_sfc_hono=enable_sfc_hono,
+            hono_idx=hono_idx,
+            hno3_idx=hno3_idx,
+            precision=precision,
+            return_ros3_diagnostics=return_ros3_diagnostics,
+            track_ros3_clamped_mass=track_ros3_clamped_mass,
+            return_sanity_diagnostics=return_sanity_diagnostics,
+            return_aod_550=phot_aero_optics_active,
         )
 
-    step_kwargs = dict(
-        splitting=splitting,
-        ros3_config=ros3_config,
-        chem_solver=chem_solver,
-        sparse_pattern=sparse_pattern,
-        chem_chunk_size=chem_chunk_size,
-        chem_checkpoint_chunks=chem_checkpoint_chunks,
-        checkpoint_operators=checkpoint_operators,
-        hdiff_bc=hdiff_bc,
-        vdiff_max_substeps=vdiff_max_substeps,
-        vdiff_n_substeps=vdiff_n_substeps,
-        hadv_max_substeps=hadv_max_substeps,
-        hadv_cfl=hadv_cfl,
-        hadv_n_substeps=hadv_n_substeps,
-        hdiff_max_substeps=hdiff_max_substeps,
-        hdiff_n_substeps=hdiff_n_substeps,
-        zadv_epsf=zadv_epsf,
-        zadv_max_vel_iter=zadv_max_vel_iter,
-        zadv_max_cfl_iter=zadv_max_cfl_iter,
-        zadv_zero_top_flux=zadv_zero_top_flux,
-        dd_conv=dd_conv,
-        dens1=dens1,
-        aero_map=aero_map,
-        enable_aero=enable_aero,
-        aero_chunk_z=aero_chunk_z,
-        aero_checkpoint_chunks=aero_checkpoint_chunks,
-        volinorg_dt_substep_max=volinorg_dt_substep_max,
-        volinorg_n_substeps=resolved_vol_n_substeps,
-        aero_fastcoag=aero_fastcoag,
-        aero_coag_moments=aero_coag_moments,
-        aero_do_modemerge=aero_do_modemerge,
-        aero_minchk=aero_minchk,
-        aero_icbc_check=aero_icbc_check,
-        bc_aero_m2wet=bc_aero_m2wet,
-        bc_aero_m2use=bc_aero_m2use,
-        isorropia_compat=isorropia_compat,
-        volinorg_stop_grad_coarse_rev=volinorg_stop_grad_coarse_rev,
-        phot_table=phot_table,
-        optics_table=optics_table,
-        o3_idx=o3_idx,
-        no2_idx=no2_idx,
-        enable_inline_phot=enable_inline_phot,
-        enable_phot_cloud_optics=enable_phot_cloud_optics,
-        phot_use_acm_cloud=phot_use_acm_cloud,
-        enable_phot_aero_optics=enable_phot_aero_optics,
-        phot_chunk_y=phot_chunk_y,
-        phot_checkpoint_chunks=phot_checkpoint_chunks,
-        aq_table=aq_table,
-        enable_cldproc=enable_cldproc,
-        cld_chunk_y=cld_chunk_y,
-        cld_checkpoint_chunks=cld_checkpoint_chunks,
-        cld_res_batch_size=cld_res_batch_size,
-        cld_conv_batch_size=cld_conv_batch_size,
-        acm_max_substeps=acm_max_substeps,
-        aqchem_max_substeps=aqchem_max_substeps,
-        aqchem_smooth_ph=aqchem_smooth_ph,
-        cld_check_convergence=cld_check_convergence,
-        enable_grav_setl=enable_grav_setl,
-        grav_setl_max_substeps=grav_setl_max_substeps,
-        grav_setl_n_substeps=grav_setl_n_substeps,
-        enable_pvo3=enable_pvo3,
-        enable_sfc_hono=enable_sfc_hono,
-        hono_idx=hono_idx,
-        hno3_idx=hno3_idx,
-        precision=precision,
-        return_ros3_diagnostics=return_ros3_diagnostics,
-        track_ros3_clamped_mass=track_ros3_clamped_mass,
-        return_sanity_diagnostics=return_sanity_diagnostics,
-        return_aod_550=phot_aero_optics_active,
-    )
-
-    offset = 0.5 if interp_midpoint else 0.0
-    weights = (jnp.arange(n_steps_int, dtype=jnp.float64) + offset) / float(n_steps_int)
-    # Sync-step boundaries k/N and (k+1)/N for CMAQ COUPLE / ZADV / DECOUPLE density timing
-    w_start = jnp.arange(n_steps_int, dtype=jnp.float64) / float(n_steps_int)
-    w_end = (jnp.arange(n_steps_int, dtype=jnp.float64) + 1.0) / float(n_steps_int)
-    use_density_bounds = bool(
-        cmaq_transport_density_timing and met_end is not None and splitting == "sequential"
-    )
-    if use_density_bounds:
-        assert met_end is not None
-        rhoj_a = jnp.asarray(met_start.rhoj, dtype=jnp.float64)
-        rhoj_b = jnp.asarray(met_end.rhoj, dtype=jnp.float64)
-        dens_a = _get_airdens_3d(met_start, dtype=jnp.float64)
-        dens_b = _get_airdens_3d(met_end, dtype=jnp.float64)
-
-    def _density_bounds_at(ws: jax.Array, we: jax.Array) -> TransportDensityBounds | None:
-        if not use_density_bounds:
-            return None
-        return TransportDensityBounds(
-            rhoj_start=(1.0 - ws) * rhoj_a + ws * rhoj_b,
-            airdens_start=(1.0 - ws) * dens_a + ws * dens_b,
-            rhoj_end=(1.0 - we) * rhoj_a + we * rhoj_b,
-            airdens_end=(1.0 - we) * dens_a + we * dens_b,
+        offset = 0.5 if interp_midpoint else 0.0
+        use_density_bounds = bool(
+            cmaq_transport_density_timing and met_end is not None and splitting == "sequential"
         )
+        if use_density_bounds:
+            assert met_end is not None
+            rhoj_a = jnp.asarray(met_start.rhoj, dtype=jnp.float64)
+            rhoj_b = jnp.asarray(met_end.rhoj, dtype=jnp.float64)
+            dens_a = _get_airdens_3d(met_start, dtype=jnp.float64)
+            dens_b = _get_airdens_3d(met_end, dtype=jnp.float64)
 
-    conc_sum0 = jnp.zeros_like(state_init.conc)
-    nr_sum0 = jnp.zeros_like(state_init.nr_conc) if state_init.nr_conc is not None else None
-    aero_sum0 = (
-        jax.tree_util.tree_map(jnp.zeros_like, state_init.aero)
-        if state_init.aero is not None
-        else None
-    )
-    chem_diag0 = (
-        (
-            _zero_ebi_step_diagnostics()
-            if chem_solver == "ebi"
-            else _zero_ros3_step_diagnostics(ktab.n_species)
-        )
-        if return_ros3_diagnostics
-        else None
-    )
-    merge_step_diag = (
-        _merge_ebi_step_diagnostics if chem_solver == "ebi" else _merge_ros3_step_diagnostics
-    )
-    n_het_sanity = len(aero_map.het_names) if (aero_active and aero_map is not None) else 0
-    sanity_diag0 = zero_sanity_diagnostics(n_het_sanity) if return_sanity_diagnostics else None
-    aod_sum0 = (
-        jnp.zeros(state_init.conc.shape[1:3], dtype=jnp.float64)
-        if phot_aero_optics_active
-        else None
-    )
-
-    @jax.checkpoint
-    def _scan_step(carry, w_in):
-        w_k, ws_k, we_k = w_in
-        st_cur, c_sum, nr_sum, a_sum, r_diag, s_diag, aod_sum = carry
-        met_k = _interp_met_3d(met_start, met_end, w_k)
-        if met_k.beis_met is not None:
-            met_k = _add_online_beis4(met_k, grid)
-        if met_k.stage_gas_met is not None:
-            met_k = _apply_online_stage_gas_vd(met_k)
-        db_k = _density_bounds_at(ws_k, we_k)
-        step_res = step_3d(
-            rtab,
-            ktab,
-            st_cur,
-            met_k,
-            grid,
-            dt_sec,
-            transport_density_bounds=db_k,
-            **step_kwargs,
-        )
-        if phot_aero_optics_active:
-            step_aod = step_res[-1]
-            step_core = step_res[:-1] if len(step_res) > 2 else step_res[0]
-            assert aod_sum is not None and step_aod is not None
-            aod_sum_n = aod_sum + step_aod
-        else:
-            step_core = step_res
-            aod_sum_n = None
-        if return_ros3_diagnostics and return_sanity_diagnostics:
-            st_next, step_diag, step_sanity = step_core
-            assert r_diag is not None and s_diag is not None
-            r_diag_n = merge_step_diag(r_diag, step_diag)
-            s_diag_n = merge_sanity_diagnostics(
-                s_diag,
-                step_sanity,
-                ebi_nbkups_a=r_diag.max_nbkups if chem_solver == "ebi" else None,
-                ebi_nbkups_b=step_diag.max_nbkups if chem_solver == "ebi" else None,
+        def _density_bounds_at(ws: jax.Array, we: jax.Array) -> TransportDensityBounds | None:
+            if not use_density_bounds:
+                return None
+            return TransportDensityBounds(
+                rhoj_start=(1.0 - ws) * rhoj_a + ws * rhoj_b,
+                airdens_start=(1.0 - ws) * dens_a + ws * dens_b,
+                rhoj_end=(1.0 - we) * rhoj_a + we * rhoj_b,
+                airdens_end=(1.0 - we) * dens_a + we * dens_b,
             )
-        elif return_ros3_diagnostics:
-            st_next, step_diag = step_core
-            assert r_diag is not None
-            r_diag_n = merge_step_diag(r_diag, step_diag)
-            s_diag_n = None
-        elif return_sanity_diagnostics:
-            st_next, step_sanity = step_core
-            assert s_diag is not None
-            r_diag_n = None
-            s_diag_n = merge_sanity_diagnostics(s_diag, step_sanity)
-        else:
-            st_next = step_core
-            r_diag_n = None
-            s_diag_n = None
-        c_sum_n = c_sum + st_next.conc
-        nr_sum_n = nr_sum + st_next.nr_conc if (nr_sum is not None and st_next.nr_conc is not None) else None
-        a_sum_n = (
-            jax.tree_util.tree_map(lambda acc, val: acc + val, a_sum, st_next.aero)
-            if (a_sum is not None and st_next.aero is not None)
+
+        def _run_single_step(
+            st_cur: State3D, w_k: jax.Array, ws_k: jax.Array, we_k: jax.Array
+        ) -> _HourSingleStepPayload:
+            met_k = _interp_met_3d(met_start, met_end, w_k)
+            if met_k.beis_met is not None:
+                met_k = _add_online_beis4(met_k, grid)
+            if met_k.stage_gas_met is not None:
+                met_k = _apply_online_stage_gas_vd(met_k)
+            db_k = _density_bounds_at(ws_k, we_k)
+            step_res = step_3d(
+                rtab,
+                ktab,
+                st_cur,
+                met_k,
+                grid,
+                dt_sec,
+                transport_density_bounds=db_k,
+                **step_kwargs,
+            )
+            if phot_aero_optics_active:
+                step_aod = step_res[-1]
+                step_core = step_res[:-1] if len(step_res) > 2 else step_res[0]
+            else:
+                step_aod = None
+                step_core = step_res
+            if return_ros3_diagnostics and return_sanity_diagnostics:
+                st_next, step_diag, step_sanity = step_core
+            elif return_ros3_diagnostics:
+                st_next, step_diag = step_core
+                step_sanity = None
+            elif return_sanity_diagnostics:
+                st_next, step_sanity = step_core
+                step_diag = None
+            else:
+                st_next = step_core
+                step_diag = None
+                step_sanity = None
+            return _HourSingleStepPayload(
+                state_next=st_next,
+                step_aod=step_aod,
+                step_diag=step_diag,
+                step_sanity=step_sanity,
+            )
+
+        if ctx is not None and ctx.mode == "step":
+            if ctx.expected_state_in is not None and state0 is not ctx.expected_state_in:
+                raise ValueError(
+                    "offload_steps=True requires hour_step_fn to pass `state` unchanged into run_3d_hour."
+                )
+            assert ctx.step_index is not None
+            k_f = jnp.asarray(ctx.step_index, dtype=jnp.float64)
+            w_k = (k_f + offset) / float(n_steps_int)
+            ws_k = k_f / float(n_steps_int)
+            we_k = (k_f + 1.0) / float(n_steps_int)
+            return _run_single_step(state0, w_k, ws_k, we_k)  # type: ignore[return-value]
+
+        state_init = _normalize_state3d(state0, init_wdep=cldproc_active, state_dtype=state_dtype)
+        abflux_active = (
+            state_init.nr_conc is not None
+            and state_init.abflux_state is not None
+            and met_start.stage_bidi_met is not None
+            and met_start.stage_aero_met is not None
+        )
+        if abflux_active:
+            assert state_init.abflux_state is not None and met_start.stage_bidi_met is not None
+            state_init = replace(
+                state_init,
+                abflux_state=apply_daily_abflux_fert(
+                    state_init.abflux_state, met_start.stage_bidi_met
+                ),
+            )
+
+        conc_sum0 = jnp.zeros_like(state_init.conc)
+        nr_sum0 = jnp.zeros_like(state_init.nr_conc) if state_init.nr_conc is not None else None
+        aero_sum0 = (
+            jax.tree_util.tree_map(jnp.zeros_like, state_init.aero)
+            if state_init.aero is not None
             else None
         )
-        return (st_next, c_sum_n, nr_sum_n, a_sum_n, r_diag_n, s_diag_n, aod_sum_n), None
+        chem_diag0 = (
+            (
+                _zero_ebi_step_diagnostics()
+                if chem_solver == "ebi"
+                else _zero_ros3_step_diagnostics(ktab.n_species)
+            )
+            if return_ros3_diagnostics
+            else None
+        )
+        merge_step_diag = (
+            _merge_ebi_step_diagnostics if chem_solver == "ebi" else _merge_ros3_step_diagnostics
+        )
+        n_het_sanity = len(aero_map.het_names) if (aero_active and aero_map is not None) else 0
+        sanity_diag0 = zero_sanity_diagnostics(n_het_sanity) if return_sanity_diagnostics else None
+        aod_sum0 = (
+            jnp.zeros(state_init.conc.shape[1:3], dtype=jnp.float64)
+            if phot_aero_optics_active
+            else None
+        )
 
-    (state_end, conc_sum, nr_sum, aero_sum, chem_diag_end, sanity_diag_end, aod_sum_end), _ = jax.lax.scan(
-        _scan_step,
-        (state_init, conc_sum0, nr_sum0, aero_sum0, chem_diag0, sanity_diag0, aod_sum0),
-        (weights, w_start, w_end),
-    )
+        if ctx is not None and ctx.mode == "init":
+            return _HourInitPayload(  # type: ignore[return-value]
+                state_init=state_init,
+                conc_sum0=conc_sum0,
+                nr_sum0=nr_sum0,
+                aero_sum0=aero_sum0,
+                chem_diag0=chem_diag0,
+                sanity_diag0=sanity_diag0,
+                aod_sum0=aod_sum0,
+            )
+
+        weights = (jnp.arange(n_steps_int, dtype=jnp.float64) + offset) / float(n_steps_int)
+        # Sync-step boundaries k/N and (k+1)/N for CMAQ COUPLE / ZADV / DECOUPLE density timing
+        w_start = jnp.arange(n_steps_int, dtype=jnp.float64) / float(n_steps_int)
+        w_end = (jnp.arange(n_steps_int, dtype=jnp.float64) + 1.0) / float(n_steps_int)
+
+        @jax.checkpoint
+        def _scan_step(carry, w_in):
+            w_k, ws_k, we_k = w_in
+            st_cur, c_sum, nr_sum, a_sum, r_diag, s_diag, aod_sum = carry
+            step_out = _run_single_step(st_cur, w_k, ws_k, we_k)
+            st_next = step_out.state_next
+            if phot_aero_optics_active:
+                assert aod_sum is not None and step_out.step_aod is not None
+                aod_sum_n = aod_sum + step_out.step_aod
+            else:
+                aod_sum_n = None
+            if return_ros3_diagnostics and return_sanity_diagnostics:
+                assert (
+                    r_diag is not None
+                    and s_diag is not None
+                    and step_out.step_diag is not None
+                    and step_out.step_sanity is not None
+                )
+                r_diag_n = merge_step_diag(r_diag, step_out.step_diag)
+                s_diag_n = merge_sanity_diagnostics(
+                    s_diag,
+                    step_out.step_sanity,
+                    ebi_nbkups_a=r_diag.max_nbkups if chem_solver == "ebi" else None,
+                    ebi_nbkups_b=step_out.step_diag.max_nbkups if chem_solver == "ebi" else None,
+                )
+            elif return_ros3_diagnostics:
+                assert r_diag is not None and step_out.step_diag is not None
+                r_diag_n = merge_step_diag(r_diag, step_out.step_diag)
+                s_diag_n = None
+            elif return_sanity_diagnostics:
+                assert s_diag is not None and step_out.step_sanity is not None
+                r_diag_n = None
+                s_diag_n = merge_sanity_diagnostics(s_diag, step_out.step_sanity)
+            else:
+                r_diag_n = None
+                s_diag_n = None
+            c_sum_n = c_sum + st_next.conc
+            nr_sum_n = (
+                nr_sum + st_next.nr_conc
+                if (nr_sum is not None and st_next.nr_conc is not None)
+                else None
+            )
+            a_sum_n = (
+                jax.tree_util.tree_map(lambda acc, val: acc + val, a_sum, st_next.aero)
+                if (a_sum is not None and st_next.aero is not None)
+                else None
+            )
+            return (st_next, c_sum_n, nr_sum_n, a_sum_n, r_diag_n, s_diag_n, aod_sum_n), None
+
+        carry0 = (state_init, conc_sum0, nr_sum0, aero_sum0, chem_diag0, sanity_diag0, aod_sum0)
+        scan_xs = (weights, w_start, w_end)
+        if eff_segments is None or eff_segments <= 1 or eff_segments >= n_steps_int:
+            carry_end, _ = jax.lax.scan(_scan_step, carry0, scan_xs)
+        else:
+            base_len, rem = divmod(n_steps_int, eff_segments)
+
+            @jax.checkpoint
+            def _scan_segment(carry, seg_w_in):
+                carry_out, _ = jax.lax.scan(_scan_step, carry, seg_w_in)
+                return carry_out, None
+
+            if rem == 0:
+                seg_xs = tuple(arr.reshape(eff_segments, base_len) for arr in scan_xs)
+                carry_end, _ = jax.lax.scan(_scan_segment, carry0, seg_xs)
+            else:
+                n_hi = rem * (base_len + 1)
+                seg_xs_hi = tuple(arr[:n_hi].reshape(rem, base_len + 1) for arr in scan_xs)
+                seg_xs_lo = tuple(
+                    arr[n_hi:].reshape(eff_segments - rem, base_len) for arr in scan_xs
+                )
+                carry_mid, _ = jax.lax.scan(_scan_segment, carry0, seg_xs_hi)
+                carry_end, _ = jax.lax.scan(_scan_segment, carry_mid, seg_xs_lo)
+
+        (state_end, conc_sum, nr_sum, aero_sum, chem_diag_end, sanity_diag_end, aod_sum_end) = (
+            carry_end
+        )
 
     # Trapezoidal hourly average over the N sync steps, as in CMAQ v6.0 driver.F
     # (AGRID: start-of-hour C_0 plus 2*C_k per step, finalized as 0.5/N*(AGRID - C_N))
@@ -5471,6 +5678,1047 @@ def _cleanup_stale_checkpoint_files(
                 pass
 
 
+def _tree_add_float(a: Any, b: Any) -> Any:
+    """Elementwise sum over floating leaves of two matching PyTrees (preserves non-float leaves)."""
+    if a is None:
+        return b
+    if b is None:
+        return a
+
+    def _leaf(x, y):
+        x_arr = jnp.asarray(x)
+        if jnp.issubdtype(x_arr.dtype, jnp.floating):
+            return x_arr + jnp.asarray(y, dtype=x_arr.dtype)
+        return x_arr
+
+    return jax.tree_util.tree_map(_leaf, a, b)
+
+
+def _add_sum_cotangents(
+    bar_st: State3D,
+    bar_conc_sum: jax.Array | None,
+    bar_nr_sum: jax.Array | None,
+    bar_aero_sum: AeroState | None,
+) -> State3D:
+    return replace(
+        bar_st,
+        conc=(bar_st.conc + bar_conc_sum) if bar_conc_sum is not None else bar_st.conc,
+        nr_conc=(
+            (bar_st.nr_conc + bar_nr_sum)
+            if (bar_st.nr_conc is not None and bar_nr_sum is not None)
+            else bar_st.nr_conc
+        ),
+        aero=(
+            jax.tree_util.tree_map(lambda a, b: a + b, bar_st.aero, bar_aero_sum)
+            if (bar_st.aero is not None and bar_aero_sum is not None)
+            else bar_st.aero
+        ),
+    )
+
+
+def _accum_step_outputs(
+    c_sum: jax.Array,
+    nr_sum: jax.Array | None,
+    a_sum: AeroState | None,
+    r_diag: ROS3StepDiagnostics | EBIStepDiagnostics | None,
+    s_diag: SanityDiagnostics | None,
+    aod_sum: jax.Array | None,
+    step_out: _HourSingleStepPayload,
+    *,
+    chem_solver: ChemSolver | None,
+):
+    st_next = step_out.state_next
+    c_sum_n = c_sum + st_next.conc
+    nr_sum_n = (
+        nr_sum + st_next.nr_conc
+        if (nr_sum is not None and st_next.nr_conc is not None)
+        else None
+    )
+    a_sum_n = (
+        jax.tree_util.tree_map(lambda acc, val: acc + val, a_sum, st_next.aero)
+        if (a_sum is not None and st_next.aero is not None)
+        else None
+    )
+    aod_sum_n = (
+        aod_sum + step_out.step_aod
+        if (aod_sum is not None and step_out.step_aod is not None)
+        else None
+    )
+    merge_step_diag = (
+        _merge_ebi_step_diagnostics if chem_solver == "ebi" else _merge_ros3_step_diagnostics
+    )
+    if r_diag is not None and step_out.step_diag is not None:
+        r_diag_n = merge_step_diag(r_diag, step_out.step_diag)
+    else:
+        r_diag_n = r_diag
+    if s_diag is not None and step_out.step_sanity is not None:
+        s_diag_n = merge_sanity_diagnostics(
+            s_diag,
+            step_out.step_sanity,
+            ebi_nbkups_a=(
+                r_diag.max_nbkups
+                if (chem_solver == "ebi" and isinstance(r_diag, EBIStepDiagnostics))
+                else None
+            ),
+            ebi_nbkups_b=(
+                step_out.step_diag.max_nbkups
+                if (chem_solver == "ebi" and isinstance(step_out.step_diag, EBIStepDiagnostics))
+                else None
+            ),
+        )
+    else:
+        s_diag_n = s_diag
+    return c_sum_n, nr_sum_n, a_sum_n, r_diag_n, s_diag_n, aod_sum_n
+
+
+def _build_offload_adjoint_execs(
+    call_hour: Callable[[State3D, Any, Any], Any],
+    hour_loss_fn: Callable[[HourlyStepOutput, Any], jax.Array] | None,
+    *,
+    jit_hour: bool,
+) -> tuple[Callable[..., Any], Callable[..., Any], dict[str, Any], dict[str, Any]]:
+    """Build step-offloaded forward and reverse hour executors for :func:`run_hourly_adjoint`."""
+    step_meta: dict[str, Any] = {"n_steps": None, "chem_solver": None}
+
+    def _call_init(s_in: State3D, u_in: Any, static_in: Any) -> _HourInitPayload:
+        ctx = _Run3DHourContext(mode="init")
+        with _run_3d_hour_context(ctx):
+            res = call_hour(s_in, u_in, static_in)
+        if ctx.seen_calls != 1 or not isinstance(res, _HourInitPayload):
+            raise ValueError(
+                "offload_steps=True requires hour_step_fn to invoke run_3d_hour once and "
+                "return its HourlyStepOutput directly."
+            )
+        step_meta["n_steps"] = ctx.n_steps
+        step_meta["chem_solver"] = ctx.chem_solver
+        return res
+
+    def _call_step(
+        st_cur: State3D, u_in: Any, static_in: Any, k_idx: jax.Array
+    ) -> _HourSingleStepPayload:
+        ctx = _Run3DHourContext(mode="step", step_index=k_idx, expected_state_in=st_cur)
+        with _run_3d_hour_context(ctx):
+            res = call_hour(st_cur, u_in, static_in)
+        if ctx.seen_calls != 1 or not isinstance(res, _HourSingleStepPayload):
+            raise ValueError(
+                "offload_steps=True requires hour_step_fn to invoke run_3d_hour once and "
+                "return its HourlyStepOutput directly."
+            )
+        return res
+
+    def _call_finalize(
+        state_init: State3D,
+        state_end: State3D,
+        conc_sum: jax.Array,
+        nr_sum: jax.Array | None,
+        aero_sum: AeroState | None,
+        chem_diag: ROS3StepDiagnostics | EBIStepDiagnostics | None,
+        sanity_diag: SanityDiagnostics | None,
+        aod_sum: jax.Array | None,
+        u_in: Any,
+        static_in: Any,
+    ) -> HourlyStepOutput:
+        ctx = _Run3DHourContext(
+            mode="finalize",
+            fin_state_init=state_init,
+            fin_state_end=state_end,
+            fin_conc_sum=conc_sum,
+            fin_nr_sum=nr_sum,
+            fin_aero_sum=aero_sum,
+            fin_chem_diag=chem_diag,
+            fin_sanity_diag=sanity_diag,
+            fin_aod_sum=aod_sum,
+        )
+        with _run_3d_hour_context(ctx):
+            res = call_hour(state_init, u_in, static_in)
+        if ctx.seen_calls != 1 or not isinstance(res, HourlyStepOutput):
+            raise ValueError(
+                "offload_steps=True requires hour_step_fn to invoke run_3d_hour once and "
+                "return its HourlyStepOutput directly."
+            )
+        return res
+
+    def _accum_step(c_sum, nr_sum, a_sum, r_diag, s_diag, aod_sum, step_out):
+        return _accum_step_outputs(
+            c_sum,
+            nr_sum,
+            a_sum,
+            r_diag,
+            s_diag,
+            aod_sum,
+            step_out,
+            chem_solver=step_meta["chem_solver"],
+        )
+
+    def _fin_hour(
+        state_init, state_end, c_sum, nr_sum, a_sum, r_diag, s_diag, aod_sum, u_in, static_in, aux_in
+    ) -> tuple[HourlyStepOutput, jax.Array]:
+        out = _call_finalize(
+            state_init, state_end, c_sum, nr_sum, a_sum, r_diag, s_diag, aod_sum, u_in, static_in
+        )
+        lh = (
+            jnp.asarray(hour_loss_fn(out, aux_in), dtype=jnp.float64)
+            if hour_loss_fn is not None
+            else jnp.asarray(0.0, dtype=jnp.float64)
+        )
+        return out, lh
+
+    def _bwd_fin(
+        state_init,
+        state_end,
+        c_sum,
+        nr_sum,
+        a_sum,
+        r_diag,
+        s_diag,
+        aod_sum,
+        u_in,
+        static_in,
+        aux_in,
+        sb_out,
+    ):
+        def _aug(si, se, cs, nrs, as_, aods, u_a):
+            out = _call_finalize(si, se, cs, nrs, as_, r_diag, s_diag, aods, u_a, static_in)
+            lh = (
+                jnp.asarray(hour_loss_fn(out, aux_in), dtype=jnp.float64)
+                if hour_loss_fn is not None
+                else jnp.asarray(0.0, dtype=jnp.float64)
+            )
+            return lh + _float_vdot(out.state_end, sb_out), lh
+
+        (_, lh_val), (g_si, g_se, g_cs, g_nrs, g_as, g_aods, g_u) = jax.value_and_grad(
+            _aug, argnums=(0, 1, 2, 3, 4, 5, 6), has_aux=True, allow_int=True
+        )(state_init, state_end, c_sum, nr_sum, a_sum, aod_sum, u_in)
+        return (
+            lh_val,
+            _replace_float0_with_zeros(state_init, g_si),
+            _replace_float0_with_zeros(state_end, g_se),
+            _replace_float0_with_zeros(c_sum, g_cs),
+            _replace_float0_with_zeros(nr_sum, g_nrs),
+            _replace_float0_with_zeros(a_sum, g_as),
+            _replace_float0_with_zeros(aod_sum, g_aods),
+            _replace_float0_with_zeros(u_in, g_u),
+        )
+
+    def _bwd_step(st_k, u_in, static_in, k_idx, bar_st_eff, bar_aod_sum):
+        def _step_aug(st_a, u_a):
+            step_out = _call_step(st_a, u_a, static_in, k_idx)
+            val = _float_vdot(step_out.state_next, bar_st_eff)
+            if bar_aod_sum is not None and step_out.step_aod is not None:
+                val = val + _float_vdot(step_out.step_aod, bar_aod_sum)
+            return val, step_out.step_diag
+
+        (_, step_diag), (st_bar, u_bar) = jax.value_and_grad(
+            _step_aug, argnums=(0, 1), has_aux=True, allow_int=True
+        )(st_k, u_in)
+        return (
+            _replace_float0_with_zeros(st_k, st_bar),
+            _replace_float0_with_zeros(u_in, u_bar),
+            step_diag,
+        )
+
+    def _bwd_init(s_in, u_in, static_in, bar_init_total):
+        def _init_aug(s_a, u_a):
+            payload = _call_init(s_a, u_a, static_in)
+            return _float_vdot(payload.state_init, bar_init_total)
+
+        s_bar, u_bar = jax.grad(_init_aug, argnums=(0, 1), allow_int=True)(s_in, u_in)
+        return _replace_float0_with_zeros(s_in, s_bar), _replace_float0_with_zeros(u_in, u_bar)
+
+    wrap = jax.jit if jit_hour else (lambda f: f)
+    init_exec = wrap(_call_init)
+    fwd_step_exec = wrap(_call_step)
+    accum_step_exec = wrap(_accum_step)
+    fin_exec = wrap(_fin_hour)
+    bwd_fin_exec = wrap(_bwd_fin)
+    bwd_step_exec = wrap(_bwd_step)
+    bwd_init_exec = wrap(_bwd_init)
+    add_sum_bars_exec = wrap(_add_sum_cotangents)
+    tree_add_exec = wrap(_tree_add_float)
+
+    step_kernels = {
+        "init_exec": init_exec,
+        "fwd_step_exec": fwd_step_exec,
+        "accum_step_exec": accum_step_exec,
+        "fin_exec": fin_exec,
+        "bwd_fin_exec": bwd_fin_exec,
+        "bwd_step_exec": bwd_step_exec,
+        "bwd_init_exec": bwd_init_exec,
+        "add_sum_bars_exec": add_sum_bars_exec,
+        "tree_add_exec": tree_add_exec,
+    }
+
+    def _fwd_hour_offload(
+        s_in: State3D, u_in: Any, static_in: Any, aux_in: Any
+    ) -> tuple[HourlyStepOutput, jax.Array]:
+        init_out = init_exec(s_in, u_in, static_in)
+        n_steps = int(step_meta["n_steps"])
+        st_cur = init_out.state_init
+        c_sum = init_out.conc_sum0
+        nr_sum = init_out.nr_sum0
+        a_sum = init_out.aero_sum0
+        r_diag = init_out.chem_diag0
+        s_diag = init_out.sanity_diag0
+        aod_sum = init_out.aod_sum0
+        for k in range(n_steps):
+            step_out = fwd_step_exec(st_cur, u_in, static_in, jnp.asarray(k, dtype=jnp.int32))
+            c_sum, nr_sum, a_sum, r_diag, s_diag, aod_sum = accum_step_exec(
+                c_sum, nr_sum, a_sum, r_diag, s_diag, aod_sum, step_out
+            )
+            st_cur = step_out.state_next
+        return fin_exec(
+            init_out.state_init,
+            st_cur,
+            c_sum,
+            nr_sum,
+            a_sum,
+            r_diag,
+            s_diag,
+            aod_sum,
+            u_in,
+            static_in,
+            aux_in,
+        )
+
+    def _bwd_hour_offload(
+        s_in: State3D, u_in: Any, static_in: Any, aux_in: Any, sb_out: State3D
+    ) -> tuple[State3D, Any, jax.Array, ROS3StepDiagnostics | None]:
+        init_out = init_exec(s_in, u_in, static_in)
+        n_steps = int(step_meta["n_steps"])
+        st_cur = init_out.state_init
+        c_sum = init_out.conc_sum0
+        nr_sum = init_out.nr_sum0
+        a_sum = init_out.aero_sum0
+        r_diag = init_out.chem_diag0
+        s_diag = init_out.sanity_diag0
+        aod_sum = init_out.aod_sum0
+        step_states_host: list[Any] = []
+        for k in range(n_steps):
+            step_states_host.append(_to_host_tree(st_cur))
+            step_out = fwd_step_exec(st_cur, u_in, static_in, jnp.asarray(k, dtype=jnp.int32))
+            c_sum, nr_sum, a_sum, r_diag, s_diag, aod_sum = accum_step_exec(
+                c_sum, nr_sum, a_sum, r_diag, s_diag, aod_sum, step_out
+            )
+            st_cur = step_out.state_next
+
+        (
+            lh_val,
+            bar_init_dir,
+            bar_st,
+            bar_c_sum,
+            bar_nr_sum,
+            bar_a_sum,
+            bar_aod_sum,
+            u_bar_acc,
+        ) = bwd_fin_exec(
+            init_out.state_init,
+            st_cur,
+            c_sum,
+            nr_sum,
+            a_sum,
+            r_diag,
+            s_diag,
+            aod_sum,
+            u_in,
+            static_in,
+            aux_in,
+            sb_out,
+        )
+        # Stage static finalize cotangents in system RAM and release forward accumulators before step reversal
+        bar_init_dir_host = _to_host_tree(bar_init_dir)
+        bar_c_sum_host = _to_host_tree(bar_c_sum)
+        bar_nr_sum_host = _to_host_tree(bar_nr_sum)
+        bar_a_sum_host = _to_host_tree(bar_a_sum)
+        bar_aod_sum_host = _to_host_tree(bar_aod_sum)
+        del (
+            init_out,
+            st_cur,
+            c_sum,
+            nr_sum,
+            a_sum,
+            r_diag,
+            s_diag,
+            aod_sum,
+            bar_init_dir,
+            bar_c_sum,
+            bar_nr_sum,
+            bar_a_sum,
+            bar_aod_sum,
+        )
+
+        bwd_step_diags: list[Any] = [None] * n_steps
+        for k in range(n_steps - 1, -1, -1):
+            st_k = _from_host_tree(step_states_host[k])
+            step_states_host[k] = None
+            bar_st_eff = add_sum_bars_exec(
+                bar_st,
+                _from_host_tree(bar_c_sum_host),
+                _from_host_tree(bar_nr_sum_host),
+                _from_host_tree(bar_a_sum_host),
+            )
+            bar_aod_dev = _from_host_tree(bar_aod_sum_host) if bar_aod_sum_host is not None else None
+            bar_st_prev, u_bar_k, bwd_diag_k = bwd_step_exec(
+                st_k,
+                u_in,
+                static_in,
+                jnp.asarray(k, dtype=jnp.int32),
+                bar_st_eff,
+                bar_aod_dev,
+            )
+            del st_k, bar_st_eff, bar_aod_dev
+            bar_st = bar_st_prev
+            u_bar_acc = tree_add_exec(u_bar_acc, u_bar_k)
+            bwd_step_diags[k] = bwd_diag_k
+
+        bar_init_total = tree_add_exec(bar_st, _from_host_tree(bar_init_dir_host))
+        s_bar, u_bar_init = bwd_init_exec(s_in, u_in, static_in, bar_init_total)
+        u_bar_acc = tree_add_exec(u_bar_acc, u_bar_init)
+
+        bwd_diag: ROS3StepDiagnostics | None = None
+        for d_k in bwd_step_diags:
+            if isinstance(d_k, ROS3StepDiagnostics):
+                bwd_diag = _merge_opt_ros3_step_diagnostics(bwd_diag, d_k)
+        return s_bar, u_bar_acc, lh_val, bwd_diag
+
+    return _fwd_hour_offload, _bwd_hour_offload, step_kernels, step_meta
+
+
+def _build_offload_hvp_execs(
+    call_hour: Callable[[State3D, Any, Any], Any],
+    hour_loss_fn: Callable[[HourlyStepOutput, Any], jax.Array] | None,
+    *,
+    jit_hour: bool,
+) -> tuple[Callable[..., Any], Callable[..., Any], dict[str, Any], dict[str, Any]]:
+    """Build step-offloaded forward-JVP and reverse-HVP hour executors for :func:`run_hourly_hvp`."""
+    step_meta: dict[str, Any] = {"n_steps": None, "chem_solver": None}
+
+    def _call_init(s_in: State3D, u_in: Any, static_in: Any) -> _HourInitPayload:
+        ctx = _Run3DHourContext(mode="init")
+        with _run_3d_hour_context(ctx):
+            res = call_hour(s_in, u_in, static_in)
+        if ctx.seen_calls != 1 or not isinstance(res, _HourInitPayload):
+            raise ValueError(
+                "offload_steps=True requires hour_step_fn to invoke run_3d_hour once and "
+                "return its HourlyStepOutput directly."
+            )
+        step_meta["n_steps"] = ctx.n_steps
+        step_meta["chem_solver"] = ctx.chem_solver
+        return res
+
+    def _call_step(
+        st_cur: State3D, u_in: Any, static_in: Any, k_idx: jax.Array
+    ) -> _HourSingleStepPayload:
+        ctx = _Run3DHourContext(mode="step", step_index=k_idx, expected_state_in=st_cur)
+        with _run_3d_hour_context(ctx):
+            res = call_hour(st_cur, u_in, static_in)
+        if ctx.seen_calls != 1 or not isinstance(res, _HourSingleStepPayload):
+            raise ValueError(
+                "offload_steps=True requires hour_step_fn to invoke run_3d_hour once and "
+                "return its HourlyStepOutput directly."
+            )
+        return res
+
+    def _call_finalize(
+        state_init: State3D,
+        state_end: State3D,
+        conc_sum: jax.Array,
+        nr_sum: jax.Array | None,
+        aero_sum: AeroState | None,
+        chem_diag: ROS3StepDiagnostics | EBIStepDiagnostics | None,
+        sanity_diag: SanityDiagnostics | None,
+        aod_sum: jax.Array | None,
+        u_in: Any,
+        static_in: Any,
+    ) -> HourlyStepOutput:
+        ctx = _Run3DHourContext(
+            mode="finalize",
+            fin_state_init=state_init,
+            fin_state_end=state_end,
+            fin_conc_sum=conc_sum,
+            fin_nr_sum=nr_sum,
+            fin_aero_sum=aero_sum,
+            fin_chem_diag=chem_diag,
+            fin_sanity_diag=sanity_diag,
+            fin_aod_sum=aod_sum,
+        )
+        with _run_3d_hour_context(ctx):
+            res = call_hour(state_init, u_in, static_in)
+        if ctx.seen_calls != 1 or not isinstance(res, HourlyStepOutput):
+            raise ValueError(
+                "offload_steps=True requires hour_step_fn to invoke run_3d_hour once and "
+                "return its HourlyStepOutput directly."
+            )
+        return res
+
+    def _init_jvp(s_in, u_in, static_in, s_dot_in, u_dot_in):
+        init_out, init_dot_raw = jax.jvp(
+            lambda s, u: _call_init(s, u, static_in),
+            (s_in, u_in),
+            (_sanitize_tangent_tree(s_in, s_dot_in), _sanitize_tangent_tree(u_in, u_dot_in)),
+        )
+        return (
+            init_out,
+            _replace_float0_with_zeros(init_out.state_init, init_dot_raw.state_init),
+            _replace_float0_with_zeros(init_out.conc_sum0, init_dot_raw.conc_sum0),
+            _replace_float0_with_zeros(init_out.nr_sum0, init_dot_raw.nr_sum0),
+            _replace_float0_with_zeros(init_out.aero_sum0, init_dot_raw.aero_sum0),
+            _replace_float0_with_zeros(init_out.aod_sum0, init_dot_raw.aod_sum0),
+        )
+
+    def _fwd_step_jvp(st_cur, u_in, static_in, k_idx, st_dot_cur, u_dot_in):
+        step_out, step_dot_raw = jax.jvp(
+            lambda st, u: _call_step(st, u, static_in, k_idx),
+            (st_cur, u_in),
+            (_sanitize_tangent_tree(st_cur, st_dot_cur), _sanitize_tangent_tree(u_in, u_dot_in)),
+        )
+        return (
+            step_out,
+            _replace_float0_with_zeros(step_out.state_next, step_dot_raw.state_next),
+            _replace_float0_with_zeros(step_out.step_aod, step_dot_raw.step_aod),
+        )
+
+    def _accum_step_jvp(
+        c_sum,
+        nr_sum,
+        a_sum,
+        r_diag,
+        s_diag,
+        aod_sum,
+        c_sum_dot,
+        nr_sum_dot,
+        a_sum_dot,
+        aod_sum_dot,
+        step_out,
+        st_next_dot,
+        step_aod_dot,
+    ):
+        c_sum_n, nr_sum_n, a_sum_n, r_diag_n, s_diag_n, aod_sum_n = _accum_step_outputs(
+            c_sum,
+            nr_sum,
+            a_sum,
+            r_diag,
+            s_diag,
+            aod_sum,
+            step_out,
+            chem_solver=step_meta["chem_solver"],
+        )
+        c_sum_dot_n = c_sum_dot + st_next_dot.conc
+        nr_sum_dot_n = (
+            nr_sum_dot + st_next_dot.nr_conc
+            if (nr_sum_dot is not None and st_next_dot.nr_conc is not None)
+            else None
+        )
+        a_sum_dot_n = (
+            jax.tree_util.tree_map(lambda acc, val: acc + val, a_sum_dot, st_next_dot.aero)
+            if (a_sum_dot is not None and st_next_dot.aero is not None)
+            else None
+        )
+        aod_sum_dot_n = (
+            aod_sum_dot + step_aod_dot
+            if (aod_sum_dot is not None and step_aod_dot is not None)
+            else None
+        )
+        return (
+            c_sum_n,
+            nr_sum_n,
+            a_sum_n,
+            r_diag_n,
+            s_diag_n,
+            aod_sum_n,
+            c_sum_dot_n,
+            nr_sum_dot_n,
+            a_sum_dot_n,
+            aod_sum_dot_n,
+        )
+
+    def _fin_jvp(
+        state_init,
+        state_end,
+        c_sum,
+        nr_sum,
+        a_sum,
+        r_diag,
+        s_diag,
+        aod_sum,
+        u_in,
+        static_in,
+        aux_in,
+        state_init_dot,
+        state_end_dot,
+        c_sum_dot,
+        nr_sum_dot,
+        a_sum_dot,
+        aod_sum_dot,
+        u_dot_in,
+    ):
+        def _fin(si, se, cs, nrs, as_, aods, u_a):
+            out = _call_finalize(si, se, cs, nrs, as_, r_diag, s_diag, aods, u_a, static_in)
+            lh = (
+                jnp.asarray(hour_loss_fn(out, aux_in), dtype=jnp.float64)
+                if hour_loss_fn is not None
+                else jnp.asarray(0.0, dtype=jnp.float64)
+            )
+            return out, lh
+
+        primals = (state_init, state_end, c_sum, nr_sum, a_sum, aod_sum, u_in)
+        raw_tangents = (
+            state_init_dot,
+            state_end_dot,
+            c_sum_dot,
+            nr_sum_dot,
+            a_sum_dot,
+            aod_sum_dot,
+            u_dot_in,
+        )
+        (out_h, loss_h), (out_dot_h, loss_dot_h) = jax.jvp(
+            _fin,
+            primals,
+            tuple(_sanitize_tangent_tree(p, t) for p, t in zip(primals, raw_tangents)),
+        )
+        s_next_dot = _replace_float0_with_zeros(out_h.state_end, out_dot_h.state_end)
+        return out_h, loss_h, s_next_dot, loss_dot_h
+
+    def _bwd_fin_hvp(
+        state_init,
+        state_end,
+        c_sum,
+        nr_sum,
+        a_sum,
+        r_diag,
+        s_diag,
+        aod_sum,
+        u_in,
+        static_in,
+        aux_in,
+        sb_out,
+        state_init_dot,
+        state_end_dot,
+        c_sum_dot,
+        nr_sum_dot,
+        a_sum_dot,
+        aod_sum_dot,
+        u_dot_in,
+        sb_dot_out,
+    ):
+        def _bwd_fin_primal(si_p, se_p, cs_p, nrs_p, as_p, aods_p, u_p, sb_p):
+            def _aug(si, se, cs, nrs, as_, aods, u_a):
+                out = _call_finalize(si, se, cs, nrs, as_, r_diag, s_diag, aods, u_a, static_in)
+                lh = (
+                    jnp.asarray(hour_loss_fn(out, aux_in), dtype=jnp.float64)
+                    if hour_loss_fn is not None
+                    else jnp.asarray(0.0, dtype=jnp.float64)
+                )
+                return lh + _float_vdot(out.state_end, sb_p), lh
+
+            (_, lh_val), (g_si, g_se, g_cs, g_nrs, g_as, g_aods, g_u) = jax.value_and_grad(
+                _aug, argnums=(0, 1, 2, 3, 4, 5, 6), has_aux=True, allow_int=True
+            )(si_p, se_p, cs_p, nrs_p, as_p, aods_p, u_p)
+            return (
+                lh_val,
+                _replace_float0_with_zeros(si_p, g_si),
+                _replace_float0_with_zeros(se_p, g_se),
+                _replace_float0_with_zeros(cs_p, g_cs),
+                _replace_float0_with_zeros(nrs_p, g_nrs),
+                _replace_float0_with_zeros(as_p, g_as),
+                _replace_float0_with_zeros(aods_p, g_aods),
+                _replace_float0_with_zeros(u_p, g_u),
+            )
+
+        primals = (state_init, state_end, c_sum, nr_sum, a_sum, aod_sum, u_in, sb_out)
+        raw_tangents = (
+            state_init_dot,
+            state_end_dot,
+            c_sum_dot,
+            nr_sum_dot,
+            a_sum_dot,
+            aod_sum_dot,
+            u_dot_in,
+            sb_dot_out,
+        )
+        p_out, t_out_raw = jax.jvp(
+            _bwd_fin_primal,
+            primals,
+            tuple(_sanitize_tangent_tree(p, t) for p, t in zip(primals, raw_tangents)),
+        )
+        t_out = tuple(_replace_float0_with_zeros(p, t) for p, t in zip(p_out, t_out_raw))
+        return p_out, t_out
+
+    def _bwd_step_hvp(
+        st_k,
+        u_in,
+        static_in,
+        k_idx,
+        bar_st_eff,
+        bar_aod_sum,
+        st_dot_k,
+        u_dot_in,
+        bar_st_eff_dot,
+        bar_aod_sum_dot,
+    ):
+        def _bwd(st_p, u_p, b_st, b_aod):
+            def _step_aug(st_a, u_a):
+                step_out = _call_step(st_a, u_a, static_in, k_idx)
+                val = _float_vdot(step_out.state_next, b_st)
+                if b_aod is not None and step_out.step_aod is not None:
+                    val = val + _float_vdot(step_out.step_aod, b_aod)
+                return val, step_out.step_diag
+
+            (_, step_diag), (st_bar, u_bar) = jax.value_and_grad(
+                _step_aug, argnums=(0, 1), has_aux=True, allow_int=True
+            )(st_p, u_p)
+            return (
+                _replace_float0_with_zeros(st_p, st_bar),
+                _replace_float0_with_zeros(u_p, u_bar),
+                step_diag,
+            )
+
+        (st_bar, u_bar, step_diag), (st_hvp_raw, u_hvp_raw, _) = jax.jvp(
+            _bwd,
+            (st_k, u_in, bar_st_eff, bar_aod_sum),
+            (
+                _sanitize_tangent_tree(st_k, st_dot_k),
+                _sanitize_tangent_tree(u_in, u_dot_in),
+                _sanitize_tangent_tree(bar_st_eff, bar_st_eff_dot),
+                _sanitize_tangent_tree(bar_aod_sum, bar_aod_sum_dot),
+            ),
+        )
+        return (
+            st_bar,
+            u_bar,
+            _replace_float0_with_zeros(st_k, st_hvp_raw),
+            _replace_float0_with_zeros(u_in, u_hvp_raw),
+            step_diag,
+        )
+
+    def _bwd_init_hvp(
+        s_in, u_in, static_in, bar_init_total, s_dot_in, u_dot_in, bar_init_total_dot
+    ):
+        def _bwd_init(s_p, u_p, b_init):
+            def _init_aug(s_a, u_a):
+                payload = _call_init(s_a, u_a, static_in)
+                return _float_vdot(payload.state_init, b_init)
+
+            s_bar, u_bar = jax.grad(_init_aug, argnums=(0, 1), allow_int=True)(s_p, u_p)
+            return _replace_float0_with_zeros(s_p, s_bar), _replace_float0_with_zeros(u_p, u_bar)
+
+        (s_bar, u_bar), (s_hvp_raw, u_hvp_raw) = jax.jvp(
+            _bwd_init,
+            (s_in, u_in, bar_init_total),
+            (
+                _sanitize_tangent_tree(s_in, s_dot_in),
+                _sanitize_tangent_tree(u_in, u_dot_in),
+                _sanitize_tangent_tree(bar_init_total, bar_init_total_dot),
+            ),
+        )
+        return (
+            s_bar,
+            u_bar,
+            _replace_float0_with_zeros(s_in, s_hvp_raw),
+            _replace_float0_with_zeros(u_in, u_hvp_raw),
+        )
+
+    wrap = jax.jit if jit_hour else (lambda f: f)
+    init_jvp_exec = wrap(_init_jvp)
+    fwd_step_jvp_exec = wrap(_fwd_step_jvp)
+    accum_step_jvp_exec = wrap(_accum_step_jvp)
+    fin_jvp_exec = wrap(_fin_jvp)
+    bwd_fin_hvp_exec = wrap(_bwd_fin_hvp)
+    bwd_step_hvp_exec = wrap(_bwd_step_hvp)
+    bwd_init_hvp_exec = wrap(_bwd_init_hvp)
+    add_sum_bars_exec = wrap(_add_sum_cotangents)
+    tree_add_exec = wrap(_tree_add_float)
+
+    step_kernels = {
+        "init_jvp_exec": init_jvp_exec,
+        "fwd_step_jvp_exec": fwd_step_jvp_exec,
+        "accum_step_jvp_exec": accum_step_jvp_exec,
+        "fin_jvp_exec": fin_jvp_exec,
+        "bwd_fin_hvp_exec": bwd_fin_hvp_exec,
+        "bwd_step_hvp_exec": bwd_step_hvp_exec,
+        "bwd_init_hvp_exec": bwd_init_hvp_exec,
+        "add_sum_bars_exec": add_sum_bars_exec,
+        "tree_add_exec": tree_add_exec,
+    }
+
+    def _fwd_hour_jvp_offload(
+        s_in: State3D,
+        u_in: Any,
+        static_in: Any,
+        aux_in: Any,
+        s_dot_in: State3D,
+        u_dot_in: Any,
+    ):
+        init_out, st_init_dot, c_sum_dot, nr_sum_dot, a_sum_dot, aod_sum_dot = init_jvp_exec(
+            s_in, u_in, static_in, s_dot_in, u_dot_in
+        )
+        n_steps = int(step_meta["n_steps"])
+        st_cur = init_out.state_init
+        st_dot_cur = st_init_dot
+        c_sum = init_out.conc_sum0
+        nr_sum = init_out.nr_sum0
+        a_sum = init_out.aero_sum0
+        r_diag = init_out.chem_diag0
+        s_diag = init_out.sanity_diag0
+        aod_sum = init_out.aod_sum0
+        for k in range(n_steps):
+            step_out, st_next_dot, step_aod_dot = fwd_step_jvp_exec(
+                st_cur, u_in, static_in, jnp.asarray(k, dtype=jnp.int32), st_dot_cur, u_dot_in
+            )
+            (
+                c_sum,
+                nr_sum,
+                a_sum,
+                r_diag,
+                s_diag,
+                aod_sum,
+                c_sum_dot,
+                nr_sum_dot,
+                a_sum_dot,
+                aod_sum_dot,
+            ) = accum_step_jvp_exec(
+                c_sum,
+                nr_sum,
+                a_sum,
+                r_diag,
+                s_diag,
+                aod_sum,
+                c_sum_dot,
+                nr_sum_dot,
+                a_sum_dot,
+                aod_sum_dot,
+                step_out,
+                st_next_dot,
+                step_aod_dot,
+            )
+            st_cur = step_out.state_next
+            st_dot_cur = st_next_dot
+
+        return fin_jvp_exec(
+            init_out.state_init,
+            st_cur,
+            c_sum,
+            nr_sum,
+            a_sum,
+            r_diag,
+            s_diag,
+            aod_sum,
+            u_in,
+            static_in,
+            aux_in,
+            st_init_dot,
+            st_dot_cur,
+            c_sum_dot,
+            nr_sum_dot,
+            a_sum_dot,
+            aod_sum_dot,
+            u_dot_in,
+        )
+
+    def _bwd_hour_hvp_offload(
+        s_in: State3D,
+        u_in: Any,
+        static_in: Any,
+        aux_in: Any,
+        sb_out: State3D,
+        s_dot_in: State3D,
+        u_dot_in: Any,
+        sb_dot_out: State3D,
+    ):
+        init_out, st_init_dot, c_sum_dot, nr_sum_dot, a_sum_dot, aod_sum_dot = init_jvp_exec(
+            s_in, u_in, static_in, s_dot_in, u_dot_in
+        )
+        n_steps = int(step_meta["n_steps"])
+        st_cur = init_out.state_init
+        st_dot_cur = st_init_dot
+        c_sum = init_out.conc_sum0
+        nr_sum = init_out.nr_sum0
+        a_sum = init_out.aero_sum0
+        r_diag = init_out.chem_diag0
+        s_diag = init_out.sanity_diag0
+        aod_sum = init_out.aod_sum0
+        step_states_host: list[Any] = []
+        step_state_dots_host: list[Any] = []
+        for k in range(n_steps):
+            step_states_host.append(_to_host_tree(st_cur))
+            step_state_dots_host.append(_to_host_tree(st_dot_cur))
+            step_out, st_next_dot, step_aod_dot = fwd_step_jvp_exec(
+                st_cur, u_in, static_in, jnp.asarray(k, dtype=jnp.int32), st_dot_cur, u_dot_in
+            )
+            (
+                c_sum,
+                nr_sum,
+                a_sum,
+                r_diag,
+                s_diag,
+                aod_sum,
+                c_sum_dot,
+                nr_sum_dot,
+                a_sum_dot,
+                aod_sum_dot,
+            ) = accum_step_jvp_exec(
+                c_sum,
+                nr_sum,
+                a_sum,
+                r_diag,
+                s_diag,
+                aod_sum,
+                c_sum_dot,
+                nr_sum_dot,
+                a_sum_dot,
+                aod_sum_dot,
+                step_out,
+                st_next_dot,
+                step_aod_dot,
+            )
+            st_cur = step_out.state_next
+            st_dot_cur = st_next_dot
+
+        (
+            (
+                lh_val,
+                bar_init_dir,
+                bar_st,
+                bar_c_sum,
+                bar_nr_sum,
+                bar_a_sum,
+                bar_aod_sum,
+                u_bar_acc,
+            ),
+            (
+                lh_dot_val,
+                bar_init_dir_dot,
+                bar_st_dot,
+                bar_c_sum_dot,
+                bar_nr_sum_dot,
+                bar_a_sum_dot,
+                bar_aod_sum_dot,
+                u_hvp_acc,
+            ),
+        ) = bwd_fin_hvp_exec(
+            init_out.state_init,
+            st_cur,
+            c_sum,
+            nr_sum,
+            a_sum,
+            r_diag,
+            s_diag,
+            aod_sum,
+            u_in,
+            static_in,
+            aux_in,
+            sb_out,
+            st_init_dot,
+            st_dot_cur,
+            c_sum_dot,
+            nr_sum_dot,
+            a_sum_dot,
+            aod_sum_dot,
+            u_dot_in,
+            sb_dot_out,
+        )
+
+        # Stage static finalize cotangents/tangents in system RAM before step reversal
+        bar_init_dir_host = _to_host_tree(bar_init_dir)
+        bar_init_dir_dot_host = _to_host_tree(bar_init_dir_dot)
+        bar_c_sum_host = _to_host_tree(bar_c_sum)
+        bar_nr_sum_host = _to_host_tree(bar_nr_sum)
+        bar_a_sum_host = _to_host_tree(bar_a_sum)
+        bar_aod_sum_host = _to_host_tree(bar_aod_sum)
+        bar_c_sum_dot_host = _to_host_tree(bar_c_sum_dot)
+        bar_nr_sum_dot_host = _to_host_tree(bar_nr_sum_dot)
+        bar_a_sum_dot_host = _to_host_tree(bar_a_sum_dot)
+        bar_aod_sum_dot_host = _to_host_tree(bar_aod_sum_dot)
+        del (
+            init_out,
+            st_init_dot,
+            st_cur,
+            st_dot_cur,
+            c_sum,
+            nr_sum,
+            a_sum,
+            r_diag,
+            s_diag,
+            aod_sum,
+            c_sum_dot,
+            nr_sum_dot,
+            a_sum_dot,
+            aod_sum_dot,
+            bar_init_dir,
+            bar_init_dir_dot,
+            bar_c_sum,
+            bar_nr_sum,
+            bar_a_sum,
+            bar_aod_sum,
+            bar_c_sum_dot,
+            bar_nr_sum_dot,
+            bar_a_sum_dot,
+            bar_aod_sum_dot,
+        )
+
+        bwd_step_diags: list[Any] = [None] * n_steps
+        for k in range(n_steps - 1, -1, -1):
+            st_k = _from_host_tree(step_states_host[k])
+            step_states_host[k] = None
+            st_dot_k = _from_host_tree(step_state_dots_host[k])
+            step_state_dots_host[k] = None
+            bar_st_eff = add_sum_bars_exec(
+                bar_st,
+                _from_host_tree(bar_c_sum_host),
+                _from_host_tree(bar_nr_sum_host),
+                _from_host_tree(bar_a_sum_host),
+            )
+            bar_st_eff_dot = add_sum_bars_exec(
+                bar_st_dot,
+                _from_host_tree(bar_c_sum_dot_host),
+                _from_host_tree(bar_nr_sum_dot_host),
+                _from_host_tree(bar_a_sum_dot_host),
+            )
+            bar_aod_dev = _from_host_tree(bar_aod_sum_host) if bar_aod_sum_host is not None else None
+            bar_aod_dot_dev = (
+                _from_host_tree(bar_aod_sum_dot_host) if bar_aod_sum_dot_host is not None else None
+            )
+            bar_st_prev, u_bar_k, bar_st_dot_prev, u_hvp_k, bwd_diag_k = bwd_step_hvp_exec(
+                st_k,
+                u_in,
+                static_in,
+                jnp.asarray(k, dtype=jnp.int32),
+                bar_st_eff,
+                bar_aod_dev,
+                st_dot_k,
+                u_dot_in,
+                bar_st_eff_dot,
+                bar_aod_dot_dev,
+            )
+            del st_k, st_dot_k, bar_st_eff, bar_st_eff_dot, bar_aod_dev, bar_aod_dot_dev
+            bar_st = bar_st_prev
+            bar_st_dot = bar_st_dot_prev
+            u_bar_acc = tree_add_exec(u_bar_acc, u_bar_k)
+            u_hvp_acc = tree_add_exec(u_hvp_acc, u_hvp_k)
+            bwd_step_diags[k] = bwd_diag_k
+
+        bar_init_total = tree_add_exec(bar_st, _from_host_tree(bar_init_dir_host))
+        bar_init_total_dot = tree_add_exec(bar_st_dot, _from_host_tree(bar_init_dir_dot_host))
+        s_bar, u_bar_init, s_hvp, u_hvp_init = bwd_init_hvp_exec(
+            s_in,
+            u_in,
+            static_in,
+            bar_init_total,
+            s_dot_in,
+            u_dot_in,
+            bar_init_total_dot,
+        )
+        u_bar_acc = tree_add_exec(u_bar_acc, u_bar_init)
+        u_hvp_acc = tree_add_exec(u_hvp_acc, u_hvp_init)
+
+        bwd_diag: ROS3StepDiagnostics | None = None
+        for d_k in bwd_step_diags:
+            if isinstance(d_k, ROS3StepDiagnostics):
+                bwd_diag = _merge_opt_ros3_step_diagnostics(bwd_diag, d_k)
+        return s_bar, u_bar_acc, s_hvp, u_hvp_acc, lh_val, lh_dot_val, bwd_diag
+
+    return _fwd_hour_jvp_offload, _bwd_hour_hvp_offload, step_kernels, step_meta
+
+
 def run_hourly_adjoint(
     hour_step_fn: Callable[..., HourlyStepOutput],
     state0: State3D,
@@ -5494,6 +6742,8 @@ def run_hourly_adjoint(
     fail_on_ros3_unfinished: bool = False,
     kernel_cache: dict[str, Any] | None = None,
     on_forward_hour: Callable[[int, HourlyStepOutput, Any], None] | None = None,
+    checkpoint_segments: int | None = None,
+    offload_steps: bool = False,
 ) -> HourlyAdjointResult:
     """Compute exact multi-hour reverse adjoint gradients with host-CPU or disk checkpointing.
 
@@ -5562,54 +6812,86 @@ def run_hourly_adjoint(
     reuse_path = Path(reuse_forward_dir) if reuse_forward_dir is not None else None
     if resume and ckpt_path is None:
         raise ValueError("resume=True requires checkpoint_dir to be provided.")
+    seg_val = _validate_checkpoint_segments(checkpoint_segments)
+    offload_steps_flag = bool(offload_steps)
+    if offload_steps_flag and seg_val is not None:
+        raise ValueError(
+            "Cannot combine offload_steps=True with checkpoint_segments; choose one."
+        )
 
     has_static = hour_static is not None
 
     def _call_hour(s_in: State3D, u_in: Any, static_in: Any) -> HourlyStepOutput:
         return hour_step_fn(s_in, u_in, static_in) if has_static else hour_step_fn(s_in, u_in)
 
-    def _fwd_hour(
-        s_in: State3D, u_in: Any, static_in: Any, aux_in: Any
-    ) -> tuple[HourlyStepOutput, jax.Array]:
-        out = _call_hour(s_in, u_in, static_in)
-        lh = (
-            jnp.asarray(hour_loss_fn(out, aux_in), dtype=jnp.float64)
-            if hour_loss_fn is not None
-            else jnp.asarray(0.0, dtype=jnp.float64)
+    cache_sig = ("adjoint", offload_steps_flag, seg_val)
+    cache_hit = (
+        jit_hour
+        and kernel_cache is not None
+        and "fwd_exec" in kernel_cache
+        and "bwd_exec" in kernel_cache
+        and kernel_cache.get("_cache_sig") in (None, cache_sig)
+    )
+    if cache_hit:
+        assert kernel_cache is not None
+        fwd_exec = kernel_cache["fwd_exec"]
+        bwd_exec = kernel_cache["bwd_exec"]
+    elif offload_steps_flag:
+        fwd_exec, bwd_exec, step_kernels, step_meta = _build_offload_adjoint_execs(
+            _call_hour, hour_loss_fn, jit_hour=jit_hour
         )
-        return out, lh
-
-    def _bwd_hour(
-        s_in: State3D, u_in: Any, static_in: Any, aux_in: Any, sb_out: State3D
-    ) -> tuple[State3D, Any, jax.Array, ROS3StepDiagnostics | None]:
-        def _aug_loss(
-            s: State3D, u: Any
-        ) -> tuple[jax.Array, tuple[jax.Array, ROS3StepDiagnostics | None]]:
-            out = _call_hour(s, u, static_in)
+        if kernel_cache is not None:
+            kernel_cache["_cache_sig"] = cache_sig
+            kernel_cache["fwd_exec"] = fwd_exec
+            kernel_cache["bwd_exec"] = bwd_exec
+            kernel_cache["step_kernels"] = step_kernels
+            kernel_cache["step_meta"] = step_meta
+    else:
+        def _fwd_hour(
+            s_in: State3D, u_in: Any, static_in: Any, aux_in: Any
+        ) -> tuple[HourlyStepOutput, jax.Array]:
+            out = _call_hour(s_in, u_in, static_in)
             lh = (
                 jnp.asarray(hour_loss_fn(out, aux_in), dtype=jnp.float64)
                 if hour_loss_fn is not None
                 else jnp.asarray(0.0, dtype=jnp.float64)
             )
-            return lh + _float_vdot(out.state_end, sb_out), (lh, out.ros3_diag)
+            return out, lh
 
-        (_, (lh_val, bwd_diag)), (s_bar, u_bar) = jax.value_and_grad(
-            _aug_loss, argnums=(0, 1), has_aux=True, allow_int=True
-        )(s_in, u_in)
-        return (
-            _replace_float0_with_zeros(s_in, s_bar),
-            _replace_float0_with_zeros(u_in, u_bar),
-            lh_val,
-            bwd_diag,
-        )
+        def _bwd_hour(
+            s_in: State3D, u_in: Any, static_in: Any, aux_in: Any, sb_out: State3D
+        ) -> tuple[State3D, Any, jax.Array, ROS3StepDiagnostics | None]:
+            def _aug_loss(
+                s: State3D, u: Any
+            ) -> tuple[jax.Array, tuple[jax.Array, ROS3StepDiagnostics | None]]:
+                if seg_val is not None:
+                    with _run_3d_hour_context(
+                        _Run3DHourContext(mode="normal", checkpoint_segments=seg_val)
+                    ):
+                        out = _call_hour(s, u, static_in)
+                else:
+                    out = _call_hour(s, u, static_in)
+                lh = (
+                    jnp.asarray(hour_loss_fn(out, aux_in), dtype=jnp.float64)
+                    if hour_loss_fn is not None
+                    else jnp.asarray(0.0, dtype=jnp.float64)
+                )
+                return lh + _float_vdot(out.state_end, sb_out), (lh, out.ros3_diag)
 
-    if jit_hour and kernel_cache is not None and "fwd_exec" in kernel_cache and "bwd_exec" in kernel_cache:
-        fwd_exec = kernel_cache["fwd_exec"]
-        bwd_exec = kernel_cache["bwd_exec"]
-    else:
+            (_, (lh_val, bwd_diag)), (s_bar, u_bar) = jax.value_and_grad(
+                _aug_loss, argnums=(0, 1), has_aux=True, allow_int=True
+            )(s_in, u_in)
+            return (
+                _replace_float0_with_zeros(s_in, s_bar),
+                _replace_float0_with_zeros(u_in, u_bar),
+                lh_val,
+                bwd_diag,
+            )
+
         fwd_exec = jax.jit(_fwd_hour) if jit_hour else _fwd_hour
         bwd_exec = jax.jit(_bwd_hour) if jit_hour else _bwd_hour
         if jit_hour and kernel_cache is not None:
+            kernel_cache["_cache_sig"] = cache_sig
             kernel_cache["fwd_exec"] = fwd_exec
             kernel_cache["bwd_exec"] = bwd_exec
 
@@ -6031,6 +7313,9 @@ def run_hourly_hvp(
     checkpoint_meta: Mapping[str, Any] | None = None,
     allow_checkpoint_mismatch: bool = False,
     fail_on_ros3_unfinished: bool = False,
+    kernel_cache: dict[str, Any] | None = None,
+    checkpoint_segments: int | None = None,
+    offload_steps: bool = False,
 ) -> HourlyHVPResult:
     """Compute exact multi-hour 2nd-order HVP (`jvp(grad)`) with host-CPU or disk checkpointing.
 
@@ -6097,92 +7382,131 @@ def run_hourly_hvp(
     ckpt_path = Path(checkpoint_dir) if checkpoint_dir is not None else None
     if resume and ckpt_path is None:
         raise ValueError("resume=True requires checkpoint_dir to be provided.")
+    seg_val = _validate_checkpoint_segments(checkpoint_segments)
+    offload_steps_flag = bool(offload_steps)
+    if offload_steps_flag and seg_val is not None:
+        raise ValueError(
+            "Cannot combine offload_steps=True with checkpoint_segments; choose one."
+        )
 
     has_static = hour_static is not None
 
     def _call_hour(s_in: State3D, u_in: Any, static_in: Any) -> HourlyStepOutput:
         return hour_step_fn(s_in, u_in, static_in) if has_static else hour_step_fn(s_in, u_in)
 
-    def _fwd_hour_jvp(
-        s_in: State3D,
-        u_in: Any,
-        static_in: Any,
-        aux_in: Any,
-        s_dot_in: State3D,
-        u_dot_in: Any,
-    ):
-        def _fwd(s: State3D, u: Any) -> tuple[HourlyStepOutput, jax.Array]:
-            out = _call_hour(s, u, static_in)
-            lh = (
-                jnp.asarray(hour_loss_fn(out, aux_in), dtype=jnp.float64)
-                if hour_loss_fn is not None
-                else jnp.asarray(0.0, dtype=jnp.float64)
-            )
-            return out, lh
-
-        (out_h, loss_h), (out_dot_h, loss_dot_h) = jax.jvp(
-            _fwd,
-            (s_in, u_in),
-            (_sanitize_tangent_tree(s_in, s_dot_in), _sanitize_tangent_tree(u_in, u_dot_in)),
+    cache_sig = ("hvp", offload_steps_flag, seg_val)
+    cache_hit = (
+        jit_hour
+        and kernel_cache is not None
+        and "fwd_jvp_exec" in kernel_cache
+        and "bwd_hvp_exec" in kernel_cache
+        and kernel_cache.get("_cache_sig") in (None, cache_sig)
+    )
+    if cache_hit:
+        assert kernel_cache is not None
+        fwd_jvp_exec = kernel_cache["fwd_jvp_exec"]
+        bwd_hvp_exec = kernel_cache["bwd_hvp_exec"]
+    elif offload_steps_flag:
+        fwd_jvp_exec, bwd_hvp_exec, step_kernels, step_meta = _build_offload_hvp_execs(
+            _call_hour, hour_loss_fn, jit_hour=jit_hour
         )
-        s_next_dot = _replace_float0_with_zeros(out_h.state_end, out_dot_h.state_end)
-        return out_h, loss_h, s_next_dot, loss_dot_h
-
-    def _bwd_hour_hvp(
-        s_in: State3D,
-        u_in: Any,
-        static_in: Any,
-        aux_in: Any,
-        sb_out: State3D,
-        s_dot_in: State3D,
-        u_dot_in: Any,
-        sb_dot_out: State3D,
-    ):
-        def _bwd(
-            s: State3D, u: Any, sb: State3D
-        ) -> tuple[State3D, Any, jax.Array, ROS3StepDiagnostics | None]:
-            def _aug_loss(
-                s_a: State3D, u_a: Any
-            ) -> tuple[jax.Array, tuple[jax.Array, ROS3StepDiagnostics | None]]:
-                out = _call_hour(s_a, u_a, static_in)
+        if kernel_cache is not None:
+            kernel_cache["_cache_sig"] = cache_sig
+            kernel_cache["fwd_jvp_exec"] = fwd_jvp_exec
+            kernel_cache["bwd_hvp_exec"] = bwd_hvp_exec
+            kernel_cache["step_kernels"] = step_kernels
+            kernel_cache["step_meta"] = step_meta
+    else:
+        def _fwd_hour_jvp(
+            s_in: State3D,
+            u_in: Any,
+            static_in: Any,
+            aux_in: Any,
+            s_dot_in: State3D,
+            u_dot_in: Any,
+        ):
+            def _fwd(s: State3D, u: Any) -> tuple[HourlyStepOutput, jax.Array]:
+                out = _call_hour(s, u, static_in)
                 lh = (
                     jnp.asarray(hour_loss_fn(out, aux_in), dtype=jnp.float64)
                     if hour_loss_fn is not None
                     else jnp.asarray(0.0, dtype=jnp.float64)
                 )
-                return lh + _float_vdot(out.state_end, sb), (lh, out.ros3_diag)
+                return out, lh
 
-            (_, (lh_val, bwd_diag)), (s_bar, u_bar) = jax.value_and_grad(
-                _aug_loss, argnums=(0, 1), has_aux=True, allow_int=True
-            )(s, u)
+            (out_h, loss_h), (out_dot_h, loss_dot_h) = jax.jvp(
+                _fwd,
+                (s_in, u_in),
+                (_sanitize_tangent_tree(s_in, s_dot_in), _sanitize_tangent_tree(u_in, u_dot_in)),
+            )
+            s_next_dot = _replace_float0_with_zeros(out_h.state_end, out_dot_h.state_end)
+            return out_h, loss_h, s_next_dot, loss_dot_h
+
+        def _bwd_hour_hvp(
+            s_in: State3D,
+            u_in: Any,
+            static_in: Any,
+            aux_in: Any,
+            sb_out: State3D,
+            s_dot_in: State3D,
+            u_dot_in: Any,
+            sb_dot_out: State3D,
+        ):
+            def _bwd(
+                s: State3D, u: Any, sb: State3D
+            ) -> tuple[State3D, Any, jax.Array, ROS3StepDiagnostics | None]:
+                def _aug_loss(
+                    s_a: State3D, u_a: Any
+                ) -> tuple[jax.Array, tuple[jax.Array, ROS3StepDiagnostics | None]]:
+                    if seg_val is not None:
+                        with _run_3d_hour_context(
+                            _Run3DHourContext(mode="normal", checkpoint_segments=seg_val)
+                        ):
+                            out = _call_hour(s_a, u_a, static_in)
+                    else:
+                        out = _call_hour(s_a, u_a, static_in)
+                    lh = (
+                        jnp.asarray(hour_loss_fn(out, aux_in), dtype=jnp.float64)
+                        if hour_loss_fn is not None
+                        else jnp.asarray(0.0, dtype=jnp.float64)
+                    )
+                    return lh + _float_vdot(out.state_end, sb), (lh, out.ros3_diag)
+
+                (_, (lh_val, bwd_diag)), (s_bar, u_bar) = jax.value_and_grad(
+                    _aug_loss, argnums=(0, 1), has_aux=True, allow_int=True
+                )(s, u)
+                return (
+                    _replace_float0_with_zeros(s, s_bar),
+                    _replace_float0_with_zeros(u, u_bar),
+                    lh_val,
+                    bwd_diag,
+                )
+
+            (s_bar, u_bar, lh_val, bwd_diag), (s_hvp_raw, u_hvp_raw, lh_dot_val, _) = jax.jvp(
+                _bwd,
+                (s_in, u_in, sb_out),
+                (
+                    _sanitize_tangent_tree(s_in, s_dot_in),
+                    _sanitize_tangent_tree(u_in, u_dot_in),
+                    _sanitize_tangent_tree(sb_out, sb_dot_out),
+                ),
+            )
             return (
-                _replace_float0_with_zeros(s, s_bar),
-                _replace_float0_with_zeros(u, u_bar),
+                s_bar,
+                u_bar,
+                _replace_float0_with_zeros(s_in, s_hvp_raw),
+                _replace_float0_with_zeros(u_in, u_hvp_raw),
                 lh_val,
+                lh_dot_val,
                 bwd_diag,
             )
 
-        (s_bar, u_bar, lh_val, bwd_diag), (s_hvp_raw, u_hvp_raw, lh_dot_val, _) = jax.jvp(
-            _bwd,
-            (s_in, u_in, sb_out),
-            (
-                _sanitize_tangent_tree(s_in, s_dot_in),
-                _sanitize_tangent_tree(u_in, u_dot_in),
-                _sanitize_tangent_tree(sb_out, sb_dot_out),
-            ),
-        )
-        return (
-            s_bar,
-            u_bar,
-            _replace_float0_with_zeros(s_in, s_hvp_raw),
-            _replace_float0_with_zeros(u_in, u_hvp_raw),
-            lh_val,
-            lh_dot_val,
-            bwd_diag,
-        )
-
-    fwd_jvp_exec = jax.jit(_fwd_hour_jvp) if jit_hour else _fwd_hour_jvp
-    bwd_hvp_exec = jax.jit(_bwd_hour_hvp) if jit_hour else _bwd_hour_hvp
+        fwd_jvp_exec = jax.jit(_fwd_hour_jvp) if jit_hour else _fwd_hour_jvp
+        bwd_hvp_exec = jax.jit(_bwd_hour_hvp) if jit_hour else _bwd_hour_hvp
+        if jit_hour and kernel_cache is not None:
+            kernel_cache["_cache_sig"] = cache_sig
+            kernel_cache["fwd_jvp_exec"] = fwd_jvp_exec
+            kernel_cache["bwd_hvp_exec"] = bwd_hvp_exec
 
     # Validate / initialize checkpoint metadata
     meta_payload = dict(checkpoint_meta or {})

@@ -1236,6 +1236,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Enable per-operator rematerialization inside step_3d ('auto' = hardware/mode-tuned, or true/false).",
     )
+    p.add_argument(
+        "--checkpoint-segments",
+        type=int,
+        default=None,
+        help=(
+            "Optional number of nested checkpointed scan segments per hour in reverse sweeps "
+            "(default: None / off)."
+        ),
+    )
+    p.add_argument(
+        "--offload-steps",
+        action="store_true",
+        help=(
+            "In adjoint/HVP modes, run each hour as separate compiled sync steps with per-step "
+            "starting states kept in system RAM and reverse one step at a time (default: False)."
+        ),
+    )
     return p
 
 
@@ -1838,6 +1855,11 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             "objective: 'obs' requires an enabled 'observations:' block in the YAML config."
         )
 
+    if bool(args.offload_steps) and args.checkpoint_segments is not None:
+        raise ValueError(
+            "Cannot combine offload_steps=True with checkpoint_segments; choose one."
+        )
+
     _run_hour_core = _make_hour_step_core(
         model=model,
         grid=grid,
@@ -1956,6 +1978,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             "cld_y": cld_chunk,
             "checkpoint_chunks": ckpt_chunks,
             "checkpoint_operators": ckpt_ops,
+            "checkpoint_segments": args.checkpoint_segments,
+            "offload_steps": bool(args.offload_steps),
         },
     }
 
@@ -2764,6 +2788,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                 checkpoint_meta=ckpt_meta,
                 allow_checkpoint_mismatch=bool(args.allow_checkpoint_mismatch),
                 fail_on_ros3_unfinished=bool(args.fail_on_ros3_unfinished),
+                checkpoint_segments=args.checkpoint_segments,
+                offload_steps=bool(args.offload_steps),
             )
         except ROS3UnfinishedError as exc:
             ros3_fwd_sum = _summarize_ros3_diag(exc.ros3_diag, model.mech.species) or {}
@@ -3103,6 +3129,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                     checkpoint_meta=ckpt_meta,
                     allow_checkpoint_mismatch=bool(args.allow_checkpoint_mismatch),
                     fail_on_ros3_unfinished=bool(args.fail_on_ros3_unfinished),
+                    checkpoint_segments=args.checkpoint_segments,
+                    offload_steps=bool(args.offload_steps),
                 )
             except ROS3UnfinishedError as exc:
                 ros3_fwd_sum = _summarize_ros3_diag(exc.ros3_diag, model.mech.species) or {}

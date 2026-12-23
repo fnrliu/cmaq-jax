@@ -119,6 +119,7 @@ def make_hour_step_core(
     cld_chunk: int | None,
     ckpt_chunks: bool,
     ckpt_ops: bool,
+    checkpoint_segments: int | None = None,
     vdiff_max_substeps: int,
     vdiff_n_substeps: int | None,
     hadv_max_substeps: int,
@@ -180,6 +181,7 @@ def make_hour_step_core(
             chem_chunk_size=chem_chunk,
             chem_checkpoint_chunks=ckpt_chunks,
             checkpoint_operators=ckpt_ops,
+            checkpoint_segments=checkpoint_segments,
             vdiff_max_substeps=vdiff_max_substeps,
             vdiff_n_substeps=vdiff_n_substeps,
             hadv_max_substeps=hadv_max_substeps,
@@ -727,6 +729,8 @@ def run_4dvar(
     checkpoint_meta: Mapping[str, Any] | None = None,
     v_init: np.ndarray | None = None,
     verbose: bool = True,
+    checkpoint_segments: int | None = None,
+    offload_steps: bool = False,
 ) -> FourDVarResult:
     """Execute the 4D-Var emission inversion outer loop (§3–§5).
 
@@ -834,6 +838,8 @@ def run_4dvar(
             fail_on_ros3_unfinished=(not config.allow_ros3_unfinished),
             kernel_cache=kernel_cache,
             on_forward_hour=_on_fwd_hour,
+            checkpoint_segments=checkpoint_segments,
+            offload_steps=offload_steps,
         )
         jax.block_until_ready(adj.loss)
         wall_s = time.perf_counter() - t_ev0

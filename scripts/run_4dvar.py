@@ -418,6 +418,11 @@ def main(argv: Sequence[str] | str | Path | None = None) -> FourDVarResult:
         force_abflux_fert_h0=force_abflux_fert_h0,
         start_hour=int(args.start_hour),
     )
+    if bool(args.offload_steps) and args.checkpoint_segments is not None:
+        raise ValueError(
+            "Cannot combine offload_steps=True with checkpoint_segments; choose one."
+        )
+
     hour_step_core = make_hour_step_core(
         model=model,
         grid=grid,
@@ -575,6 +580,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> FourDVarResult:
         "n_hours": int(n_hours),
         "dt_sec": float(args.dt_sec),
         "steps_per_hour": int(args.steps_per_hour),
+        "checkpoint_segments": args.checkpoint_segments,
+        "offload_steps": bool(args.offload_steps),
         "ros3": {
             "rtol": float(args.rtol),
             "atol": float(args.atol),
@@ -626,6 +633,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> FourDVarResult:
             "ros3_dt_min": float(args.ros3_dt_min),
             "ros3_max_steps": int(args.ros3_max_steps),
         },
+        checkpoint_segments=args.checkpoint_segments,
+        offload_steps=bool(args.offload_steps),
     )
 
 
