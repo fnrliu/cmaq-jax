@@ -45,6 +45,7 @@ class HardwareInfo:
     vram_source: str | None = None  # "cudart" | "nvidia-smi" | "memory_stats" | "device_kind" | None
     sm_count: int | None = None  # GPU streaming multiprocessor count, or None (CPU / unknown)
     sm_source: str | None = None  # "pjrt" | "cudart" | "device_kind" | None
+    vram_total_gb: float | None = None  # Physical GPU VRAM [GiB] from cudaMemGetInfo / nvidia-smi (never bytes_limit)
 
 
 @dataclass(frozen=True)
@@ -61,13 +62,17 @@ class AutoChunkProfile:
     hardware: HardwareInfo
     chem_chunk_basis: str = "memory"  # "speed" | "memory" | "user" | "unchunked"
     chem_chunk_target: int | None = None  # speed target [cells] before memory capping
+    saved_steps_gb: float | None = None  # reverse-mode fitted saved-steps footprint [GiB]
+    estimated_peak_gb: float | None = None  # reverse-mode fitted total peak [GiB]
 
 
 # Calibrated single-device memory-model constants (GiB, forward fp64 reference on 12SE1 35x80x100):
 #   - Base resident 3D state + forcing + hourly accumulators: ~12 KB / cell (~3.3 GiB for 280k cells)
-#   - GPU safety reserve: 28% for XLA workspace, allocator fragmentation, and CUDA driver overhead
-#   - Single-operator working scratch share: 35% of remaining working budget
+#   - Forward/DDM/HDDM GPU safety reserve: 28% for XLA workspace, allocator fragmentation, and CUDA driver overhead
+#   - Reverse (adjoint/HVP) GPU budget: 95% of JAX bytes_limit (since the reverse model predicts total peak)
+#   - Single-operator working scratch share (forward/ddm/hddm): 35% of remaining working budget
 _GPU_USABLE_FRAC: float = 0.72
+_GPU_REV_USABLE_FRAC: float = 0.95
 _CPU_USABLE_FRAC: float = 0.40
 _OP_BUDGET_FRAC: float = 0.35
 _BASE_STATE_GB_PER_CELL_FP64: float = 1.2e-5  # ~12 KiB/cell -> 3.36 GiB on 280k cells
@@ -76,16 +81,12 @@ _STATE_MODE_MULT: dict[str, float] = {
     "forward": 1.0,
     "ddm": 2.0,
     "hddm": 3.0,
-    "adjoint": 2.5,
-    "hvp": 4.0,
 }
 
 _OP_MODE_MULT: dict[str, float] = {
     "forward": 1.0,
     "ddm": 2.0,
     "hddm": 3.5,
-    "adjoint": 7.0,
-    "hvp": 14.0,
 }
 
 # Operator peak scratch per chunk unit at forward fp64 (GiB)
@@ -94,8 +95,53 @@ _AERO_GB_PER_LAYER_REF: float = 0.65     # ISORROPIA II + ORGAER + microphysics 
 _PHOT_GB_PER_ROW_REF: float = 0.075      # Two-stream radiative transfer per 100-col row
 _CLD_GB_PER_ROW_REF: float = 0.075       # RESCLD + CONVCLD_ACM + AQCHEM per 100-col row
 
+# Reverse-mode (adjoint / hvp) memory model fitted to measured compiles:
+#   peak_gb = saved_steps_gb + max_op(fixed_op_gb + chunk_op * cost_per_unit_gb)
+#
+# Per-operator slopes and adjoint base were fitted from CPU XLA memory_analysis()
+# compiles on 35x8x10 (1/100th of 12SE1, fp64, cb6r5_ae7_aq, 4D 35-layer emissions,
+# checkpoint_operators=True, checkpoint_chunks=True, y-chunked phot_aero_optics):
+#   - Adjoint flat (12 steps): temp=38.21 GiB, total=42.66 GiB (base=29.70, 0.566 GiB/step)
+#   - HVP base set to 41.5 GiB (was 57.0 GiB on CPU XLA), calibrated to two real GPU
+#     runs on 12SE1: 66.6 GiB (chem=1664) and 66.3 GiB (chem=2048), with 1.134 GiB/step.
+#
+# Isolated operator fits at 12SE1 fp64 (temp_size_in_bytes, zero-padding exact divisors):
+#   - chem: ADJ = 0.88 + 0.002644 * chunk_cells; HVP = 0.96 + 0.006357 * chunk_cells
+#   - aero: ADJ = 0.68 + 0.672 * chunk_z;        HVP = 0.68 + 1.263 * chunk_z
+#   - phot: ADJ = 0.76 + 0.0382 * chunk_y;       HVP = 0.85 + 0.1016 * chunk_y
+#   - cld:  ADJ = 5.92 + 0.003 * eff_y;          HVP = 7.38 + 0.132 * eff_y (capped at conv=512)
+_REF_N_CELLS: float = 280000.0
 _REF_HORIZ_CELLS: float = 8000.0  # 12SE1 ny*nx = 80*100
+_REF_COL_CELLS: float = 3500.0    # 12SE1 nz*nx = 35*100
 _REF_NX: float = 100.0            # 12SE1 nx = 100
+
+_REV_SAVED_BASE_GB_REF: dict[str, float] = {
+    "adjoint": 29.70,
+    # Calibrated to two real GPU runs on 12SE1: 66.6 GiB (chem=1664) and 66.3 GiB (chem=2048)
+    "hvp": 41.50,
+}
+_REV_SAVED_PER_STEP_GB_REF: dict[str, float] = {
+    "adjoint": 0.566,
+    "hvp": 1.134,
+}
+# Per-operator (fixed_gb_at_12se1, cost_per_unit_gb_at_12se1) for fp64 reverse compiles
+_REV_OP_COEFFS_FP64: dict[str, dict[str, tuple[float, float]]] = {
+    "adjoint": {
+        "chem": (0.88, 0.002644),
+        "aero": (0.68, 0.672),
+        "phot": (0.76, 0.0382),
+        "cld": (5.92, 0.003),
+    },
+    "hvp": {
+        "chem": (0.96, 0.006357),
+        "aero": (0.68, 1.263),
+        "phot": (0.85, 0.1016),
+        "cld": (7.38, 0.132),
+    },
+}
+_CLD_DEFAULT_CONV_BATCH: int = 512
+_REV_AERO_MAX_CHUNK_Z: int = 7
+_HVP_CHEM_MIN_CHUNK: int = 1024
 _CHEM_MIN_CHUNK: int = 256
 # Speed-optimal chemistry chunk ~= cells needed to keep every SM busy. Calibrated on an
 # NVIDIA L4 (58 SMs), 12SE1 cb6r5_ae7_aq, mixed precision, forward mode (hour-1 wall time,
@@ -383,6 +429,7 @@ def detect_hardware(device: Any | None = None) -> HardwareInfo:
     platform = str(getattr(device, "platform", "cpu")).lower()
     device_kind = str(getattr(device, "device_kind", platform))
     vram_gb: float | None = None
+    vram_total_gb: float | None = None
     vram_free_gb: float | None = None
     jax_in_use_gb: float = 0.0
     vram_source: str | None = None
@@ -408,6 +455,7 @@ def detect_hardware(device: Any | None = None) -> HardwareInfo:
             vram_gb = None
         cu_tot, cu_free = _query_cuda_mem_get_info_gb(device)
         if cu_tot is not None or cu_free is not None:
+            vram_total_gb = cu_tot
             vram_free_gb = cu_free
             vram_source = "cudart"
             if vram_gb is None:
@@ -416,6 +464,7 @@ def detect_hardware(device: Any | None = None) -> HardwareInfo:
             gpu_id = _resolve_nvidia_smi_gpu_id(device)
             smi_tot, smi_free = _query_nvidia_smi_vram_total_and_free_gb(gpu_id=gpu_id)
             if smi_tot is not None or smi_free is not None:
+                vram_total_gb = smi_tot
                 vram_free_gb = smi_free
                 vram_source = "nvidia-smi"
                 if vram_gb is None:
@@ -440,6 +489,7 @@ def detect_hardware(device: Any | None = None) -> HardwareInfo:
         vram_source=vram_source,
         sm_count=sm_count,
         sm_source=sm_source,
+        vram_total_gb=vram_total_gb,
     )
 
 
@@ -449,6 +499,115 @@ def _is_auto(val: Any) -> bool:
     if isinstance(val, str) and val.strip().lower() == "auto":
         return True
     return False
+
+
+def _largest_divisor_le(n: int, c_max: int) -> int:
+    """Return the largest exact divisor ``d`` of ``n`` satisfying ``1 <= d <= c_max``.
+
+    Used for ``aero_chunk_z`` so ``aero_3d_step`` never edge-pads along ``z`` (on
+    ``nz=35``, restricts auto-selected values to ``{1, 5, 7, 35}``; non-divisors
+    such as 2 or 3 pad ``35 -> 36`` and trigger multi-GiB full-grid reverse copies).
+    """
+    n_i = max(1, int(n))
+    cap = max(1, min(n_i, int(c_max)))
+    for d in range(cap, 0, -1):
+        if n_i % d == 0:
+            return d
+    return 1
+
+
+def _reverse_saved_steps_gb(
+    mode: str,
+    n_cells: int,
+    prec_mult: float,
+    *,
+    n_steps: int = 12,
+) -> float:
+    """Fitted reverse-mode saved-steps footprint [GiB] (``temp`` tape + args + outputs)."""
+    n_i = max(1, int(n_steps))
+    cell_scale = float(max(1, int(n_cells))) / _REF_N_CELLS
+    base_ref = _REV_SAVED_BASE_GB_REF[mode]
+    step_ref = _REV_SAVED_PER_STEP_GB_REF[mode]
+    return (base_ref + step_ref * float(n_i)) * cell_scale * prec_mult
+
+
+def _reverse_op_params_gb(
+    mode: str,
+    op: str,
+    *,
+    nz: int,
+    ny: int,
+    nx: int,
+    prec_mult: float,
+) -> tuple[float, float]:
+    """Return ``(fixed_gb, cost_per_unit_gb)`` for reverse operator ``op``."""
+    fixed_ref, slope_ref = _REV_OP_COEFFS_FP64[mode][op]
+    cell_scale = float(nz * ny * nx) / _REF_N_CELLS
+    fixed_gb = fixed_ref * cell_scale * prec_mult
+    if op == "chem":
+        slope_gb = slope_ref * prec_mult
+    elif op == "aero":
+        horiz_scale = float(ny * nx) / _REF_HORIZ_CELLS
+        slope_gb = slope_ref * horiz_scale * prec_mult
+    else:
+        col_scale = float(nz * nx) / _REF_COL_CELLS
+        slope_gb = slope_ref * col_scale * prec_mult
+    return fixed_gb, slope_gb
+
+
+def estimate_reverse_peak_gb(
+    *,
+    nz: int,
+    ny: int,
+    nx: int,
+    mode: str,
+    precision: str = "fp64",
+    chem_chunk_size: int | None,
+    aero_chunk_z: int | None,
+    phot_chunk_y: int | None,
+    cld_chunk_y: int | None,
+    n_steps: int = 12,
+) -> tuple[float, float, dict[str, float]]:
+    """Estimate reverse-mode peak memory [GiB] from the measured compile fit.
+
+    Model:
+        ``peak_gb = saved_steps_gb + max_op(fixed_op_gb + chunk_op * cost_per_unit_gb)``
+
+    Returns:
+        ``(peak_gb, saved_steps_gb, op_costs_gb)`` where ``op_costs_gb`` maps
+        ``"chem"``, ``"aero"``, ``"phot"``, and ``"cld"`` to their estimated
+        working-memory footprint [GiB].
+    """
+    mode_l = str(mode).strip().lower()
+    if mode_l not in _REV_OP_COEFFS_FP64:
+        raise ValueError(f"estimate_reverse_peak_gb only supports 'adjoint'/'hvp', got {mode!r}")
+    prec_mult = 0.65 if str(precision).strip().lower() == "mixed" else 1.0
+    nz_i, ny_i, nx_i = max(1, int(nz)), max(1, int(ny)), max(1, int(nx))
+    n_cells = nz_i * ny_i * nx_i
+
+    saved_gb = _reverse_saved_steps_gb(
+        mode_l,
+        n_cells,
+        prec_mult,
+        n_steps=n_steps,
+    )
+    eff_chem = n_cells if chem_chunk_size is None else min(max(1, int(chem_chunk_size)), n_cells)
+    eff_az = nz_i if aero_chunk_z is None else min(max(1, int(aero_chunk_z)), nz_i)
+    eff_py = ny_i if phot_chunk_y is None else min(max(1, int(phot_chunk_y)), ny_i)
+    raw_cy = ny_i if cld_chunk_y is None else min(max(1, int(cld_chunk_y)), ny_i)
+    # cldproc_3d_step packs convective columns into conv_batch_size <= 512, capping row scaling
+    cld_y_cap = max(1, (int(_CLD_DEFAULT_CONV_BATCH) + nx_i - 1) // nx_i)
+    eff_cy = min(raw_cy, cld_y_cap)
+
+    op_costs: dict[str, float] = {}
+    for op, units in (("chem", eff_chem), ("aero", eff_az), ("phot", eff_py), ("cld", eff_cy)):
+        f_gb, s_gb = _reverse_op_params_gb(
+            mode_l, op, nz=nz_i, ny=ny_i, nx=nx_i, prec_mult=prec_mult
+        )
+        op_costs[op] = f_gb + float(units) * s_gb
+
+    peak_gb = saved_gb + max(op_costs.values())
+    return peak_gb, saved_gb, op_costs
 
 
 def _tighten_axis_chunk(n: int, c_max: int) -> int:
@@ -540,14 +699,19 @@ def resolve_auto_chunk_profile(
     checkpoint_operators: bool | str | None = "auto",
     vram_headroom_gb: float = 0.0,
     max_vram_gb: float | None = None,
+    n_steps: int = 12,
 ) -> AutoChunkProfile:
     """Compute memory-safe chunk sizes and rematerialization flags from a continuous memory budget.
 
-    Scales smoothly with device memory (16 GB T4, 24 GB L4, 40 GB A100, 80-94 GB H100,
+    Scales smoothly with device memory (16 GB T4, 24 GB L4, 40 GB A100, 80-96 GB H100/GH200,
     141 GB H200, 192 GB B200+, or CPU host RAM), domain dimensions ``(nz, ny, nx)``,
     mode (``forward``, ``ddm``, ``hddm``, ``adjoint``, ``hvp``), and precision
-    (``fp64``, ``mixed``). Explicit user overrides (non-``None``, non-``"auto"``)
-    always take precedence.
+    (``fp64``, ``mixed``). Auto-selected ``aero_chunk_z`` is restricted strictly to
+    exact divisors of ``nz`` (e.g. ``{1, 5, 7, 35}`` for ``nz=35``, capped at 7 in
+    reverse modes). Reverse modes (``adjoint``, ``hvp``) budget ``0.95 * bytes_limit``
+    against a model fitted to measured compiles:
+    ``saved_steps + max_op(fixed_op + chunk_op * cost_per_unit_op)``.
+    Explicit user overrides (non-``None``, non-``"auto"``) always take precedence.
 
     Shared-GPU headroom controls:
         - ``vram_headroom_gb``: Extra GiB reserved before chunk sizing (default ``0.0``).
@@ -570,8 +734,6 @@ def resolve_auto_chunk_profile(
     is_rev = mode_l in ("adjoint", "hvp")
 
     prec_mult = 0.65 if prec_l == "mixed" else 1.0
-    state_mult = _STATE_MODE_MULT.get(mode_l, 1.0)
-    op_mult = _OP_MODE_MULT.get(mode_l, 1.0)
 
     if hw.platform == "gpu":
         total_mem_gb = hw.vram_gb if hw.vram_gb is not None else 24.0
@@ -587,39 +749,101 @@ def resolve_auto_chunk_profile(
             total_mem_gb = min(total_mem_gb, available_for_process_gb)
         if max_vram_gb is not None:
             total_mem_gb = min(total_mem_gb, float(max_vram_gb))
-        usable_mem_gb = max(1.0, _GPU_USABLE_FRAC * total_mem_gb - headroom_gb)
+        gpu_frac = _GPU_REV_USABLE_FRAC if is_rev else _GPU_USABLE_FRAC
+        usable_mem_gb = max(1.0, gpu_frac * total_mem_gb - headroom_gb)
     else:
         total_mem_gb = hw.cpu_ram_gb if hw.cpu_ram_gb is not None else 16.0
         usable_mem_gb = max(1.0, _CPU_USABLE_FRAC * total_mem_gb - headroom_gb)
 
-    base_state_gb = n_cells * _BASE_STATE_GB_PER_CELL_FP64 * prec_mult * state_mult
-    work_budget_gb = max(1.0, usable_mem_gb - base_state_gb)
-    op_budget_gb = _OP_BUDGET_FRAC * work_budget_gb
-    eff_op_budget_gb = op_budget_gb / (op_mult * prec_mult)
-
-    # Continuous operator chunk sizing with balanced scan tightening (minimizes lax.scan padding)
-    raw_chem_mem = eff_op_budget_gb / _CHEM_GB_PER_CELL
     chem_target = _chem_speed_target(hw)
-    if chem_target is not None and chem_target < raw_chem_mem:
-        raw_chem, chem_basis = float(chem_target), "speed"
+    saved_steps_gb: float | None = None
+    estimated_peak_gb: float | None = None
+
+    if is_rev:
+        # Fitted reverse-mode cost model:
+        #   peak = saved_steps + max_op(fixed_op + chunk_op * cost_per_unit_op)
+        saved_steps_gb = _reverse_saved_steps_gb(
+            mode_l,
+            n_cells,
+            prec_mult,
+            n_steps=n_steps,
+        )
+        work_budget_gb = max(0.0, usable_mem_gb - saved_steps_gb)
+
+        f_chem, s_chem = _reverse_op_params_gb(
+            mode_l, "chem", nz=nz_i, ny=ny_i, nx=nx_i, prec_mult=prec_mult
+        )
+        chem_floor = min(_HVP_CHEM_MIN_CHUNK if mode_l == "hvp" else _CHEM_MIN_CHUNK, n_cells)
+        raw_chem_mem = max(0.0, work_budget_gb - f_chem) / max(s_chem, 1.0e-12)
+        if mode_l == "hvp" and _is_auto(chem_chunk_size):
+            min_chem_cost = f_chem + float(chem_floor) * s_chem
+            if min_chem_cost > work_budget_gb:
+                warnings.warn(
+                    f"HVP at minimum chem_chunk_size={chem_floor} estimates "
+                    f"{saved_steps_gb + min_chem_cost:.1f} GiB peak, which exceeds the "
+                    f"reverse memory budget ({usable_mem_gb:.1f} GiB = 0.95 x {total_mem_gb:.1f} GiB); "
+                    f"keeping chem_chunk_size={chem_floor} instead of shrinking further.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        if chem_target is not None and chem_target < raw_chem_mem:
+            raw_chem, chem_basis = float(chem_target), "speed"
+        else:
+            raw_chem, chem_basis = raw_chem_mem, "memory"
+        d_chem = _tighten_cell_chunk(
+            n_cells,
+            raw_chem,
+            low=chem_floor,
+            high=min(_CHEM_MAX_CHUNK, n_cells),
+        )
+
+        f_aero, s_aero = _reverse_op_params_gb(
+            mode_l, "aero", nz=nz_i, ny=ny_i, nx=nx_i, prec_mult=prec_mult
+        )
+        raw_az = max(1, int(math.floor(max(0.0, work_budget_gb - f_aero) / max(s_aero, 1.0e-12))))
+        d_az = _largest_divisor_le(nz_i, min(raw_az, _REV_AERO_MAX_CHUNK_Z))
+
+        f_phot, s_phot = _reverse_op_params_gb(
+            mode_l, "phot", nz=nz_i, ny=ny_i, nx=nx_i, prec_mult=prec_mult
+        )
+        raw_py = max(1, int(math.floor(max(0.0, work_budget_gb - f_phot) / max(s_phot, 1.0e-12))))
+        d_py = _tighten_axis_chunk(ny_i, raw_py)
+
+        f_cld, s_cld = _reverse_op_params_gb(
+            mode_l, "cld", nz=nz_i, ny=ny_i, nx=nx_i, prec_mult=prec_mult
+        )
+        raw_cy = max(1, int(math.floor(max(0.0, work_budget_gb - f_cld) / max(s_cld, 1.0e-12))))
+        d_cy = _tighten_axis_chunk(ny_i, raw_cy)
     else:
-        raw_chem, chem_basis = raw_chem_mem, "memory"
-    d_chem = _tighten_cell_chunk(
-        n_cells,
-        raw_chem,
-        low=min(_CHEM_MIN_CHUNK, n_cells),
-        high=min(_CHEM_MAX_CHUNK, n_cells),
-    )
+        state_mult = _STATE_MODE_MULT.get(mode_l, 1.0)
+        op_mult = _OP_MODE_MULT.get(mode_l, 1.0)
+        base_state_gb = n_cells * _BASE_STATE_GB_PER_CELL_FP64 * prec_mult * state_mult
+        work_budget_gb = max(1.0, usable_mem_gb - base_state_gb)
+        op_budget_gb = _OP_BUDGET_FRAC * work_budget_gb
+        eff_op_budget_gb = op_budget_gb / (op_mult * prec_mult)
 
-    horiz_scale = float(ny_i * nx_i) / _REF_HORIZ_CELLS
-    aero_cost_per_z = _AERO_GB_PER_LAYER_REF * max(0.05, horiz_scale)
-    d_az = _tighten_axis_chunk(nz_i, int(math.floor(eff_op_budget_gb / aero_cost_per_z)))
+        # Continuous operator chunk sizing with balanced scan tightening (minimizes lax.scan padding)
+        raw_chem_mem = eff_op_budget_gb / _CHEM_GB_PER_CELL
+        if chem_target is not None and chem_target < raw_chem_mem:
+            raw_chem, chem_basis = float(chem_target), "speed"
+        else:
+            raw_chem, chem_basis = raw_chem_mem, "memory"
+        d_chem = _tighten_cell_chunk(
+            n_cells,
+            raw_chem,
+            low=min(_CHEM_MIN_CHUNK, n_cells),
+            high=min(_CHEM_MAX_CHUNK, n_cells),
+        )
 
-    col_scale = float(nx_i) / _REF_NX
-    phot_cost_per_y = _PHOT_GB_PER_ROW_REF * max(0.05, col_scale)
-    cld_cost_per_y = _CLD_GB_PER_ROW_REF * max(0.05, col_scale)
-    d_py = _tighten_axis_chunk(ny_i, int(math.floor(eff_op_budget_gb / phot_cost_per_y)))
-    d_cy = _tighten_axis_chunk(ny_i, int(math.floor(eff_op_budget_gb / cld_cost_per_y)))
+        horiz_scale = float(ny_i * nx_i) / _REF_HORIZ_CELLS
+        aero_cost_per_z = _AERO_GB_PER_LAYER_REF * max(0.05, horiz_scale)
+        d_az = _largest_divisor_le(nz_i, max(1, int(math.floor(eff_op_budget_gb / aero_cost_per_z))))
+
+        col_scale = float(nx_i) / _REF_NX
+        phot_cost_per_y = _PHOT_GB_PER_ROW_REF * max(0.05, col_scale)
+        cld_cost_per_y = _CLD_GB_PER_ROW_REF * max(0.05, col_scale)
+        d_py = _tighten_axis_chunk(ny_i, int(math.floor(eff_op_budget_gb / phot_cost_per_y)))
+        d_cy = _tighten_axis_chunk(ny_i, int(math.floor(eff_op_budget_gb / cld_cost_per_y)))
 
     # Rematerialization only saves memory when there is a reverse pass (adjoint / hvp).
     # Forward, DDM and HDDM keep no reverse tape, so it would only add overhead there.
@@ -644,18 +868,46 @@ def resolve_auto_chunk_profile(
     chem_resolved = _resolve_int_chunk(chem_chunk_size, d_chem, n_cells)
     if not _is_auto(chem_chunk_size):
         chem_basis = "user" if chem_resolved is not None else "unchunked"
+    aero_resolved = _resolve_int_chunk(aero_chunk_z, d_az, nz_i)
+    if aero_resolved is not None and nz_i % aero_resolved != 0:
+        valid_divs = tuple(d for d in range(1, nz_i + 1) if nz_i % d == 0)
+        warnings.warn(
+            f"aero_chunk_z={aero_resolved} does not evenly divide nz={nz_i} "
+            f"(valid divisors: {valid_divs}); edge-padding along z can add "
+            "substantial reverse-mode memory overhead.",
+            UserWarning,
+            stacklevel=2,
+        )
+    phot_resolved = _resolve_int_chunk(phot_chunk_y, d_py, ny_i)
+    cld_resolved = _resolve_int_chunk(cld_chunk_y, d_cy, ny_i)
+
+    if is_rev:
+        estimated_peak_gb, saved_steps_gb, _ = estimate_reverse_peak_gb(
+            nz=nz_i,
+            ny=ny_i,
+            nx=nx_i,
+            mode=mode_l,
+            precision=prec_l,
+            chem_chunk_size=chem_resolved,
+            aero_chunk_z=aero_resolved,
+            phot_chunk_y=phot_resolved,
+            cld_chunk_y=cld_resolved,
+            n_steps=n_steps,
+        )
 
     return AutoChunkProfile(
         chem_chunk_size=chem_resolved,
-        aero_chunk_z=_resolve_int_chunk(aero_chunk_z, d_az, nz_i),
-        phot_chunk_y=_resolve_int_chunk(phot_chunk_y, d_py, ny_i),
-        cld_chunk_y=_resolve_int_chunk(cld_chunk_y, d_cy, ny_i),
+        aero_chunk_z=aero_resolved,
+        phot_chunk_y=phot_resolved,
+        cld_chunk_y=cld_resolved,
         checkpoint_chunks=_resolve_bool(checkpoint_chunks, d_ckpt_c),
         checkpoint_operators=_resolve_bool(checkpoint_operators, d_ckpt_o),
         work_budget_gb=work_budget_gb,
         hardware=hw,
         chem_chunk_basis=chem_basis,
         chem_chunk_target=chem_target,
+        saved_steps_gb=saved_steps_gb,
+        estimated_peak_gb=estimated_peak_gb,
     )
 
 

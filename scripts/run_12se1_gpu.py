@@ -60,6 +60,7 @@ from cmaq_jax.driver_3d import (
     Met3D,
     ROS3StepDiagnostics,
     ROS3UnfinishedError,
+    ReverseMemoryLimitError,
     State3D,
     _atomic_write_json,
     _mark_checkpoint_aborted,
@@ -1681,6 +1682,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         checkpoint_operators=args.checkpoint_operators,
         vram_headroom_gb=args.vram_headroom_gb,
         max_vram_gb=args.max_vram_gb,
+        n_steps=args.steps_per_hour,
     )
     chem_chunk = chunk_profile.chem_chunk_size
     aero_chunk = chunk_profile.aero_chunk_z
@@ -2787,10 +2789,12 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
 
     if args.mode == "adjoint":
         hour_controls = [jnp.ones(ctrl_shape, dtype=jnp.float64) for _ in range(n_hours)]
+        _state0_box = [state0]
+        del state0
         try:
             res = run_hourly_adjoint(
                 _hour_step_ctrl,
-                state0,
+                _state0_box.pop(),
                 hour_controls,
                 n_hours,
                 hour_static=_load_met_pair,
@@ -2805,6 +2809,21 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                 allow_checkpoint_mismatch=bool(args.allow_checkpoint_mismatch),
                 fail_on_ros3_unfinished=bool(args.fail_on_ros3_unfinished),
             )
+        except ReverseMemoryLimitError as exc:
+            summary.update(
+                {
+                    "status": "failed_reverse_memory",
+                    "ctrl_species": ctrl_names,
+                    "total_wall_s": time.perf_counter() - t_sens_start,
+                    "peak_vram_gb": _peak_vram_gb(),
+                    "reverse_memory_required_gib": round(exc.required_bytes / (1024.0 ** 3), 3),
+                    "reverse_memory_available_gib": round(exc.available_bytes / (1024.0 ** 3), 3),
+                    "reverse_memory_shortfall_gib": round(exc.shortfall_bytes / (1024.0 ** 3), 3),
+                    "suggested_mem_fraction": exc.suggested_mem_fraction,
+                }
+            )
+            (out_dir / "run_summary.json").write_text(json.dumps(summary, indent=2))
+            raise
         except ROS3UnfinishedError as exc:
             ros3_fwd_sum = _summarize_ros3_diag(exc.ros3_diag, model.mech.species) or {}
             summary.update(
@@ -3123,10 +3142,13 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             ckpt_meta["tangent_fingerprint"] = _fingerprint_arrays(hour_tangents_jnp)
             ckpt_meta["state0_tangent_fingerprint"] = _fingerprint_state3d(init_state_dot)
             hour_controls = [jnp.ones(ctrl_shape, dtype=jnp.float64) for _ in range(n_hours)]
+            _state0_box = [state0]
+            del state0
+            del zero_state_typed
             try:
                 res = run_hourly_hvp(
                     _hour_step_ctrl,
-                    state0,
+                    _state0_box.pop(),
                     init_state_dot,
                     hour_controls,
                     hour_tangents_jnp,
@@ -3142,6 +3164,21 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                     allow_checkpoint_mismatch=bool(args.allow_checkpoint_mismatch),
                     fail_on_ros3_unfinished=bool(args.fail_on_ros3_unfinished),
                 )
+            except ReverseMemoryLimitError as exc:
+                summary.update(
+                    {
+                        "status": "failed_reverse_memory",
+                        "ctrl_species": ctrl_names,
+                        "total_wall_s": time.perf_counter() - t_sens_start,
+                        "peak_vram_gb": _peak_vram_gb(),
+                        "reverse_memory_required_gib": round(exc.required_bytes / (1024.0 ** 3), 3),
+                        "reverse_memory_available_gib": round(exc.available_bytes / (1024.0 ** 3), 3),
+                        "reverse_memory_shortfall_gib": round(exc.shortfall_bytes / (1024.0 ** 3), 3),
+                        "suggested_mem_fraction": exc.suggested_mem_fraction,
+                    }
+                )
+                (out_dir / "run_summary.json").write_text(json.dumps(summary, indent=2))
+                raise
             except ROS3UnfinishedError as exc:
                 ros3_fwd_sum = _summarize_ros3_diag(exc.ros3_diag, model.mech.species) or {}
                 summary.update(

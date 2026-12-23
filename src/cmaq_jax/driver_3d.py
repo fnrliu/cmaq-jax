@@ -48,6 +48,7 @@ chemistry, and modal aerosol microphysics operators inside a checkpointed
 
 from __future__ import annotations
 
+import gc
 import json
 import math
 import os
@@ -2587,6 +2588,8 @@ def _chem_and_aero_block(
                     a_in,
                     m_in.zf,
                     minchk=aero_minchk,
+                    chunk_y=phot_chunk_y,
+                    checkpoint_chunks=phot_checkpoint_chunks,
                 )
                 tau_aero_eff = aero_opt.tau_aero
                 ssa_aero_eff = aero_opt.ssa_aero
@@ -4863,10 +4866,9 @@ def run_3d_hour(
         )
         return (st_next, c_sum_n, nr_sum_n, a_sum_n, r_diag_n, s_diag_n, aod_sum_n), None
 
-    (state_end, conc_sum, nr_sum, aero_sum, chem_diag_end, sanity_diag_end, aod_sum_end), _ = jax.lax.scan(
-        _scan_step,
-        (state_init, conc_sum0, nr_sum0, aero_sum0, chem_diag0, sanity_diag0, aod_sum0),
-        (weights, w_start, w_end),
+    carry0 = (state_init, conc_sum0, nr_sum0, aero_sum0, chem_diag0, sanity_diag0, aod_sum0)
+    (state_end, conc_sum, nr_sum, aero_sum, chem_diag_end, sanity_diag_end, aod_sum_end), _ = (
+        jax.lax.scan(_scan_step, carry0, (weights, w_start, w_end))
     )
 
     # Trapezoidal hourly average over the N sync steps, as in CMAQ v6.0 driver.F
@@ -5447,6 +5449,273 @@ def _cleanup_stale_checkpoint_files(
                 pass
 
 
+class ReverseMemoryLimitError(MemoryError):
+    """Raised when a compiled reverse-mode hour exceeds available JAX device memory."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        required_bytes: int,
+        available_bytes: int,
+        shortfall_bytes: int,
+        bytes_limit: int,
+        bytes_in_use: int,
+        temp_bytes: int,
+        argument_bytes: int,
+        output_bytes: int,
+        suggested_mem_fraction: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.required_bytes = int(required_bytes)
+        self.available_bytes = int(available_bytes)
+        self.shortfall_bytes = int(shortfall_bytes)
+        self.bytes_limit = int(bytes_limit)
+        self.bytes_in_use = int(bytes_in_use)
+        self.temp_bytes = int(temp_bytes)
+        self.argument_bytes = int(argument_bytes)
+        self.output_bytes = int(output_bytes)
+        self.suggested_mem_fraction = suggested_mem_fraction
+
+
+def _format_gib(n_bytes: int | None) -> str:
+    if n_bytes is None:
+        return "n/a"
+    return f"{float(n_bytes) / (1024.0 ** 3):.2f} GiB"
+
+
+def _query_device_memory_stats(
+    device: Any | None = None,
+) -> tuple[Any | None, dict[str, int | None]]:
+    """Query ``bytes_in_use``, ``pool_bytes``, and ``bytes_limit`` from a JAX device."""
+    dev = device
+    if dev is None:
+        devs = jax.devices()
+        dev = devs[0] if devs else None
+    out: dict[str, int | None] = {
+        "bytes_in_use": None,
+        "pool_bytes": None,
+        "bytes_limit": None,
+    }
+    if dev is None:
+        return None, out
+    try:
+        stats = dev.memory_stats()
+    except Exception:
+        stats = None
+    if isinstance(stats, Mapping):
+        for k in ("bytes_in_use", "pool_bytes", "bytes_limit"):
+            val = stats.get(k)
+            if val is not None:
+                try:
+                    out[k] = int(val)
+                except (TypeError, ValueError):
+                    out[k] = None
+    return dev, out
+
+
+def _log_pre_reverse_memory(mode: str, device: Any | None = None) -> dict[str, int | None]:
+    """Log JAX device ``bytes_in_use``, ``pool_bytes``, and ``bytes_limit`` before reverse sweep."""
+    dev, stats = _query_device_memory_stats(device)
+    dev_lbl = str(dev) if dev is not None else "unknown"
+    print(
+        f"[{mode} pre-reverse memory] device={dev_lbl} | "
+        f"bytes_in_use={_format_gib(stats['bytes_in_use'])} | "
+        f"pool_bytes={_format_gib(stats['pool_bytes'])} | "
+        f"bytes_limit={_format_gib(stats['bytes_limit'])}",
+        flush=True,
+    )
+    return stats
+
+
+def _estimate_physical_vram_bytes(
+    device: Any | None,
+    bytes_limit: int | None = None,
+) -> int | None:
+    """Return physical GPU VRAM [bytes] strictly from ``cudaMemGetInfo`` / ``nvidia-smi``.
+
+    Uses ``HardwareInfo.vram_total_gb`` only (never ``hw.vram_gb``, which holds JAX's
+    ``bytes_limit`` when ``memory_stats`` is available, and never name heuristics).
+    """
+    del bytes_limit  # unused; kept for signature compatibility
+    if device is not None and str(getattr(device, "platform", "")).lower() == "gpu":
+        try:
+            from .hardware import detect_hardware
+
+            hw = detect_hardware(device)
+            if hw.vram_total_gb is not None and float(hw.vram_total_gb) > 0.0:
+                return int(round(float(hw.vram_total_gb) * (1024.0 ** 3)))
+        except Exception:
+            pass
+    return None
+
+
+def _check_compiled_reverse_memory(
+    compiled_fn: Any,
+    *,
+    mode: str,
+    device: Any | None = None,
+) -> dict[str, int | float | bool | None]:
+    """Check compiled reverse-hour ``memory_analysis()`` against ``bytes_limit - bytes_in_use``.
+
+    Because input arguments are already resident in ``bytes_in_use``, compares
+    ``temp + outputs`` against ``bytes_limit - bytes_in_use`` (printing ``args`` for
+    information). Raises :class:`ReverseMemoryLimitError` before execution if
+    ``temp + outputs > bytes_limit - bytes_in_use``. If the check passes but
+    ``temp > bytes_limit - pool_bytes``, prints a non-fatal fragmentation warning
+    suggesting a higher ``XLA_PYTHON_CLIENT_MEM_FRACTION``.
+    """
+    mem = None
+    try:
+        mem = compiled_fn.memory_analysis()
+    except Exception:
+        mem = None
+
+    if mem is None:
+        print(
+            f"[{mode} reverse memory] memory_analysis() unavailable on backend; skipping pre-run check.",
+            flush=True,
+        )
+        return {
+            "required_bytes": None,
+            "available_bytes": None,
+            "shortfall_bytes": None,
+            "suggested_mem_fraction": None,
+            "fragmentation_warning": False,
+        }
+
+    temp_b = int(getattr(mem, "temp_size_in_bytes", 0) or 0)
+    arg_b = int(getattr(mem, "argument_size_in_bytes", 0) or 0)
+    out_b = int(getattr(mem, "output_size_in_bytes", 0) or 0)
+    # Arguments are already counted in bytes_in_use; new peak demand is temp + outputs.
+    req_b = temp_b + out_b
+
+    dev, stats = _query_device_memory_stats(device)
+    bytes_in_use = int(stats["bytes_in_use"]) if stats["bytes_in_use"] is not None else 0
+    pool_bytes = stats["pool_bytes"]
+    bytes_limit = stats["bytes_limit"]
+    avail_b: int | None = (
+        int(bytes_limit) - bytes_in_use
+        if (bytes_limit is not None and int(bytes_limit) > 0)
+        else None
+    )
+
+    if avail_b is not None:
+        avail_str = (
+            f"{_format_gib(avail_b)} "
+            f"(bytes_limit={_format_gib(bytes_limit)} - bytes_in_use={_format_gib(bytes_in_use)})"
+        )
+    else:
+        plat = str(getattr(dev, "platform", "unknown")) if dev is not None else "unknown"
+        avail_str = f"n/a (bytes_limit unavailable on {plat})"
+
+    print(
+        f"[{mode} reverse memory] required={_format_gib(req_b)} "
+        f"(temp={_format_gib(temp_b)}, outputs={_format_gib(out_b)}; "
+        f"args={_format_gib(arg_b)} already in bytes_in_use) | "
+        f"available={avail_str}",
+        flush=True,
+    )
+
+    if avail_b is not None and req_b > avail_b:
+        assert bytes_limit is not None
+        shortfall_b = req_b - avail_b
+        needed_limit_b = bytes_in_use + temp_b + out_b
+        phys_vram_b = _estimate_physical_vram_bytes(dev)
+        suggested_frac: float | None = None
+        if phys_vram_b is not None and phys_vram_b > 0:
+            raw_frac = float(needed_limit_b) / float(phys_vram_b)
+            cand_frac = math.ceil(raw_frac * 100.0) / 100.0
+            phys_gib = float(phys_vram_b) / (1024.0 ** 3)
+            if cand_frac <= 0.95:
+                suggested_frac = cand_frac
+                frac_hint = (
+                    f"Setting XLA_PYTHON_CLIENT_MEM_FRACTION={suggested_frac:.2f} "
+                    f"(on {phys_gib:.2f} GiB GPU) would fit."
+                )
+            elif raw_frac < 1.0:
+                frac_hint = (
+                    f"Needs XLA_PYTHON_CLIENT_MEM_FRACTION>={cand_frac:.2f} of {phys_gib:.2f} GiB "
+                    "physical VRAM (above the 0.95 practical ceiling); reduce chunk sizes."
+                )
+            else:
+                frac_hint = (
+                    f"No XLA_PYTHON_CLIENT_MEM_FRACTION can fit "
+                    f"({_format_gib(needed_limit_b)} needed > {phys_gib:.2f} GiB physical VRAM); "
+                    "reduce chunk sizes."
+                )
+        else:
+            frac_hint = (
+                "Could not determine physical GPU VRAM to compute XLA_PYTHON_CLIENT_MEM_FRACTION; "
+                "reduce chunk sizes."
+            )
+
+        raise ReverseMemoryLimitError(
+            f"Compiled {mode} reverse hour requires {_format_gib(req_b)} "
+            f"(temp={_format_gib(temp_b)}, outputs={_format_gib(out_b)}; "
+            f"args={_format_gib(arg_b)}) "
+            f"but only {_format_gib(avail_b)} is available "
+            f"(bytes_limit={_format_gib(bytes_limit)} - bytes_in_use={_format_gib(bytes_in_use)}); "
+            f"shortfall={_format_gib(shortfall_b)}. {frac_hint}",
+            required_bytes=req_b,
+            available_bytes=avail_b,
+            shortfall_bytes=shortfall_b,
+            bytes_limit=int(bytes_limit),
+            bytes_in_use=bytes_in_use,
+            temp_bytes=temp_b,
+            argument_bytes=arg_b,
+            output_bytes=out_b,
+            suggested_mem_fraction=suggested_frac,
+        )
+
+    frag_warn = False
+    if (
+        bytes_limit is not None
+        and int(bytes_limit) > 0
+        and pool_bytes is not None
+        and temp_b > int(bytes_limit) - int(pool_bytes)
+    ):
+        frag_warn = True
+        unpooled_b = int(bytes_limit) - int(pool_bytes)
+        frag_needed_b = int(pool_bytes) + temp_b
+        phys_vram_b = _estimate_physical_vram_bytes(dev)
+        if phys_vram_b is not None and phys_vram_b > 0:
+            frag_raw = float(frag_needed_b) / float(phys_vram_b)
+            frag_cand = math.ceil(frag_raw * 100.0) / 100.0
+            phys_gib = float(phys_vram_b) / (1024.0 ** 3)
+            if frag_cand <= 0.95:
+                frag_hint = (
+                    f"Consider setting XLA_PYTHON_CLIENT_MEM_FRACTION={frag_cand:.2f} "
+                    f"(on {phys_gib:.2f} GiB GPU) if it runs out of memory."
+                )
+            else:
+                frag_hint = (
+                    f"Consider raising XLA_PYTHON_CLIENT_MEM_FRACTION (contiguous headroom "
+                    f"would need {frag_cand:.2f} of {phys_gib:.2f} GiB) or reducing chunk sizes "
+                    "if it runs out of memory."
+                )
+        else:
+            frag_hint = (
+                "Consider setting a higher XLA_PYTHON_CLIENT_MEM_FRACTION if it runs out of memory."
+            )
+        print(
+            f"[{mode} reverse memory WARNING] allocator fragmentation risk: "
+            f"temp={_format_gib(temp_b)} > bytes_limit - pool_bytes={_format_gib(unpooled_b)} "
+            f"(bytes_limit={_format_gib(bytes_limit)}, pool_bytes={_format_gib(pool_bytes)}). "
+            f"This check cannot see fragmentation, so execution may still run out of memory. "
+            f"{frag_hint}",
+            flush=True,
+        )
+
+    return {
+        "required_bytes": req_b,
+        "available_bytes": avail_b,
+        "shortfall_bytes": 0 if avail_b is not None else None,
+        "suggested_mem_fraction": None,
+        "fragmentation_warning": frag_warn,
+    }
+
+
 def run_hourly_adjoint(
     hour_step_fn: Callable[..., HourlyStepOutput],
     state0: State3D,
@@ -5905,7 +6174,25 @@ def run_hourly_adjoint(
             state_bar = _zeros_like_tree(state_final)
         loss_accum = val_term
 
+    # Release forward-pass device arrays and executable before the first reverse hour
+    if rev_start_h >= 0:
+        state0 = None  # type: ignore[assignment]
+        state_cur = None  # type: ignore[assignment]
+        out_h = None  # type: ignore[assignment]
+        static_h = None  # type: ignore[assignment]
+        inp_h = None  # type: ignore[assignment]
+        aux_h = None  # type: ignore[assignment]
+        loss_h = None  # type: ignore[assignment]
+        if offload_to_host:
+            state_final = _to_host_tree(state_final)
+        if jit_hour and hasattr(fwd_exec, "clear_cache"):
+            fwd_exec.clear_cache()
+        fwd_exec = None  # type: ignore[assignment]
+        gc.collect()
+        _log_pre_reverse_memory("adjoint")
+
     # 3. Reverse sweep h = rev_start_h .. 0
+    compiled_bwd: Any | None = None
     pending_rev_hours: list[int] = []
     for h in range(rev_start_h, -1, -1):
         if use_disk_fwd:
@@ -5913,6 +6200,7 @@ def run_hourly_adjoint(
             s_h = _load_state3d_npz(fwd_read_dir / f"fwd_state_h{h:04d}.npz", to_device=True)
         else:
             s_h = _from_host_tree(saved_states[h]) if offload_to_host else saved_states[h]
+            saved_states[h] = None
         inp_h = _fetch_hour_item(hour_inputs, h)
         static_h = _fetch_hour_item(hour_static, h) if has_static else None
         aux_h = (
@@ -5920,7 +6208,17 @@ def run_hourly_adjoint(
             if hour_loss_aux is not None
             else jnp.asarray(h, dtype=jnp.int32)
         )
-        state_bar, u_bar_h, lh_val, bwd_diag_h = bwd_exec(s_h, inp_h, static_h, aux_h, state_bar)
+        if jit_hour:
+            if compiled_bwd is None:
+                compiled_bwd = bwd_exec.lower(s_h, inp_h, static_h, aux_h, state_bar).compile()
+                _check_compiled_reverse_memory(compiled_bwd, mode="adjoint")
+            state_bar, u_bar_h, lh_val, bwd_diag_h = compiled_bwd(
+                s_h, inp_h, static_h, aux_h, state_bar
+            )
+        else:
+            state_bar, u_bar_h, lh_val, bwd_diag_h = bwd_exec(
+                s_h, inp_h, static_h, aux_h, state_bar
+            )
         if bwd_diag_h is not None:
             ros3_diag_bwd_hours += 1
             ros3_diag_bwd = _merge_opt_ros3_step_diagnostics(ros3_diag_bwd, bwd_diag_h)
@@ -6460,7 +6758,30 @@ def run_hourly_hvp(
         loss_accum = val_term
         loss_dot_accum = val_term_dot
 
+    # Release forward-pass device arrays and executable before the first reverse hour
+    if rev_start_h >= 0:
+        state0 = None  # type: ignore[assignment]
+        state0_dot = None  # type: ignore[assignment]
+        state_cur = None  # type: ignore[assignment]
+        state_dot_cur = None  # type: ignore[assignment]
+        out_h = None  # type: ignore[assignment]
+        static_h = None  # type: ignore[assignment]
+        inp_h = None  # type: ignore[assignment]
+        inp_dot_h = None  # type: ignore[assignment]
+        aux_h = None  # type: ignore[assignment]
+        loss_h = None  # type: ignore[assignment]
+        loss_dot_h = None  # type: ignore[assignment]
+        if offload_to_host:
+            state_final = _to_host_tree(state_final)
+            state_final_dot = _to_host_tree(state_final_dot)
+        if jit_hour and hasattr(fwd_jvp_exec, "clear_cache"):
+            fwd_jvp_exec.clear_cache()
+        fwd_jvp_exec = None  # type: ignore[assignment]
+        gc.collect()
+        _log_pre_reverse_memory("hvp")
+
     # 3. Reverse HVP sweep h = rev_start_h .. 0
+    compiled_bwd_hvp: Any | None = None
     pending_rev_hours: list[int] = []
     for h in range(rev_start_h, -1, -1):
         if ckpt_path is not None:
@@ -6469,6 +6790,8 @@ def run_hourly_hvp(
         else:
             s_h = _from_host_tree(saved_states[h]) if offload_to_host else saved_states[h]
             s_dot_h = _from_host_tree(saved_state_dots[h]) if offload_to_host else saved_state_dots[h]
+            saved_states[h] = None
+            saved_state_dots[h] = None
         inp_h = _fetch_hour_item(hour_inputs, h)
         inp_dot_h = _fetch_hour_item(hour_input_dots, h)
         static_h = _fetch_hour_item(hour_static, h) if has_static else None
@@ -6477,9 +6800,23 @@ def run_hourly_hvp(
             if hour_loss_aux is not None
             else jnp.asarray(h, dtype=jnp.int32)
         )
-        state_bar, u_bar_h, state_bar_dot, u_hvp_h, lh_val, lh_dot_val, bwd_diag_h = bwd_hvp_exec(
-            s_h, inp_h, static_h, aux_h, state_bar, s_dot_h, inp_dot_h, state_bar_dot
-        )
+        if jit_hour:
+            if compiled_bwd_hvp is None:
+                compiled_bwd_hvp = bwd_hvp_exec.lower(
+                    s_h, inp_h, static_h, aux_h, state_bar, s_dot_h, inp_dot_h, state_bar_dot
+                ).compile()
+                _check_compiled_reverse_memory(compiled_bwd_hvp, mode="hvp")
+            state_bar, u_bar_h, state_bar_dot, u_hvp_h, lh_val, lh_dot_val, bwd_diag_h = (
+                compiled_bwd_hvp(
+                    s_h, inp_h, static_h, aux_h, state_bar, s_dot_h, inp_dot_h, state_bar_dot
+                )
+            )
+        else:
+            state_bar, u_bar_h, state_bar_dot, u_hvp_h, lh_val, lh_dot_val, bwd_diag_h = (
+                bwd_hvp_exec(
+                    s_h, inp_h, static_h, aux_h, state_bar, s_dot_h, inp_dot_h, state_bar_dot
+                )
+            )
         if bwd_diag_h is not None:
             ros3_diag_bwd_hours += 1
             ros3_diag_bwd = _merge_opt_ros3_step_diagnostics(ros3_diag_bwd, bwd_diag_h)

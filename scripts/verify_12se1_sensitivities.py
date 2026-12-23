@@ -421,6 +421,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         cld_chunk_y=args.cld_chunk_y,
         checkpoint_chunks=args.checkpoint_chunks,
         checkpoint_operators=args.checkpoint_operators,
+        n_steps=args.steps_per_hour,
     )
     chem_chunk = chunk_profile.chem_chunk_size
     aero_chunk = chunk_profile.aero_chunk_z

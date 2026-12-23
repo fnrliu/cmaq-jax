@@ -720,6 +720,8 @@ def test_hardware_cudart_device_selection_and_vram_source(
 
     info_cu = detect_hardware(_FakeGpuDevice())
     assert info_cu.vram_source == "cudart"
+    assert info_cu.vram_gb == pytest.approx(76.0)
+    assert info_cu.vram_total_gb == pytest.approx(80.0)
     assert info_cu.vram_free_gb == pytest.approx(60.0)
     assert info_cu.jax_in_use_gb == pytest.approx(4.0)
 
@@ -730,6 +732,8 @@ def test_hardware_cudart_device_selection_and_vram_source(
     )
     info_smi = detect_hardware(_FakeGpuDevice())
     assert info_smi.vram_source == "nvidia-smi"
+    assert info_smi.vram_gb == pytest.approx(76.0)
+    assert info_smi.vram_total_gb == pytest.approx(80.0)
     assert info_smi.vram_free_gb == pytest.approx(50.0)
 
     monkeypatch.setattr(
@@ -738,6 +742,7 @@ def test_hardware_cudart_device_selection_and_vram_source(
     info_stats = detect_hardware(_FakeGpuDevice())
     assert info_stats.vram_source == "memory_stats"
     assert info_stats.vram_gb == pytest.approx(76.0)
+    assert info_stats.vram_total_gb is None
 
 
 def test_gpu_sm_count_detection_and_speed_target() -> None:
@@ -770,7 +775,8 @@ def test_gpu_sm_count_detection_and_speed_target() -> None:
     assert p.checkpoint_chunks is False and p.checkpoint_operators is False
     assert "[speed, 58 SMs]" in format_auto_chunk_summary(p)
 
-    # Reverse modes rematerialize; HVP on a small GPU becomes memory-bound
-    p_hvp = resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="hvp", precision="fp64", hardware=l4)
+    # Reverse modes rematerialize; HVP on a small GPU keeps the 1024 chem floor and warns
+    with pytest.warns(UserWarning, match="minimum chem_chunk_size=1024"):
+        p_hvp = resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="hvp", precision="fp64", hardware=l4)
     assert p_hvp.checkpoint_chunks is True and p_hvp.checkpoint_operators is True
-    assert p_hvp.chem_chunk_basis == "memory" and p_hvp.chem_chunk_size < 1024
+    assert p_hvp.chem_chunk_basis == "memory" and p_hvp.chem_chunk_size == 1024
