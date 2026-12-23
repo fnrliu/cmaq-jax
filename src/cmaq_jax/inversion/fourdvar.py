@@ -160,13 +160,14 @@ def make_hour_step_core(
     return_sanity_diagnostics: bool,
     return_aod_550: bool | None,
     strip_met_fn: Callable[..., Met3D],
+    run_3d_hour_fn: Callable[..., HourlyStepOutput] = run_3d_hour,
 ) -> Callable[[State3D, Met3D, Met3D], HourlyStepOutput]:
     """Build the core single-hour physics step ``(state, met_start, met_end) -> HourlyStepOutput``."""
 
     def _run_hour_core(st: State3D, met_s: Met3D, met_e: Met3D) -> HourlyStepOutput:
         met_s = strip_met_fn(met_s)
         met_e = strip_met_fn(met_e)
-        return run_3d_hour(
+        return run_3d_hour_fn(
             model.rtab,
             model.ktab,
             st,

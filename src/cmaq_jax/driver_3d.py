@@ -54,6 +54,7 @@ import json
 import math
 import os
 import tempfile
+import time
 import warnings
 from dataclasses import dataclass, replace
 from functools import partial
@@ -5678,6 +5679,33 @@ def _cleanup_stale_checkpoint_files(
                 pass
 
 
+def _device_memory_stats_bytes() -> tuple[int | None, int | None]:
+    """Return ``(bytes_in_use, peak_bytes_in_use)`` for the active JAX device, or ``(None, None)``."""
+    try:
+        dev = jax.devices()[0]
+        if dev.platform == "cpu":
+            return None, None
+        stats = dev.memory_stats()
+        if not stats:
+            return None, None
+        cur = stats.get("bytes_in_use")
+        peak = stats.get("peak_bytes_in_use")
+        return (int(cur) if cur is not None else None), (int(peak) if peak is not None else None)
+    except Exception:
+        return None, None
+
+
+def _format_reverse_hour_telemetry(mode: str, hour: int, wall_s: float) -> str:
+    cur_bytes, peak_bytes = _device_memory_stats_bytes()
+    if peak_bytes is not None:
+        mem_str = f" | peak_bytes_in_use={peak_bytes:,} ({peak_bytes / 1.0e9:.2f} GB)"
+        if cur_bytes is not None:
+            mem_str += f" | bytes_in_use={cur_bytes:,} ({cur_bytes / 1.0e9:.2f} GB)"
+    else:
+        mem_str = " | peak_bytes_in_use=N/A (cpu)"
+    return f"[{mode} rev hour {hour:04d}] wall={wall_s:7.2f}s{mem_str}"
+
+
 def _tree_add_float(a: Any, b: Any) -> Any:
     """Elementwise sum over floating leaves of two matching PyTrees (preserves non-float leaves)."""
     if a is None:
@@ -6068,6 +6096,7 @@ def _build_offload_adjoint_execs(
             del st_k, bar_st_eff, bar_aod_dev
             bar_st = bar_st_prev
             u_bar_acc = tree_add_exec(u_bar_acc, u_bar_k)
+            jax.block_until_ready((bar_st, u_bar_acc))
             bwd_step_diags[k] = bwd_diag_k
 
         bar_init_total = tree_add_exec(bar_st, _from_host_tree(bar_init_dir_host))
@@ -6694,6 +6723,7 @@ def _build_offload_hvp_execs(
             bar_st_dot = bar_st_dot_prev
             u_bar_acc = tree_add_exec(u_bar_acc, u_bar_k)
             u_hvp_acc = tree_add_exec(u_hvp_acc, u_hvp_k)
+            jax.block_until_ready((bar_st, bar_st_dot, u_bar_acc, u_hvp_acc))
             bwd_step_diags[k] = bwd_diag_k
 
         bar_init_total = tree_add_exec(bar_st, _from_host_tree(bar_init_dir_host))
@@ -7229,6 +7259,7 @@ def run_hourly_adjoint(
     # 3. Reverse sweep h = rev_start_h .. 0
     pending_rev_hours: list[int] = []
     for h in range(rev_start_h, -1, -1):
+        t_rev_h0 = time.perf_counter()
         if use_disk_fwd:
             assert fwd_read_dir is not None
             s_h = _load_state3d_npz(fwd_read_dir / f"fwd_state_h{h:04d}.npz", to_device=True)
@@ -7242,6 +7273,9 @@ def run_hourly_adjoint(
             else jnp.asarray(h, dtype=jnp.int32)
         )
         state_bar, u_bar_h, lh_val, bwd_diag_h = bwd_exec(s_h, inp_h, static_h, aux_h, state_bar)
+        jax.block_until_ready((state_bar, u_bar_h, lh_val))
+        rev_wall_s = time.perf_counter() - t_rev_h0
+        print(_format_reverse_hour_telemetry("adjoint", h, rev_wall_s), flush=True)
         if bwd_diag_h is not None:
             ros3_diag_bwd_hours += 1
             ros3_diag_bwd = _merge_opt_ros3_step_diagnostics(ros3_diag_bwd, bwd_diag_h)
@@ -7826,6 +7860,7 @@ def run_hourly_hvp(
     # 3. Reverse HVP sweep h = rev_start_h .. 0
     pending_rev_hours: list[int] = []
     for h in range(rev_start_h, -1, -1):
+        t_rev_h0 = time.perf_counter()
         if ckpt_path is not None:
             s_h = _load_state3d_npz(ckpt_path / f"fwd_state_h{h:04d}.npz", to_device=True)
             s_dot_h = _load_state3d_npz(ckpt_path / f"fwd_state_dot_h{h:04d}.npz", to_device=True)
@@ -7843,6 +7878,9 @@ def run_hourly_hvp(
         state_bar, u_bar_h, state_bar_dot, u_hvp_h, lh_val, lh_dot_val, bwd_diag_h = bwd_hvp_exec(
             s_h, inp_h, static_h, aux_h, state_bar, s_dot_h, inp_dot_h, state_bar_dot
         )
+        jax.block_until_ready((state_bar, u_bar_h, state_bar_dot, u_hvp_h, lh_val, lh_dot_val))
+        rev_wall_s = time.perf_counter() - t_rev_h0
+        print(_format_reverse_hour_telemetry("hvp", h, rev_wall_s), flush=True)
         if bwd_diag_h is not None:
             ros3_diag_bwd_hours += 1
             ros3_diag_bwd = _merge_opt_ros3_step_diagnostics(ros3_diag_bwd, bwd_diag_h)

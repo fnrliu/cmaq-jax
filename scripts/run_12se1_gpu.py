@@ -1916,6 +1916,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         ),
         return_aod_550=obs_return_aod_550,
         strip_met_fn=_strip_disabled_met,
+        run_3d_hour_fn=run_3d_hour,
     )
 
     git_sha, git_dirty = _get_git_provenance()
