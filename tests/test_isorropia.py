@@ -2037,3 +2037,273 @@ def test_cmaq_calco7_regression_and_ad() -> None:
     )
     for arr in (*bg1, *bg2):
         assert np.all(np.isfinite(np.asarray(arr)))
+
+
+# ---------------------------------------------------------------------------
+# Optional CMAQ CALCP13 mode (isorropia_p13: exact | cmaq)
+# ---------------------------------------------------------------------------
+from cmaq_jax.isorropia import (  # noqa: E402
+    IsorropiaCompat,
+    _cmaq_p13_prealloc,
+    _p13_cmaq_partition,
+    _resolve_fwd_compat,
+    as_isorropia_compat,
+    isorropia_compat_from_config,
+)
+
+_U = 1.0e-9
+# (Na, SO4, NH4, NO3, Cl, Ca, K, Mg) [mol m^-3], RH, T. T avoids Fortran's 298 <= T < 299 K
+# band, where CALCEQ skips the temperature correction (isocom.f:1035) and JAX does not.
+_P13_CASES: dict[str, tuple[list[float], float, float]] = {
+    "interior": ([2 * _U, 5 * _U, 40 * _U, 40 * _U, 12 * _U, 9 * _U, 1 * _U, 3 * _U], 0.80, 290.0),
+    "lower_limit": ([5 * _U, 5 * _U, 20 * _U, 40 * _U, 4 * _U, 12 * _U, 1 * _U, 4 * _U], 0.75, 290.0),
+    "chi6_zero": ([8 * _U, 5 * _U, 20 * _U, 30 * _U, 3 * _U, 12 * _U, 1 * _U, 3 * _U], 0.75, 290.0),
+    "clfix0_small_cl": ([0.0, 5 * _U, 40 * _U, 40 * _U, 3.0e-10, 9 * _U, 0.0, 3 * _U], 0.80, 290.0),
+    "cl_zero": ([0.0, 5 * _U, 40 * _U, 40 * _U, 0.0, 9 * _U, 0.0, 3 * _U], 0.80, 290.0),
+    "low_rh": ([2 * _U, 5 * _U, 40 * _U, 40 * _U, 12 * _U, 9 * _U, 1 * _U, 3 * _U], 0.35, 290.0),
+    "high_rh": ([2 * _U, 5 * _U, 40 * _U, 40 * _U, 12 * _U, 9 * _U, 1 * _U, 3 * _U], 0.95, 290.0),
+    "na_free": ([0.0, 5 * _U, 40 * _U, 40 * _U, 12 * _U, 9 * _U, 1 * _U, 3 * _U], 0.80, 290.0),
+    "k_rich": ([1 * _U, 5 * _U, 30 * _U, 30 * _U, 8 * _U, 2 * _U, 12 * _U, 1 * _U], 0.80, 290.0),
+}
+_NON_P13_CASES: dict[str, tuple[list[float], float, float]] = {
+    "O7": ([0.5 * _U, 20 * _U, 60 * _U, 30 * _U, 2 * _U, 0.2 * _U, 0.1 * _U, 0.1 * _U], 0.70, 290.0),
+    "M8": ([30 * _U, 8 * _U, 10 * _U, 20 * _U, 25 * _U, 1 * _U, 0.5 * _U, 1 * _U], 0.80, 292.0),
+    "M8_crr2": ([1 * _U, 5 * _U, 30 * _U, 30 * _U, 8 * _U, 4 * _U, 4 * _U, 2 * _U], 0.80, 290.0),
+    "L9": ([0.5 * _U, 30 * _U, 40 * _U, 5 * _U, 1 * _U, 0.2 * _U, 0.1 * _U, 0.1 * _U], 0.60, 288.0),
+    "K4": ([0.1 * _U, 40 * _U, 10 * _U, 2 * _U, 0.5 * _U, 0.0, 0.1 * _U, 0.1 * _U], 0.55, 295.0),
+}
+
+
+def _arrays(cases: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    wi = np.array([c[0] for c in cases.values()], dtype=np.float64)
+    rh = np.array([c[1] for c in cases.values()], dtype=np.float64)
+    temp = np.array([c[2] for c in cases.values()], dtype=np.float64)
+    return wi, rh, temp
+
+
+def _volatile_cl(wi: np.ndarray, res) -> float:
+    """Particle Cl- above Cl_fix (TINY at CALCP13's lower limit)."""
+    return float(res.aerliq[3]) - float(_cmaq_p13_prealloc(jnp.asarray(wi)).cl_fix)
+
+
+def _load_golden_module():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "_iso_golden", REPO_ROOT / "tools" / "parity" / "isorropia_forward_golden.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_p13_compat_switch_defaults() -> None:
+    """``p13`` defaults to exact everywhere; ``True`` and ``cmaq_iso_compat=True`` keep exact P13."""
+    assert IsorropiaCompat().p13 == "exact"
+    assert as_isorropia_compat(True).p13 == "exact"
+    assert as_isorropia_compat(False).p13 == "exact"
+    assert isorropia_compat_from_config().p13 == "exact"
+    assert isorropia_compat_from_config(isorropia_p13="cmaq").p13 == "cmaq"
+    assert isorropia_compat_from_config(isorropia_p13=" CMAQ ").p13 == "cmaq"
+    with pytest.raises(ValueError, match="isorropia_p13"):
+        isorropia_compat_from_config(isorropia_p13="fortran")
+    with pytest.raises(ValueError, match="isorropia_p13"):
+        isorropia_forward(jnp.ones(8) * 1e-9, 0.8, 290.0, p13="bogus")
+    assert _resolve_fwd_compat(True) == (True, True)
+    assert _resolve_fwd_compat(True, "exact", "exact") == (True, False)
+    assert _resolve_fwd_compat(True, None, "cmaq") == (True, True, True)
+
+    wi, rh, t = _P13_CASES["lower_limit"]
+    args = (jnp.asarray(wi), jnp.asarray(rh), jnp.asarray(t))
+    r_true = isorropia_forward(*args, cmaq_iso_compat=True)
+    r_exact = isorropia_forward(*args, cmaq_iso_compat=True, p13="exact")
+    r_cmaq = isorropia_forward(*args, cmaq_iso_compat=True, p13="cmaq")
+    np.testing.assert_array_equal(np.asarray(r_true.aerliq), np.asarray(r_exact.aerliq))
+    # In this lower-limit cell CALCP13 holds far more nitrate in the particle than exact equilibrium.
+    assert float(r_cmaq.aerliq[6]) > 1.3 * float(r_exact.aerliq[6])
+
+
+def test_p13_exact_default_bit_identical_to_golden() -> None:
+    """With ``p13`` exact (default), values and derivatives are bit-identical to e633db5.
+
+    ``tests/data/isorropia_forward_e633db5.npz`` was written by
+    ``tools/parity/isorropia_forward_golden.py`` from commit e633db5 on CPU (float64).
+    """
+    if jax.default_backend() != "cpu":
+        pytest.skip("golden values were written on CPU")
+    gold = np.load(REPO_ROOT / "tests" / "data" / "isorropia_forward_e633db5.npz")
+    mod = _load_golden_module()
+    wi, rh, temp = gold["wi"], gold["rh"], gold["temp"]
+    assert set(gold["names"]) >= {"O7", "M8", "L9", "K4", "P13_interior", "P13_lowerlim"}
+    for kw in ({}, {"p13": "exact"}, {"p13": None, "sulfate_poor": None}):
+        out = mod.compute(wi, rh, temp, **kw)
+        for key, val in out.items():
+            np.testing.assert_array_equal(val, gold[key], err_msg=f"{key} with {kw}")
+
+
+def test_p13_cmaq_leaves_other_cases_bit_identical() -> None:
+    """With ``p13='cmaq'``, non-P13 cells are bit-identical to exact (values and derivatives),
+    including inside a batch that also contains P13 cells."""
+    wi_n, rh_n, t_n = _arrays(_NON_P13_CASES)
+    for w in wi_n:
+        assert not bool(_cmaq_p13_prealloc(jnp.asarray(w)).is_p13)
+    mod = _load_golden_module()
+    out_e = mod.compute(wi_n, rh_n, t_n)
+    out_c = mod.compute(wi_n, rh_n, t_n, p13="cmaq")
+    for key in out_e:
+        np.testing.assert_array_equal(out_c[key], out_e[key], err_msg=key)
+
+    # Mixed batch: non-P13 rows unchanged, P13 rows changed.
+    wi_p, rh_p, t_p = _arrays(_P13_CASES)
+    wi_m = np.concatenate([wi_n, wi_p]); rh_m = np.concatenate([rh_n, rh_p]); t_m = np.concatenate([t_n, t_p])
+    args = (jnp.asarray(wi_m), jnp.asarray(rh_m), jnp.asarray(t_m))
+    r_e = isorropia_forward(*args)
+    r_c = isorropia_forward(*args, p13="cmaq")
+    n = len(wi_n)
+    for f in ("aerliq", "gas", "water", "gama", "ph"):
+        np.testing.assert_array_equal(np.asarray(getattr(r_c, f))[:n], np.asarray(getattr(r_e, f))[:n], err_msg=f)
+
+    def obj(w, mode):
+        r = isorropia_forward(w, jnp.asarray(rh_m), jnp.asarray(t_m), p13=mode)
+        return jnp.sum(1e9 * (r.aerliq[:, 6] + r.aerliq[:, 2] + r.gas[:, 2]))
+
+    g_e = np.asarray(jax.grad(lambda w: obj(w, "exact"))(jnp.asarray(wi_m)))
+    g_c = np.asarray(jax.grad(lambda w: obj(w, "cmaq"))(jnp.asarray(wi_m)))
+    np.testing.assert_array_equal(g_c[:n], g_e[:n])
+    assert not np.array_equal(g_c[n:], g_e[n:])
+
+
+def test_p13_cmaq_fortran_parity(fortran_iso_bin: Path) -> None:
+    """``p13='cmaq'`` matches converged CMAQ v6.0 ``CALCP13`` (tight Fortran tolerances)."""
+    names = list(_P13_CASES)
+    wi, rh, temp = _arrays(_P13_CASES)
+    f_outs = run_fortran_isorropia(
+        fortran_iso_bin,
+        [(w, r, t, 0.0) for w, r, t in zip(wi, rh, temp)],
+        iacalc=0, nsweep=50, maxit=500, eps=1.0e-10, epsact=1.0e-6,
+    )
+    res_b = isorropia_forward(jnp.asarray(wi), jnp.asarray(rh), jnp.asarray(temp), p13="cmaq")
+    res_e = isorropia_forward(jnp.asarray(wi), jnp.asarray(rh), jnp.asarray(temp), p13="exact")
+    n_interior = n_lower = 0
+    for k, name in enumerate(names):
+        fo = f_outs[k]
+        r1 = isorropia_forward(jnp.asarray(wi[k]), jnp.asarray(rh[k]), jnp.asarray(temp[k]), p13="cmaq")
+        assert bool(_cmaq_p13_prealloc(jnp.asarray(wi[k])).is_p13), name
+        assert float(r1.residual_norm) < 1e-10, name
+        # single-cell (lax.cond) path == batched path
+        np.testing.assert_allclose(np.asarray(r1.aerliq), np.asarray(res_b.aerliq[k]), rtol=1e-10, atol=1e-25)
+        for j, label in ((6, "NO3-"), (2, "NH4+"), (3, "Cl-")):
+            np.testing.assert_allclose(float(r1.aerliq[j]), fo.aerliq[j], rtol=1e-3, atol=1e-18, err_msg=f"{name} {label}")
+        np.testing.assert_allclose(np.asarray(r1.gas), fo.gas, rtol=1e-3, atol=1e-16, err_msg=f"{name} gas")
+        np.testing.assert_allclose(float(r1.water), fo.water, rtol=1e-3, err_msg=f"{name} water")
+        vcl = _volatile_cl(wi[k], r1)
+        if vcl < 1e-18:
+            n_lower += 1
+            # At the lower limit exact equilibrium differs from CALCP13 by >5% in particle NO3.
+            assert abs(float(res_e.aerliq[k, 6]) / fo.aerliq[6] - 1.0) > 0.05, name
+        else:
+            n_interior += 1
+    assert n_lower >= 3 and n_interior >= 4, (n_lower, n_interior)
+
+
+def test_p13_cmaq_clip_order_when_chi6_is_zero() -> None:
+    """With ``chi6 = 0`` the upper limit ``chi6 - TINY`` is below ``TINY``: psi6 must be TINY."""
+    wi, rh, temp = _P13_CASES["chi6_zero"]
+    pre = _cmaq_p13_prealloc(jnp.asarray(wi))
+    assert float(pre.chi6) == 0.0 and float(pre.cl_fix) > 0.0
+    # jnp.clip would return the (negative) upper limit here
+    assert float(jnp.clip(1e-9, 1e-20, float(pre.chi6) - 1e-20)) < 0.0
+    for y in (-40.0, -28.0, -20.0):
+        psi4, psi5, psi6, u = _p13_cmaq_partition(
+            jnp.asarray(y), pre, jnp.log(1e-9), jnp.asarray(30.0), jnp.asarray(20.0), jnp.asarray(19.0)
+        )
+        assert float(psi6) == 1e-20
+        assert 0.0 <= float(psi5) <= float(pre.chi5) and np.isfinite(float(psi5))
+        assert 0.0 <= float(psi4) <= float(pre.chi4)
+        # psi4 = s - u, so this identity holds to rounding only
+        np.testing.assert_allclose(float(psi5 + psi6 - psi4), float(u), rtol=1e-10, atol=1e-30)
+    # Full solve: particle Cl equals Cl_fix (no volatile chloride), gas HCl is zero.
+    r = isorropia_forward(jnp.asarray(wi), jnp.asarray(rh), jnp.asarray(temp), p13="cmaq")
+    assert _volatile_cl(np.asarray(wi), r) == pytest.approx(1e-20, abs=1e-22)
+    assert float(r.gas[2]) == 0.0
+
+
+def test_p13_cmaq_floor_inside_path_only() -> None:
+    """NH4 and Cl floors (1e-10, ISRP4F) apply in the P13 CMAQ path but not to the regime test."""
+    pre = _cmaq_p13_prealloc(jnp.asarray(_P13_CASES["cl_zero"][0]))
+    assert bool(pre.is_p13)
+    assert float(pre.chi6 + pre.cl_fix) == 1e-10
+    w0 = [0.0, 5 * _U, 0.0, 40 * _U, 0.0, 12 * _U, 0.0, 0.0]  # NH4 = Cl = 0
+    pre0 = _cmaq_p13_prealloc(jnp.asarray(w0))
+    assert bool(pre0.is_p13) and float(pre0.chi4) == 1e-10
+    # Exact mode and non-P13 cells see no floor: exact gas NH3 + particle NH4 stays 0.
+    r_e = isorropia_forward(jnp.asarray(w0), jnp.asarray(0.8), jnp.asarray(290.0), p13="exact")
+    assert float(r_e.gas[0]) + float(r_e.aerliq[2]) == 0.0
+    r_c = isorropia_forward(jnp.asarray(w0), jnp.asarray(0.8), jnp.asarray(290.0), p13="cmaq")
+    np.testing.assert_allclose(float(r_c.gas[0]) + float(r_c.aerliq[2]), 1e-10, rtol=1e-12)
+
+
+def _p13_ad_objective(theta, mode="cmaq"):
+    r = isorropia_forward(theta[:8], theta[8], theta[9], p13=mode)
+    return (
+        1.0e9 * (r.aerliq[6] + 2.0 * r.aerliq[2] + 3.0 * r.aerliq[3] + r.gas[0] + r.gas[1] + r.water)
+        + 0.1 * r.ph
+    )
+
+
+@pytest.mark.parametrize("name", ["interior", "lower_limit"])
+def test_p13_cmaq_ad_matches_central_differences(name: str) -> None:
+    """JVP, VJP and HVP vs central differences in an interior-root and a lower-limit cell.
+
+    Directions and steps keep every perturbed point on the same side of the psi6 limit,
+    where the derivative is continuous. RH is moved off the 0.01 grid of the ZSR PCHIP
+    tables: at a knot the second derivative jumps (in exact mode too), so central
+    differences average two one-sided values.
+    """
+    wi, rh, temp = _P13_CASES[name]
+    rh = rh + 0.0037
+    theta = jnp.asarray(list(wi) + [rh, temp], dtype=jnp.float64)
+    r0 = isorropia_forward(theta[:8], theta[8], theta[9], p13="cmaq")
+    vcl0 = _volatile_cl(np.asarray(wi), r0)
+    assert (vcl0 > 1e-11) if name == "interior" else (vcl0 < 1e-18)
+
+    f = jax.jit(_p13_ad_objective)
+    g = jax.jit(jax.grad(_p13_ad_objective))
+    rng = np.random.default_rng(13)
+    scale = np.concatenate([np.maximum(np.asarray(wi), 1e-9), [0.01, 1.0]])
+    for _ in range(3):
+        v = jnp.asarray(rng.uniform(-1, 1, 10) * scale)
+        eps = 1e-4
+        for s in (-1.0, 1.0):  # same side of the limit at both ends
+            r_s = isorropia_forward(*(lambda th: (th[:8], th[8], th[9]))(theta + s * eps * v), p13="cmaq")
+            assert (_volatile_cl(np.asarray(theta + s * eps * v)[:8], r_s) > 1e-11) == (name == "interior")
+        fd = (float(f(theta + eps * v)) - float(f(theta - eps * v))) / (2 * eps)
+        _, jvp = jax.jvp(_p13_ad_objective, (theta,), (v,))
+        vjp = float(jnp.dot(g(theta), v))
+        np.testing.assert_allclose(float(jvp), fd, rtol=2e-5, atol=1e-9)
+        np.testing.assert_allclose(vjp, fd, rtol=2e-5, atol=1e-9)
+        fd_g = (np.asarray(g(theta + eps * v)) - np.asarray(g(theta - eps * v))) / (2 * eps)
+        _, hvp = jax.jvp(g, (theta,), (v,))
+        np.testing.assert_allclose(np.asarray(hvp) * scale, fd_g * scale, rtol=2e-3, atol=1e-6 * np.max(np.abs(fd_g * scale)))
+
+
+def test_p13_cmaq_derivatives_finite_with_zero_components() -> None:
+    """No NaN or Inf in values, gradients or HVPs with zero Na, Cl, Ca, K or Mg (P13 cells)."""
+    cells = [
+        [0.0, 5 * _U, 40 * _U, 40 * _U, 12 * _U, 9 * _U, 1 * _U, 3 * _U],   # Na = 0
+        [2 * _U, 5 * _U, 40 * _U, 40 * _U, 0.0, 9 * _U, 1 * _U, 3 * _U],   # Cl = 0
+        [2 * _U, 5 * _U, 40 * _U, 40 * _U, 6 * _U, 0.0, 8 * _U, 4 * _U],   # Ca = 0
+        [2 * _U, 5 * _U, 40 * _U, 40 * _U, 6 * _U, 9 * _U, 0.0, 3 * _U],   # K = 0
+        [2 * _U, 5 * _U, 40 * _U, 40 * _U, 6 * _U, 12 * _U, 1 * _U, 0.0],  # Mg = 0
+        [0.0, 5 * _U, 0.0, 40 * _U, 0.0, 12 * _U, 0.0, 0.0],               # Na = NH4 = Cl = K = Mg = 0
+    ]
+    g = jax.jit(jax.grad(_p13_ad_objective))
+    for w in cells:
+        assert bool(_cmaq_p13_prealloc(jnp.asarray(w)).is_p13), w
+        theta = jnp.asarray(w + [0.8, 290.0], dtype=jnp.float64)
+        r = isorropia_forward(theta[:8], theta[8], theta[9], p13="cmaq")
+        for leaf in jax.tree_util.tree_leaves(r):
+            assert np.all(np.isfinite(np.asarray(leaf))), w
+        gr = np.asarray(g(theta))
+        _, hv = jax.jvp(g, (theta,), (jnp.ones_like(theta) * jnp.asarray([1e-9] * 8 + [0.01, 1.0]),))
+        assert np.all(np.isfinite(gr)) and np.all(np.isfinite(np.asarray(hv))), w

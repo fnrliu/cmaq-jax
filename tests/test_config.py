@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 
 import pytest
+import yaml
 
 from cmaq_jax.config import (
     load_config_file,
@@ -811,6 +812,54 @@ def test_isorropia_sulfate_poor_yaml_config(tmp_path: Path):
             mod.build_arg_parser(), [str(root / cfg_rel)], section=section, required_fields=("bundle_dir", "output_dir")
         )
         assert a.isorropia_sulfate_poor == "cmaq"
+
+
+
+def test_isorropia_p13_yaml_config(tmp_path: Path):
+    """`isorropia_p13` defaults to 'exact', accepts 'cmaq', rejects invalid values; shipped configs stay exact."""
+    run_mod = _load_script_module("scripts/run_12se1_gpu.py", "_test_run_iso_p13")
+    ver_mod = _load_script_module("scripts/verify_12se1_sensitivities.py", "_test_ver_iso_p13")
+    hvp_mod = _load_script_module("scripts/verify_hvp_bruteforce_sweep.py", "_test_hvp_iso_p13")
+    mods = ((run_mod, "run"), (ver_mod, "verify"), (hvp_mod, "run"))
+
+    cfg_min = tmp_path / "min.yaml"
+    cfg_min.write_text("bundle_dir: ./b\noutput_dir: ./o\n", encoding="utf-8")
+    cfg_cmaq = tmp_path / "cmaq.yaml"
+    cfg_cmaq.write_text("bundle_dir: ./b\noutput_dir: ./o\nadvanced:\n  isorropia_p13: cmaq\n", encoding="utf-8")
+    for mod, section in mods:
+        a = parse_yaml_only_config(
+            mod.build_arg_parser(), [str(cfg_min)], section=section, required_fields=("bundle_dir", "output_dir")
+        )
+        assert a.isorropia_p13 == "exact"
+        a = parse_yaml_only_config(
+            mod.build_arg_parser(), [str(cfg_cmaq)], section=section, required_fields=("bundle_dir", "output_dir")
+        )
+        assert a.isorropia_p13 == "cmaq"
+
+    cfg_bad = tmp_path / "bad.yaml"
+    cfg_bad.write_text("bundle_dir: ./b\noutput_dir: ./o\nadvanced:\n  isorropia_p13: fortran\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="isorropia_p13"):
+        parse_yaml_only_config(
+            run_mod.build_arg_parser(), [str(cfg_bad)], section="run", required_fields=("bundle_dir", "output_dir")
+        )
+
+    # Every shipped run/verify config parses with isorropia_p13 == 'exact'
+    root = Path(__file__).resolve().parents[1]
+    checked = 0
+    for cfg in sorted([*root.glob("configs/*.yaml"), *root.glob("runs/**/*.yaml")]):
+        raw = yaml.safe_load(cfg.read_text(encoding="utf-8")) or {}
+        for section, mod in (("run", run_mod), ("verify", ver_mod)):
+            if not isinstance(raw, dict) or section not in raw:
+                continue
+            try:
+                a = parse_yaml_only_config(
+                    mod.build_arg_parser(), [str(cfg)], section=section, required_fields=("bundle_dir", "output_dir")
+                )
+            except (ValueError, SystemExit):
+                continue  # templates with unresolved placeholders or other runners' sections
+            assert a.isorropia_p13 == "exact", (cfg, section)
+            checked += 1
+    assert checked >= 6, checked
 
 
 def test_aero_icbc_check_yaml_config(tmp_path: Path):
