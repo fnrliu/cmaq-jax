@@ -800,3 +800,161 @@ def test_4dvar_bundled_configs_and_ebi_rejection(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="ros3"):
         mod.main([str(bad_ebi)])
+
+
+def test_4dvar_3iter_compiles_each_kernel_once_with_and_without_offload_steps(
+    twin_setup, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 3-iteration small 4D-Var compiles every kernel strictly once, with and without offload_steps."""
+    import cmaq_jax.driver_3d as d3
+
+    layout = twin_setup["layout"]
+    grid = twin_setup["grid"]
+    active_mask = twin_setup["active_mask"]
+    obs_batches, obs_metas = twin_setup["make_obs_dataset"](noisy=True, seed=2026)
+
+    prior_errs = {"NOX_LOW": 0.5, "NOX_LIGHTNING": 1.0}
+    bg = build_background_transform(
+        n_blocks=layout.n_blocks,
+        group_names=layout.group_spec.group_names,
+        spatial=True,
+        ny=layout.ny,
+        nx=layout.nx,
+        prior_rel_error=prior_errs,
+        correlation="gaussian",
+        length_scale_km=24.0,
+        dx_m=float(grid.dx1),
+        dy_m=float(grid.dx2),
+        active_mask=active_mask,
+    )
+
+    # Assimilate TROPOMI NO2 only (same shape across all hours)
+    batches_run = [
+        (dataclasses.replace(b_sfc, evaluate_only=True), b_sat) for b_sfc, b_sat in obs_batches
+    ]
+
+    orig_jit = jax.jit
+
+    def _run_counted(offload_steps: bool):
+        trace_counts: dict[str, int] = {}
+        explicit_compiles: dict[str, int] = {}
+        compiled_execs: dict[str, int] = {}
+        clear_cache_calls: list[str] = []
+        created_keys: list[str] = []
+
+        def _counting_jit(fn, *jit_args, **jit_kwargs):
+            base_name = getattr(fn, "__name__", repr(fn))
+            idx = sum(1 for k in created_keys if k == base_name or k.startswith(f"{base_name}#"))
+            key = base_name if idx == 0 else f"{base_name}#{idx}"
+            created_keys.append(key)
+            trace_counts[key] = 0
+
+            def _traced(*a, **kw):
+                trace_counts[key] += 1
+                return fn(*a, **kw)
+
+            _traced.__name__ = base_name
+            jitted = orig_jit(_traced, *jit_args, **jit_kwargs)
+
+            class _CountingCompiled:
+                def __init__(self, compiled):
+                    self._compiled = compiled
+
+                def memory_analysis(self):
+                    return self._compiled.memory_analysis()
+
+                def __call__(self, *a, **kw):
+                    compiled_execs[key] = compiled_execs.get(key, 0) + 1
+                    return self._compiled(*a, **kw)
+
+            class _CountingLower:
+                def __init__(self, lowered):
+                    self._lowered = lowered
+
+                def compile(self):
+                    explicit_compiles[key] = explicit_compiles.get(key, 0) + 1
+                    return _CountingCompiled(self._lowered.compile())
+
+            class _CountingJit:
+                def __call__(self, *a, **kw):
+                    return jitted(*a, **kw)
+
+                def lower(self, *a, **kw):
+                    return _CountingLower(jitted.lower(*a, **kw))
+
+                def clear_cache(self):
+                    clear_cache_calls.append(key)
+                    return jitted.clear_cache()
+
+            return _CountingJit()
+
+        monkeypatch.setattr(d3.jax, "jit", _counting_jit)
+        try:
+            cfg = InversionConfig(
+                inversion_dir=tmp_path / f"inv_3iter_offload_{int(offload_steps)}",
+                controls={"NOX_LOW": ("NO", "NO2", "HONO"), "NOX_LIGHTNING": ("NO",)},
+                control_z_ranges_km={"NOX_LOW": (None, 4.0), "NOX_LIGHTNING": (4.0, None)},
+                control_prior_rel_errors=prior_errs,
+                spatial=True,
+                time_blocks="window",
+                correlation="gaussian",
+                length_scale_km=24.0,
+                zero_emission_cells="fix",
+                zero_emission_rel_threshold=1.0e-6,
+                max_iter=3,
+                gtol_rel=1.0e-12,
+                ftol_rel=1.0e-12,
+                lbfgs_memory=8,
+                resume=False,
+                allow_ros3_unfinished=False,
+                plots=False,
+            )
+            res = run_4dvar(
+                hour_step_fn=twin_setup["hour_step"],
+                state0=twin_setup["state0"],
+                n_hours=twin_setup["n_hours"],
+                hour_static=twin_setup["mets"],
+                hour_obs_batches=batches_run,
+                hour_obs_metas=obs_metas,
+                layout=layout,
+                background=bg,
+                config=cfg,
+                verbose=False,
+                offload_steps=offload_steps,
+            )
+        finally:
+            monkeypatch.undo()
+
+        return res, trace_counts, explicit_compiles, compiled_execs, clear_cache_calls
+
+    res_std, tr_std, cmp_std, ex_std, clr_std = _run_counted(offload_steps=False)
+    assert res_std.n_iterations == 3
+    assert res_std.n_evaluations >= 4
+    assert clr_std == [], f"Expected no clear_cache() with kernel_cache, got {clr_std}"
+    assert {"_fwd_hour", "_bwd_hour"}.issubset(tr_std.keys())
+    assert all(cnt == 1 for cnt in tr_std.values()), (
+        f"Every kernel must compile exactly once, got {tr_std}"
+    )
+    assert cmp_std == {"_bwd_hour": 1}
+    assert ex_std["_bwd_hour"] == res_std.n_evaluations * twin_setup["n_hours"]
+
+    res_off, tr_off, cmp_off, ex_off, clr_off = _run_counted(offload_steps=True)
+    assert res_off.n_iterations == 3
+    assert res_off.n_evaluations >= 4
+    assert clr_off == [], f"Expected no clear_cache() with kernel_cache, got {clr_off}"
+    assert tr_off, "Expected offload kernels to be jitted"
+    assert all(cnt == 1 for cnt in tr_off.values()), (
+        f"Every offload kernel must compile exactly once, got {tr_off}"
+    )
+    assert cmp_off == {"_bwd_step": 1}
+    assert ex_off["_bwd_step"] == res_off.n_evaluations * twin_setup["n_hours"] * 2
+
+    # Both modes should match to tight precision across all 3 iterations
+    assert res_off.n_evaluations == res_std.n_evaluations
+    np.testing.assert_allclose(
+        res_off.iterations[-1]["J"], res_std.iterations[-1]["J"], rtol=1.0e-10, atol=1.0e-10
+    )
+    np.testing.assert_allclose(
+        res_off.posterior_scale, res_std.posterior_scale, rtol=1.0e-9, atol=1.0e-9
+    )
+

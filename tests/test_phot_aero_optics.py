@@ -578,3 +578,92 @@ def test_fortran_harness_parity(aero_and_phot_tables, tmp_path: Path):
     ):
         rel = np.abs(jv - fv) / np.maximum(np.abs(fv), 1.0e-30)
         assert float(rel.max()) < 1.0e-6
+
+
+def test_aero_optics_3d_chunked_y_parity_primal_grad_hvp(aero_and_phot_tables):
+    """y-chunked + checkpointed `compute_aero_optics_3d` matches unchunked primal, grad, and HVP to roundoff."""
+    _, aero_table, _, _, optics_table = aero_and_phot_tables
+    samples = list(_sample_cells(aero_table).values())
+    nz, ny, nx = 4, 5, 3
+
+    # Spatially distinct (z, y, x) aerosol field across all 4 regimes so edge-padding/slicing bugs are caught
+    mass_np = np.zeros((nz, ny, nx, aero_table.n_aerospc, 3), dtype=np.float64)
+    num_np = np.zeros((nz, ny, nx, 3), dtype=np.float64)
+    srf_np = np.zeros((nz, ny, nx, 3), dtype=np.float64)
+    for k in range(nz):
+        for j in range(ny):
+            for i in range(nx):
+                cell = samples[(k + 2 * j + 3 * i) % len(samples)]
+                fac = 0.75 + 0.08 * k + 0.05 * j + 0.07 * i
+                mass_np[k, j, i] = np.asarray(cell.mass) * fac
+                num_np[k, j, i] = np.asarray(cell.num) * fac
+                srf_np[k, j, i] = np.asarray(cell.srf) * fac
+
+    zf_1d = np.array([60.0, 220.0, 700.0, 1800.0], dtype=np.float64)
+    zf0 = jnp.asarray(
+        zf_1d[:, None, None] * (1.0 + 0.02 * np.arange(ny)[None, :, None] + 0.01 * np.arange(nx)[None, None, :]),
+        dtype=jnp.float64,
+    )
+    mass0 = jnp.asarray(mass_np, dtype=jnp.float64)
+    num0 = jnp.asarray(num_np, dtype=jnp.float64)
+    srf0 = jnp.asarray(srf_np, dtype=jnp.float64)
+
+    wl_w = jnp.linspace(1.0, 2.0, optics_table.n_wl, dtype=jnp.float64)
+
+    def _run_outputs(m, n, s, zf, *, chunk_y, checkpoint_chunks):
+        st = AeroState(mass=m, num=n, srf=s)
+        return compute_aero_optics_3d(
+            aero_table,
+            optics_table,
+            st,
+            zf,
+            chunk_y=chunk_y,
+            checkpoint_chunks=checkpoint_chunks,
+        )
+
+    def _loss(m, n, s, zf, *, chunk_y, checkpoint_chunks):
+        out = _run_outputs(m, n, s, zf, chunk_y=chunk_y, checkpoint_chunks=checkpoint_chunks)
+        return (
+            jnp.sum(out.tau_aero * wl_w)
+            + 0.3 * jnp.sum(out.ssa_aero)
+            + 0.2 * jnp.sum(out.g_aero)
+            + 0.5 * jnp.sum(out.ext_550)
+            + 1.5 * jnp.sum(out.aod_550)
+        )
+
+    args0 = (mass0, num0, srf0, zf0)
+    rng = np.random.default_rng(2026)
+    tang0 = tuple(
+        jnp.asarray(np.asarray(a) * rng.uniform(-0.05, 0.05, size=a.shape), dtype=jnp.float64)
+        for a in args0
+    )
+
+    ref_out = jax.jit(lambda m, n, s, z: _run_outputs(m, n, s, z, chunk_y=None, checkpoint_chunks=False))(*args0)
+    ref_fn = lambda x: _loss(*x, chunk_y=None, checkpoint_chunks=False)
+    ref_grad = jax.jit(jax.grad(ref_fn))(args0)
+    ref_hvp = jax.jit(lambda x, v: jax.jvp(jax.grad(ref_fn), (x,), (v,))[1])(args0, tang0)
+
+    # Exact divisor (1), non-divisor edge-padded (2, 3), and unchunked checkpointed (None)
+    for cy in (1, 2, 3, None):
+        chk_out = jax.jit(lambda m, n, s, z, _cy=cy: _run_outputs(m, n, s, z, chunk_y=_cy, checkpoint_chunks=True))(*args0)
+        for field in ("tau_aero", "ssa_aero", "g_aero", "ext_550", "aod_550"):
+            np.testing.assert_allclose(
+                np.asarray(getattr(chk_out, field)),
+                np.asarray(getattr(ref_out, field)),
+                rtol=1.0e-13,
+                atol=1.0e-15,
+            )
+
+        chk_fn = lambda x, _cy=cy: _loss(*x, chunk_y=_cy, checkpoint_chunks=True)
+        chk_grad = jax.jit(jax.grad(chk_fn))(args0)
+        chk_hvp = jax.jit(lambda x, v, _fn=chk_fn: jax.jvp(jax.grad(_fn), (x,), (v,))[1])(args0, tang0)
+
+        for g_c, g_r in zip(chk_grad, ref_grad):
+            assert bool(jnp.all(jnp.isfinite(g_c)))
+            np.testing.assert_allclose(np.asarray(g_c), np.asarray(g_r), rtol=1.0e-12, atol=1.0e-13)
+        for h_c, h_r in zip(chk_hvp, ref_hvp):
+            assert bool(jnp.all(jnp.isfinite(h_c)))
+            np.testing.assert_allclose(np.asarray(h_c), np.asarray(h_r), rtol=1.0e-12, atol=1.0e-13)
+
+    with pytest.raises(ValueError, match="chunk_y must be a positive integer"):
+        compute_aero_optics_3d(aero_table, optics_table, AeroState(mass=mass0, num=num0, srf=srf0), zf0, chunk_y=0)

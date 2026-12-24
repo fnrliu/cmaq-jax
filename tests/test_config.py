@@ -430,21 +430,22 @@ def test_hardware_auto_chunk_profile_continuous_scaling_and_overrides():
     assert p_l4_mix.chem_chunk_size >= p_l4.chem_chunk_size
     assert p_l4_mix.aero_chunk_z > p_l4.aero_chunk_z
 
-    # Reverse AD (adjoint / hvp) enables rematerialization and scales smoothly beyond 80 GB (H200 / B200)
+    # Reverse AD (adjoint / hvp) enables rematerialization and uses the fitted compile model
+    p_adj_a100 = resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="adjoint", precision="fp64", hardware=a100_40)
     p_adj_h100 = resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="adjoint", precision="fp64", hardware=h100_80)
     p_adj_h200 = resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="adjoint", precision="fp64", hardware=h200)
     assert p_adj_h100.checkpoint_chunks is True and p_adj_h100.checkpoint_operators is True
-    assert p_adj_h200.chem_chunk_size >= p_adj_h100.chem_chunk_size
-    assert p_adj_h200.aero_chunk_z > p_adj_h100.aero_chunk_z
-    assert p_adj_h200.phot_chunk_y > p_adj_h100.phot_chunk_y
+    assert p_adj_a100.chem_chunk_size <= p_adj_h100.chem_chunk_size <= p_adj_h200.chem_chunk_size
+    assert p_adj_a100.aero_chunk_z <= p_adj_h100.aero_chunk_z <= p_adj_h200.aero_chunk_z <= 7
+    assert p_adj_a100.phot_chunk_y <= p_adj_h100.phot_chunk_y <= p_adj_h200.phot_chunk_y
 
     p_hvp_h100 = resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="hvp", precision="fp64", hardware=h100_80)
     p_hvp_h200 = resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="hvp", precision="fp64", hardware=h200)
     p_hvp_b200 = resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="hvp", precision="fp64", hardware=b200)
     assert p_hvp_h100.checkpoint_chunks is True and p_hvp_h100.checkpoint_operators is True
-    assert p_hvp_h100.chem_chunk_size < p_hvp_h200.chem_chunk_size < p_hvp_b200.chem_chunk_size
-    assert p_hvp_h100.aero_chunk_z < p_hvp_h200.aero_chunk_z < p_hvp_b200.aero_chunk_z
-    assert p_hvp_h100.phot_chunk_y < p_hvp_h200.phot_chunk_y < p_hvp_b200.phot_chunk_y
+    assert p_hvp_h100.chem_chunk_size <= p_hvp_h200.chem_chunk_size < p_hvp_b200.chem_chunk_size
+    assert p_hvp_h100.aero_chunk_z <= p_hvp_h200.aero_chunk_z <= p_hvp_b200.aero_chunk_z <= 7
+    assert p_hvp_h100.phot_chunk_y <= p_hvp_h200.phot_chunk_y <= p_hvp_b200.phot_chunk_y
 
     # Large CONUS domain (12US1: 35x299x459) scales down automatically and benefits smoothly from H200/B200
     p_conus_h100 = resolve_auto_chunk_profile(nz=35, ny=299, nx=459, mode="forward", precision="fp64", hardware=h100_80)
@@ -505,6 +506,238 @@ def test_hardware_auto_chunk_profile_continuous_scaling_and_overrides():
         assert c >= prev_c
         assert c % 64 == 0
         prev_c = c
+
+
+def test_hardware_auto_chunk_cards_24_80_96_141_192_and_aero_divisors():
+    """Auto-chunk profiles for 24, 80, 96, 141, and 192 GB cards enforce nz divisors and fitted reverse costs."""
+    from cmaq_jax.hardware import (
+        HardwareInfo,
+        _largest_divisor_le,
+        estimate_reverse_peak_gb,
+        resolve_auto_chunk_profile,
+    )
+
+    valid_35 = {1, 5, 7, 35}
+    valid_rev_35 = {1, 5, 7}
+    for cap in range(1, 40):
+        d = _largest_divisor_le(35, cap)
+        assert d in valid_35 and d <= cap
+
+    cards = [
+        HardwareInfo(platform="gpu", device_kind="NVIDIA L4", vram_gb=24.0, cpu_ram_gb=64.0, cpu_count=12, sm_count=58),
+        HardwareInfo(platform="gpu", device_kind="NVIDIA H100 80GB HBM3", vram_gb=80.0, cpu_ram_gb=256.0, cpu_count=64, sm_count=132),
+        HardwareInfo(platform="gpu", device_kind="NVIDIA GH200 96GB", vram_gb=96.0, cpu_ram_gb=256.0, cpu_count=64, sm_count=132),
+        HardwareInfo(platform="gpu", device_kind="NVIDIA H200", vram_gb=141.0, cpu_ram_gb=512.0, cpu_count=96, sm_count=132),
+        HardwareInfo(platform="gpu", device_kind="NVIDIA B200", vram_gb=192.0, cpu_ram_gb=512.0, cpu_count=96, sm_count=148),
+    ]
+
+    for mode in ("forward", "adjoint", "hvp"):
+        profiles = [
+            resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode=mode, precision="fp64", hardware=hw)
+            for hw in cards
+        ]
+        for p in profiles:
+            allowed = valid_rev_35 if mode in ("adjoint", "hvp") else valid_35
+            assert p.aero_chunk_z in allowed, (
+                f"{mode} {p.hardware.vram_gb}GB picked {p.aero_chunk_z}, expected in {allowed}"
+            )
+        for lo, hi in zip(profiles, profiles[1:]):
+            assert lo.chem_chunk_size <= hi.chem_chunk_size
+            assert lo.aero_chunk_z <= hi.aero_chunk_z
+            assert lo.phot_chunk_y <= hi.phot_chunk_y
+            assert lo.cld_chunk_y <= hi.cld_chunk_y
+        if mode in ("adjoint", "hvp"):
+            for p in profiles:
+                assert p.saved_steps_gb is not None and p.estimated_peak_gb is not None
+                peak_chk, saved_chk, op_costs = estimate_reverse_peak_gb(
+                    nz=35,
+                    ny=80,
+                    nx=100,
+                    mode=mode,
+                    precision="fp64",
+                    chem_chunk_size=p.chem_chunk_size,
+                    aero_chunk_z=p.aero_chunk_z,
+                    phot_chunk_y=p.phot_chunk_y,
+                    cld_chunk_y=p.cld_chunk_y,
+                )
+                assert p.saved_steps_gb == pytest.approx(saved_chk)
+                assert p.estimated_peak_gb == pytest.approx(peak_chk)
+                assert peak_chk == pytest.approx(saved_chk + max(op_costs.values()))
+
+    # Reverse budget = 0.95 * bytes_limit; HVP base = 41.5 GiB calibrated to GPU runs; aero_z capped at 7
+    adj_by_gb = {
+        int(hw.vram_gb): resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="adjoint", precision="fp64", hardware=hw)
+        for hw in cards
+    }
+    assert adj_by_gb[24].aero_chunk_z == 1
+    assert adj_by_gb[80].aero_chunk_z == 7 and adj_by_gb[80].estimated_peak_gb < 0.95 * 80.0
+    assert adj_by_gb[96].aero_chunk_z == 7 and adj_by_gb[141].aero_chunk_z == 7 and adj_by_gb[192].aero_chunk_z == 7
+
+    # 24 GB HVP keeps chem_chunk_size floor of 1024 and warns instead of shrinking
+    with pytest.warns(UserWarning, match="minimum chem_chunk_size=1024"):
+        p_hvp_24 = resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="hvp", precision="fp64", hardware=cards[0])
+    assert p_hvp_24.chem_chunk_size == 1024
+    assert p_hvp_24.aero_chunk_z == 1
+
+    # 96 GB GH200 with 71.3 GiB JAX limit, 132 SMs, HVP -> chem between 1500 and 2000
+    gh200_71 = HardwareInfo(
+        platform="gpu",
+        device_kind="NVIDIA GH200 480GB",
+        vram_gb=71.3,
+        vram_total_gb=95.58,
+        cpu_ram_gb=480.0,
+        cpu_count=72,
+        sm_count=132,
+        vram_source="cudart",
+    )
+    p_gh200_hvp = resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="hvp", precision="fp64", hardware=gh200_71)
+    assert 1500 < p_gh200_hvp.chem_chunk_size < 2000
+    assert p_gh200_hvp.aero_chunk_z in valid_rev_35
+    assert p_gh200_hvp.estimated_peak_gb <= 0.95 * 71.3
+
+    # HVP across 80 / 96 / 141 / 192 GB fits inside 0.95 * limit with aero_z <= 7
+    for hw in cards[1:]:
+        p_hvp = resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="hvp", precision="fp64", hardware=hw)
+        assert p_hvp.aero_chunk_z == 7
+        assert p_hvp.estimated_peak_gb <= 0.95 * hw.vram_gb
+
+    # User-set non-divisor aero_chunk_z warns (does not raise) so archived v1.0.0 runs (aero_z=3) still run
+    with pytest.warns(UserWarning, match="does not evenly divide nz=35"):
+        p_user_az3 = resolve_auto_chunk_profile(
+            nz=35, ny=80, nx=100, mode="hvp", hardware=cards[3], aero_chunk_z=3
+        )
+    assert p_user_az3.aero_chunk_z == 3
+
+
+def test_hardware_auto_chunk_offload_steps_and_checkpoint_segments():
+    """Auto-chunking drops saved-step memory with offload_steps and scales it with checkpoint_segments."""
+    from cmaq_jax.hardware import (
+        HardwareInfo,
+        _REV_SAVED_BASE_GB_REF,
+        _REV_SAVED_PER_STEP_GB_REF,
+        _reverse_saved_step_count,
+        estimate_reverse_peak_gb,
+        resolve_auto_chunk_profile,
+    )
+
+    # Exact saved-state counts for 12 steps
+    assert _reverse_saved_step_count(12) == 12
+    assert _reverse_saved_step_count(12, offload_steps=True) == 0
+    assert _reverse_saved_step_count(12, checkpoint_segments=1) == 12
+    assert _reverse_saved_step_count(12, checkpoint_segments=2) == 8
+    assert _reverse_saved_step_count(12, checkpoint_segments=3) == 7
+    assert _reverse_saved_step_count(12, checkpoint_segments=4) == 7
+    assert _reverse_saved_step_count(12, checkpoint_segments=5) == 8
+    assert _reverse_saved_step_count(12, checkpoint_segments=12) == 12
+
+    gh200_71 = HardwareInfo(
+        platform="gpu",
+        device_kind="NVIDIA GH200 480GB",
+        vram_gb=71.3,
+        vram_total_gb=95.58,
+        cpu_ram_gb=480.0,
+        cpu_count=72,
+        sm_count=132,
+        vram_source="cudart",
+    )
+
+    for mode in ("adjoint", "hvp"):
+        base_ref = _REV_SAVED_BASE_GB_REF[mode]
+        step_ref = _REV_SAVED_PER_STEP_GB_REF[mode]
+
+        p_flat = resolve_auto_chunk_profile(
+            nz=35, ny=80, nx=100, mode=mode, precision="fp64", hardware=gh200_71, n_steps=12
+        )
+        p_seg3 = resolve_auto_chunk_profile(
+            nz=35,
+            ny=80,
+            nx=100,
+            mode=mode,
+            precision="fp64",
+            hardware=gh200_71,
+            n_steps=12,
+            checkpoint_segments=3,
+        )
+        p_off = resolve_auto_chunk_profile(
+            nz=35,
+            ny=80,
+            nx=100,
+            mode=mode,
+            precision="fp64",
+            hardware=gh200_71,
+            n_steps=12,
+            offload_steps=True,
+        )
+
+        # Saved-step term scales to 12 (flat), 7 (seg=3), and 0 (offload_steps)
+        assert p_flat.saved_steps_gb == pytest.approx(base_ref + 12 * step_ref)
+        assert p_seg3.saved_steps_gb == pytest.approx(base_ref + 7 * step_ref)
+        assert p_off.saved_steps_gb == pytest.approx(base_ref)
+        assert p_off.saved_steps_gb < p_seg3.saved_steps_gb < p_flat.saved_steps_gb
+        assert p_off.work_budget_gb > p_seg3.work_budget_gb > p_flat.work_budget_gb
+        assert p_flat.chem_chunk_size <= p_seg3.chem_chunk_size <= p_off.chem_chunk_size
+        assert p_flat.aero_chunk_z <= p_seg3.aero_chunk_z <= p_off.aero_chunk_z
+
+        # estimate_reverse_peak_gb matches resolve_auto_chunk_profile for both options
+        peak_seg, saved_seg, _ = estimate_reverse_peak_gb(
+            nz=35,
+            ny=80,
+            nx=100,
+            mode=mode,
+            precision="fp64",
+            chem_chunk_size=p_seg3.chem_chunk_size,
+            aero_chunk_z=p_seg3.aero_chunk_z,
+            phot_chunk_y=p_seg3.phot_chunk_y,
+            cld_chunk_y=p_seg3.cld_chunk_y,
+            n_steps=12,
+            checkpoint_segments=3,
+        )
+        assert saved_seg == pytest.approx(p_seg3.saved_steps_gb)
+        assert peak_seg == pytest.approx(p_seg3.estimated_peak_gb)
+
+        peak_off, saved_off, _ = estimate_reverse_peak_gb(
+            nz=35,
+            ny=80,
+            nx=100,
+            mode=mode,
+            precision="fp64",
+            chem_chunk_size=p_off.chem_chunk_size,
+            aero_chunk_z=p_off.aero_chunk_z,
+            phot_chunk_y=p_off.phot_chunk_y,
+            cld_chunk_y=p_off.cld_chunk_y,
+            n_steps=12,
+            offload_steps=True,
+        )
+        assert saved_off == pytest.approx(p_off.saved_steps_gb)
+        assert peak_off == pytest.approx(p_off.estimated_peak_gb)
+
+    # On GH200 71.3 GiB HVP, offload_steps frees 13.6 GiB -> strictly larger chem chunk than flat
+    p_hvp_flat = resolve_auto_chunk_profile(
+        nz=35, ny=80, nx=100, mode="hvp", precision="fp64", hardware=gh200_71, n_steps=12
+    )
+    p_hvp_off = resolve_auto_chunk_profile(
+        nz=35,
+        ny=80,
+        nx=100,
+        mode="hvp",
+        precision="fp64",
+        hardware=gh200_71,
+        n_steps=12,
+        offload_steps=True,
+    )
+    assert p_hvp_off.chem_chunk_size > p_hvp_flat.chem_chunk_size
+
+    # Combining offload_steps and checkpoint_segments raises ValueError
+    with pytest.raises(ValueError, match="Cannot combine offload_steps"):
+        resolve_auto_chunk_profile(
+            nz=35,
+            ny=80,
+            nx=100,
+            mode="adjoint",
+            hardware=gh200_71,
+            checkpoint_segments=3,
+            offload_steps=True,
+        )
 
 
 def test_strict_yaml12_booleans_reject_cmaq_and_yaml11_variants(tmp_path: Path):

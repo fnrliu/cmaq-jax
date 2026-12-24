@@ -1128,3 +1128,731 @@ def test_run_3d_hour_passes_hadv_cfl_to_advection(model: CB6r5Model, aero_map, m
     seen.clear()
     d3.run_3d_hour(model.rtab, model.ktab, state0, met0, grid, **common)
     assert seen and all(c == 0.75 for c in seen)
+
+
+def test_run_3d_hour_chunked_aero_optics_parity(model: CB6r5Model, aero_map):
+    """y-chunked + checkpointed `phot_aero_optics` inside `run_3d_hour` preserves primal, grad, and HVP to roundoff."""
+    from cmaq_jax.driver_3d import PhotMet3D
+    from cmaq_jax.phot_data import load_csqy_data, load_optics_data
+
+    state0, met0, grid = _make_small_3d_problem(model, aero_map, nz=2, ny=3, nx=2)
+    phot_table = load_csqy_data(model.mech)
+    optics_table = load_optics_data()
+
+    ny, nx = state0.conc.shape[1], state0.conc.shape[2]
+    pmet0 = PhotMet3D(
+        cos_sza=jnp.full((ny, nx), 0.72, dtype=jnp.float64),
+        total_o3_col=jnp.full((ny, nx), 300.0, dtype=jnp.float64),
+    )
+    met0 = dataclasses.replace(met0, phot_met=pmet0)
+    met1 = dataclasses.replace(
+        met0,
+        temp=met0.temp + 1.5,
+        rhoj=met0.rhoj * 1.02,
+        emis=met0.emis * 1.15,
+        phot_met=dataclasses.replace(pmet0, cos_sza=jnp.full((ny, nx), 0.85, dtype=jnp.float64)),
+    )
+
+    o3_idx = model.mech.species_index["O3"]
+    no_idx = model.mech.species_index["NO"]
+    cfg = ROS3Config(rtol=1.0e-4, atol=1.0e-9, max_steps=64)
+
+    def _hour_loss(conc_in, emis_scale, *, phot_chunk_y, phot_checkpoint_chunks):
+        st_in = dataclasses.replace(state0, conc=conc_in)
+        m0 = dataclasses.replace(met0, emis=met0.emis * emis_scale)
+        m1 = dataclasses.replace(met1, emis=met1.emis * emis_scale)
+        hr = run_3d_hour(
+            model.rtab,
+            model.ktab,
+            st_in,
+            m0,
+            grid,
+            met_end=m1,
+            n_steps=2,
+            dt_sec=300.0,
+            ros3_config=cfg,
+            sparse_pattern=model.sparse_lu,
+            aero_map=aero_map,
+            enable_aero=True,
+            enable_grav_setl=True,
+            phot_table=phot_table,
+            optics_table=optics_table,
+            o3_idx=o3_idx,
+            no2_idx=model.mech.species_index["NO2"],
+            enable_phot_aero_optics=True,
+            chem_chunk_size=6,
+            chem_checkpoint_chunks=True,
+            aero_chunk_z=1,
+            aero_checkpoint_chunks=True,
+            phot_chunk_y=phot_chunk_y,
+            phot_checkpoint_chunks=phot_checkpoint_chunks,
+            checkpoint_operators=True,
+            vdiff_n_substeps=2,
+            hadv_n_substeps=1,
+            hdiff_n_substeps=1,
+            grav_setl_n_substeps=1,
+            volinorg_n_substeps=1,
+        )
+        return (
+            jnp.sum(hr.aconc[..., o3_idx])
+            + 0.5 * jnp.sum(hr.state_end.conc[..., no_idx])
+            + 0.1 * jnp.sum(hr.aod_550)
+        )
+
+    args0 = (state0.conc, jnp.asarray(1.0, dtype=jnp.float64))
+    v_conc = jnp.zeros_like(state0.conc).at[..., no_idx].set(1.0e-4).at[..., o3_idx].set(2.0e-4)
+    tang0 = (v_conc, jnp.asarray(0.05, dtype=jnp.float64))
+
+    def _eval_vg_hvp(phot_chunk_y, phot_checkpoint_chunks):
+        def _fn(x):
+            return _hour_loss(
+                x[0],
+                x[1],
+                phot_chunk_y=phot_chunk_y,
+                phot_checkpoint_chunks=phot_checkpoint_chunks,
+            )
+
+        vg = jax.value_and_grad(_fn)
+
+        @jax.jit
+        def _combined(x, v):
+            return jax.jvp(vg, (x,), (v,))
+
+        return _combined(args0, tang0)
+
+    (ref_val, ref_grad), (ref_vdot, ref_hvp) = _eval_vg_hvp(None, False)
+    (chk_val, chk_grad), (chk_vdot, chk_hvp) = _eval_vg_hvp(2, True)
+
+    np.testing.assert_allclose(float(chk_val), float(ref_val), rtol=1.0e-12, atol=1.0e-14)
+    np.testing.assert_allclose(float(chk_vdot), float(ref_vdot), rtol=1.0e-7, atol=1.0e-12)
+    for g_c, g_r in zip(chk_grad, ref_grad):
+        assert bool(jnp.all(jnp.isfinite(g_c)))
+        np.testing.assert_allclose(np.asarray(g_c), np.asarray(g_r), rtol=1.0e-6, atol=1.0e-11)
+    for h_c, h_r in zip(chk_hvp, ref_hvp):
+        assert bool(jnp.all(jnp.isfinite(h_c)))
+        np.testing.assert_allclose(np.asarray(h_c), np.asarray(h_r), rtol=1.0e-5, atol=1.0e-10)
+
+
+def test_reverse_memory_guardrail_and_pre_reverse_logging(monkeypatch, capsys):
+    """Reverse modes log pre-reverse stats, check temp+outputs vs limit-in_use, warn on fragmentation, and abort cleanly."""
+    from types import SimpleNamespace
+    import cmaq_jax.driver_3d as d3
+    import cmaq_jax.hardware as hw_mod
+
+    gib = 1024 ** 3
+    s0 = State3D.from_conc(jnp.ones((2, 2, 2, 3), dtype=jnp.float64))
+    s0_dot = State3D.from_conc(jnp.full((2, 2, 2, 3), 0.1, dtype=jnp.float64))
+    u_in = [jnp.asarray(1.5, dtype=jnp.float64), jnp.asarray(2.0, dtype=jnp.float64)]
+    u_dot = [jnp.asarray(0.2, dtype=jnp.float64), jnp.asarray(-0.1, dtype=jnp.float64)]
+
+    def _tiny_hour(st: State3D, u: jax.Array) -> HourlyStepOutput:
+        c_next = st.conc * (1.0 + 0.1 * u) + 0.01 * u * u
+        st_next = dataclasses.replace(st, conc=c_next)
+        return HourlyStepOutput(
+            state_end=st_next,
+            aconc=0.5 * (st.conc + c_next),
+            nr_aconc=None,
+            aero_aconc=None,
+            ddep_hour=jnp.zeros_like(st.ddep),
+            nr_ddep_hour=None,
+            aero_ddep_hour=None,
+        )
+
+    def _term_loss(st: State3D) -> jax.Array:
+        return jnp.sum(st.conc ** 2)
+
+    class _FakeGpu:
+        platform = "gpu"
+        device_kind = "NVIDIA GH200 480GB"
+
+        def __init__(self, *, in_use_gib: float, pool_gib: float, limit_gib: float):
+            self._stats = {
+                "bytes_in_use": int(round(in_use_gib * gib)),
+                "pool_bytes": int(round(pool_gib * gib)),
+                "bytes_limit": int(round(limit_gib * gib)),
+            }
+
+        def __str__(self) -> str:
+            return "cuda:0"
+
+        def memory_stats(self):
+            return dict(self._stats)
+
+    class _FakeCompiled:
+        def __init__(self, temp_gib: float, arg_gib: float, out_gib: float):
+            self._mem = SimpleNamespace(
+                temp_size_in_bytes=int(round(temp_gib * gib)),
+                argument_size_in_bytes=int(round(arg_gib * gib)),
+                output_size_in_bytes=int(round(out_gib * gib)),
+            )
+            self.calls = 0
+
+        def memory_analysis(self):
+            return self._mem
+
+        def __call__(self, *args, **kwargs):
+            self.calls += 1
+            raise AssertionError("Compiled reverse executable must not run when memory check fails")
+
+    # Configure fake GH200: bytes_limit=71.3 GiB (in hw.vram_gb), physical VRAM=95.58 GiB (in hw.vram_total_gb)
+    monkeypatch.setattr(hw_mod, "_query_cuda_mem_get_info_gb", lambda _dev=None: (95.58, 90.0))
+    monkeypatch.setattr(hw_mod, "_query_cuda_sm_count", lambda _dev=None: 132)
+
+    # 1) Exact case from review: temp=59.88, args=5.20, out=1.50, in_use=5.20, limit=71.3 GiB -> PASSES!
+    #    (args are already in bytes_in_use, so compare temp+out=61.38 <= limit-in_use=66.10; print args for info)
+    dev_pass = _FakeGpu(in_use_gib=5.20, pool_gib=5.20, limit_gib=71.3)
+    res_pass = d3._check_compiled_reverse_memory(_FakeCompiled(59.88, 5.20, 1.50), mode="hvp", device=dev_pass)
+    out_pass = capsys.readouterr().out
+    assert res_pass["shortfall_bytes"] == 0
+    assert res_pass["fragmentation_warning"] is False
+    assert "temp=59.88 GiB" in out_pass
+    assert "outputs=1.50 GiB" in out_pass
+    assert "args=5.20 GiB" in out_pass
+    assert "WARNING" not in out_pass
+
+    # 2) Fragmentation warning: temp+out <= limit-in_use (passes), but temp > limit-pool_bytes -> warns, doesn't stop
+    dev_frag = _FakeGpu(in_use_gib=5.20, pool_gib=15.00, limit_gib=71.3)
+    res_frag = d3._check_compiled_reverse_memory(_FakeCompiled(59.88, 5.20, 1.50), mode="hvp", device=dev_frag)
+    out_frag = capsys.readouterr().out
+    assert res_frag["shortfall_bytes"] == 0
+    assert res_frag["fragmentation_warning"] is True
+    assert "WARNING" in out_frag
+    assert "fragmentation" in out_frag.lower()
+    assert "XLA_PYTHON_CLIENT_MEM_FRACTION=" in out_frag
+
+    # 3) Physical VRAM separation: limit=71.3, card=95.58 (from cudart, NOT hw.vram_gb=71.3), need=80 GiB -> 0.84
+    #    in_use=5.20, temp=73.30, out=1.50 => needed_limit = 5.20 + 73.30 + 1.50 = 80.00 GiB -> 80/95.58 = 0.837 -> 0.84
+    dev_short = _FakeGpu(in_use_gib=5.20, pool_gib=5.20, limit_gib=71.3)
+    fake_short = _FakeCompiled(73.30, 5.20, 1.50)
+    with pytest.raises(d3.ReverseMemoryLimitError) as exc_84:
+        d3._check_compiled_reverse_memory(fake_short, mode="hvp", device=dev_short)
+    err_84 = exc_84.value
+    assert fake_short.calls == 0
+    assert err_84.suggested_mem_fraction == pytest.approx(0.84)
+    assert "XLA_PYTHON_CLIENT_MEM_FRACTION=0.84" in str(err_84)
+    assert "95.58 GiB" in str(err_84)
+
+    # 4) When cudaMemGetInfo / nvidia-smi are unavailable, _estimate_physical_vram_bytes returns None (never uses bytes_limit)
+    monkeypatch.setattr(hw_mod, "_query_cuda_mem_get_info_gb", lambda _dev=None: (None, None))
+    monkeypatch.setattr(hw_mod, "_query_nvidia_smi_vram_total_and_free_gb", lambda gpu_id=None: (None, None))
+    assert d3._estimate_physical_vram_bytes(dev_short) is None
+
+    # Restore cudart=95.58 for the remaining checks
+    monkeypatch.setattr(hw_mod, "_query_cuda_mem_get_info_gb", lambda _dev=None: (95.58, 90.0))
+
+    # 5) Shortfall where NO fraction can fit (needed 100 GiB > 95.58 GiB physical VRAM)
+    with pytest.raises(d3.ReverseMemoryLimitError) as exc_nofit:
+        d3._check_compiled_reverse_memory(_FakeCompiled(93.30, 5.20, 1.50), mode="hvp", device=dev_short)
+    assert exc_nofit.value.suggested_mem_fraction is None
+    assert "No XLA_PYTHON_CLIENT_MEM_FRACTION can fit" in str(exc_nofit.value)
+
+    # 6) Pre-reverse logging and fitting end-to-end run for both adjoint and HVP
+    dev_ok = _FakeGpu(in_use_gib=2.0, pool_gib=4.0, limit_gib=71.3)
+    monkeypatch.setattr(
+        d3,
+        "_query_device_memory_stats",
+        lambda device=None: (dev_ok, dev_ok.memory_stats()),
+    )
+    res_adj = run_hourly_adjoint(
+        _tiny_hour, s0, u_in, n_hours=2, terminal_loss_fn=_term_loss, jit_hour=True, offload_to_host=True
+    )
+    out_adj = capsys.readouterr().out
+    assert "[adjoint pre-reverse memory]" in out_adj
+    assert "bytes_in_use=2.00 GiB" in out_adj
+    assert "pool_bytes=4.00 GiB" in out_adj
+    assert "bytes_limit=71.30 GiB" in out_adj
+    assert "[adjoint reverse memory] required=" in out_adj
+    assert np.isfinite(float(res_adj.loss))
+
+    res_hvp = run_hourly_hvp(
+        _tiny_hour,
+        s0,
+        s0_dot,
+        u_in,
+        u_dot,
+        n_hours=2,
+        terminal_loss_fn=_term_loss,
+        jit_hour=True,
+        offload_to_host=True,
+    )
+    out_hvp = capsys.readouterr().out
+    assert "[hvp pre-reverse memory]" in out_hvp
+    assert "bytes_in_use=2.00 GiB" in out_hvp
+    assert "pool_bytes=4.00 GiB" in out_hvp
+    assert "bytes_limit=71.30 GiB" in out_hvp
+    assert "[hvp reverse memory] required=" in out_hvp
+    assert np.isfinite(float(res_hvp.loss_dot))
+
+    # 7) End-to-end inside run_hourly_hvp: stops BEFORE executing compiled_bwd_hvp
+    orig_jit = jax.jit
+    blocked_compiled = _FakeCompiled(73.30, 5.20, 1.50)
+    monkeypatch.setattr(
+        d3,
+        "_query_device_memory_stats",
+        lambda device=None: (dev_short, dev_short.memory_stats()),
+    )
+
+    def _intercept_bwd_jit(fn):
+        jitted = orig_jit(fn)
+        if getattr(fn, "__name__", "") != "_bwd_hour_hvp":
+            return jitted
+
+        class _WrappedLower:
+            def __init__(self, lowered):
+                self._lowered = lowered
+
+            def compile(self):
+                return blocked_compiled
+
+        class _WrappedJit:
+            def lower(self, *a, **kw):
+                return _WrappedLower(jitted.lower(*a, **kw))
+
+            def clear_cache(self):
+                jitted.clear_cache()
+
+        return _WrappedJit()
+
+    monkeypatch.setattr(d3.jax, "jit", _intercept_bwd_jit)
+    with pytest.raises(d3.ReverseMemoryLimitError, match="XLA_PYTHON_CLIENT_MEM_FRACTION=0.84"):
+        run_hourly_hvp(
+            _tiny_hour,
+            s0,
+            s0_dot,
+            u_in,
+            u_dot,
+            n_hours=2,
+            terminal_loss_fn=_term_loss,
+            jit_hour=True,
+            offload_to_host=True,
+        )
+    assert blocked_compiled.calls == 0
+
+
+def test_3hour_adjoint_and_hvp_reuse_compiled_reverse_hour(model: CB6r5Model, aero_map, monkeypatch):
+    """3-hour adjoint and 3-hour HVP on a small grid compile the reverse hour once, reuse it 3x, and match monolithic AD."""
+    import cmaq_jax.driver_3d as d3
+    from cmaq_jax.phot_data import load_csqy_data, load_optics_data
+
+    state0, met0, grid = _make_small_3d_problem(model, aero_map, nz=2, ny=3, nx=2)
+    phot_table = load_csqy_data(model.mech)
+    optics_table = load_optics_data()
+    ny, nx = state0.conc.shape[1], state0.conc.shape[2]
+    pmet0 = d3.PhotMet3D(
+        cos_sza=jnp.full((ny, nx), 0.72, dtype=jnp.float64),
+        total_o3_col=jnp.full((ny, nx), 300.0, dtype=jnp.float64),
+    )
+    met0 = dataclasses.replace(met0, phot_met=pmet0)
+    o3_idx = model.mech.species_index["O3"]
+    no2_idx = model.mech.species_index["NO2"]
+    cfg = ROS3Config(rtol=1.0e-4, atol=1.0e-9, max_steps=64)
+
+    n_hours = 3
+    met_hours = [
+        (
+            dataclasses.replace(met0, temp=met0.temp + 0.5 * h),
+            dataclasses.replace(met0, temp=met0.temp + 0.5 * (h + 1)),
+        )
+        for h in range(n_hours)
+    ]
+    u_hours = [jnp.asarray(1.0 + 0.1 * h, dtype=jnp.float64) for h in range(n_hours)]
+    u_dots = [jnp.asarray(0.05 * (h + 1), dtype=jnp.float64) for h in range(n_hours)]
+    s0_dot = jax.tree_util.tree_map(lambda a: jnp.zeros_like(a) if jnp.issubdtype(a.dtype, jnp.floating) else a, state0)
+    s0_dot = dataclasses.replace(s0_dot, conc=state0.conc * 0.01)
+
+    def _hour_step(st: State3D, u_scale: jax.Array, met_pair: tuple[Met3D, Met3D]) -> HourlyStepOutput:
+        m_s, m_e = met_pair
+        return run_3d_hour(
+            model.rtab,
+            model.ktab,
+            st,
+            dataclasses.replace(m_s, emis=m_s.emis * u_scale),
+            grid,
+            met_end=dataclasses.replace(m_e, emis=m_e.emis * u_scale),
+            n_steps=2,
+            dt_sec=300.0,
+            ros3_config=cfg,
+            sparse_pattern=model.sparse_lu,
+            aero_map=aero_map,
+            enable_aero=True,
+            enable_grav_setl=True,
+            phot_table=phot_table,
+            optics_table=optics_table,
+            o3_idx=o3_idx,
+            no2_idx=no2_idx,
+            enable_phot_aero_optics=True,
+            chem_chunk_size=6,
+            chem_checkpoint_chunks=True,
+            aero_chunk_z=1,
+            aero_checkpoint_chunks=True,
+            phot_chunk_y=2,
+            phot_checkpoint_chunks=True,
+            checkpoint_operators=True,
+            vdiff_n_substeps=2,
+            hadv_n_substeps=1,
+            hdiff_n_substeps=1,
+            grav_setl_n_substeps=1,
+            volinorg_n_substeps=1,
+        )
+
+    def _hour_loss(out: HourlyStepOutput, _aux) -> jax.Array:
+        return jnp.sum(out.aconc[..., o3_idx])
+
+    def _term_loss(st: State3D) -> jax.Array:
+        return 0.5 * jnp.sum(st.conc[..., o3_idx])
+
+    # Spy on jax.jit to verify the reverse hour is compiled ONCE and reused across all 3 hours
+    counts = {"bwd_compile": 0, "bwd_exec": 0, "hvp_compile": 0, "hvp_exec": 0}
+    orig_jit = jax.jit
+
+    def _counting_jit(fn):
+        jitted = orig_jit(fn)
+        fname = getattr(fn, "__name__", "")
+        if fname not in ("_bwd_hour", "_bwd_hour_hvp"):
+            return jitted
+        c_key = "bwd_compile" if fname == "_bwd_hour" else "hvp_compile"
+        e_key = "bwd_exec" if fname == "_bwd_hour" else "hvp_exec"
+
+        class _CountingCompiled:
+            def __init__(self, compiled):
+                self._compiled = compiled
+
+            def memory_analysis(self):
+                return self._compiled.memory_analysis()
+
+            def __call__(self, *a, **kw):
+                counts[e_key] += 1
+                return self._compiled(*a, **kw)
+
+        class _CountingLower:
+            def __init__(self, lowered):
+                self._lowered = lowered
+
+            def compile(self):
+                counts[c_key] += 1
+                return _CountingCompiled(self._lowered.compile())
+
+        class _CountingJit:
+            def lower(self, *a, **kw):
+                return _CountingLower(jitted.lower(*a, **kw))
+
+            def clear_cache(self):
+                jitted.clear_cache()
+
+        return _CountingJit()
+
+    monkeypatch.setattr(d3.jax, "jit", _counting_jit)
+
+    # 1) 3-hour adjoint
+    adj_res = run_hourly_adjoint(
+        _hour_step,
+        state0,
+        u_hours,
+        n_hours,
+        hour_static=met_hours,
+        hour_loss_fn=_hour_loss,
+        terminal_loss_fn=_term_loss,
+        jit_hour=True,
+        offload_to_host=True,
+    )
+    assert counts["bwd_compile"] == 1
+    assert counts["bwd_exec"] == n_hours
+    assert np.isfinite(float(adj_res.loss))
+    assert all(np.isfinite(float(g)) for g in adj_res.hour_grads)
+
+    # 2) 3-hour HVP
+    hvp_res = run_hourly_hvp(
+        _hour_step,
+        state0,
+        s0_dot,
+        u_hours,
+        u_dots,
+        n_hours,
+        hour_static=met_hours,
+        hour_loss_fn=_hour_loss,
+        terminal_loss_fn=_term_loss,
+        jit_hour=True,
+        offload_to_host=True,
+    )
+    assert counts["hvp_compile"] == 1
+    assert counts["hvp_exec"] == n_hours
+    assert np.isfinite(float(hvp_res.loss)) and np.isfinite(float(hvp_res.loss_dot))
+
+    # 3) Cross-check 1st-order gradients between 3-hour adjoint and 3-hour HVP, and directional derivative identity
+    np.testing.assert_allclose(float(hvp_res.loss), float(adj_res.loss), rtol=1.0e-12, atol=1.0e-14)
+    for g_h, g_a in zip(hvp_res.hour_grads, adj_res.hour_grads):
+        np.testing.assert_allclose(float(g_h), float(g_a), rtol=1.0e-10, atol=1.0e-13)
+    # Stiff CB6r5 radicals (O1D, k ~ 1e9 min^-1) have cond(J) * eps_64 ~ 1e-7 under
+    # XLA fusion reordering between _bwd_hour and _bwd_hour_hvp.
+    np.testing.assert_allclose(
+        np.asarray(hvp_res.state0_grad.conc),
+        np.asarray(adj_res.state0_grad.conc),
+        rtol=1.0e-6,
+        atol=1.0e-12,
+    )
+    # Exact JVP vs adjoint inner-product check: loss_dot == <grad, tangent>
+    adj_dot = float(jnp.sum(adj_res.state0_grad.conc * s0_dot.conc)) + sum(
+        float(g) * float(ud) for g, ud in zip(adj_res.hour_grads, u_dots)
+    )
+    np.testing.assert_allclose(float(hvp_res.loss_dot), adj_dot, rtol=1.0e-9, atol=1.0e-12)
+    assert all(np.isfinite(float(h)) for h in hvp_res.hour_hvps)
+    assert bool(jnp.all(jnp.isfinite(hvp_res.state0_hvp.conc)))
+
+
+def test_kernel_cache_reuses_compiled_reverse_hour_and_preserves_fwd_cache_for_adjoint_and_hvp(
+    monkeypatch,
+):
+    """When kernel_cache is passed, adjoint & HVP store/reuse compiled reverse hour and never clear forward cache."""
+    import cmaq_jax.driver_3d as d3
+
+    s0 = State3D.from_conc(jnp.ones((2, 2, 2, 3), dtype=jnp.float64))
+    s0_dot = State3D.from_conc(jnp.full((2, 2, 2, 3), 0.1, dtype=jnp.float64))
+    u_a = [jnp.asarray(1.2, dtype=jnp.float64), jnp.asarray(1.5, dtype=jnp.float64)]
+    u_b = [jnp.asarray(0.9, dtype=jnp.float64), jnp.asarray(1.8, dtype=jnp.float64)]
+    u_dot = [jnp.asarray(0.2, dtype=jnp.float64), jnp.asarray(-0.1, dtype=jnp.float64)]
+
+    def _tiny_hour(st: State3D, u: jax.Array) -> HourlyStepOutput:
+        c_next = st.conc * (1.0 + 0.1 * u) + 0.01 * u * u
+        st_next = dataclasses.replace(st, conc=c_next)
+        return HourlyStepOutput(
+            state_end=st_next,
+            aconc=0.5 * (st.conc + c_next),
+            nr_aconc=None,
+            aero_aconc=None,
+            ddep_hour=jnp.zeros_like(st.ddep),
+            nr_ddep_hour=None,
+            aero_ddep_hour=None,
+        )
+
+    def _term_loss(st: State3D) -> jax.Array:
+        return jnp.sum(st.conc ** 2)
+
+    orig_jit = jax.jit
+    traces: dict[str, int] = {}
+    compiles: dict[str, int] = {}
+    execs: dict[str, int] = {}
+    clears: list[str] = []
+
+    def _spy_jit(fn, *a, **kw):
+        fname = getattr(fn, "__name__", repr(fn))
+        traces.setdefault(fname, 0)
+
+        def _wrapped(*fa, **fkw):
+            traces[fname] += 1
+            return fn(*fa, **fkw)
+
+        _wrapped.__name__ = fname
+        jitted = orig_jit(_wrapped, *a, **kw)
+
+        class _C:
+            def __init__(self, c):
+                self._c = c
+
+            def memory_analysis(self):
+                return self._c.memory_analysis()
+
+            def __call__(self, *ca, **ckw):
+                execs[fname] = execs.get(fname, 0) + 1
+                return self._c(*ca, **ckw)
+
+        class _L:
+            def __init__(self, l):
+                self._l = l
+
+            def compile(self):
+                compiles[fname] = compiles.get(fname, 0) + 1
+                return _C(self._l.compile())
+
+        class _J:
+            def __call__(self, *ja, **jkw):
+                return jitted(*ja, **jkw)
+
+            def lower(self, *ja, **jkw):
+                return _L(jitted.lower(*ja, **jkw))
+
+            def clear_cache(self):
+                clears.append(fname)
+                return jitted.clear_cache()
+
+        return _J()
+
+    monkeypatch.setattr(d3.jax, "jit", _spy_jit)
+
+    # 1) Adjoint: two calls sharing kernel_cache compile fwd & bwd once each, never call clear_cache
+    adj_cache: dict[str, object] = {}
+    r1 = run_hourly_adjoint(
+        _tiny_hour, s0, u_a, n_hours=2, terminal_loss_fn=_term_loss, jit_hour=True, kernel_cache=adj_cache
+    )
+    assert "compiled_bwd" in adj_cache
+    r2 = run_hourly_adjoint(
+        _tiny_hour, s0, u_b, n_hours=2, terminal_loss_fn=_term_loss, jit_hour=True, kernel_cache=adj_cache
+    )
+    assert np.isfinite(float(r1.loss)) and np.isfinite(float(r2.loss))
+    assert traces["_fwd_hour"] == 1
+    assert traces["_bwd_hour"] == 1
+    assert compiles["_bwd_hour"] == 1
+    assert execs["_bwd_hour"] == 4
+    assert clears == []
+
+    # 2) HVP: two calls sharing kernel_cache compile fwd_jvp & bwd_hvp once each, never call clear_cache
+    hvp_cache: dict[str, object] = {}
+    h1 = run_hourly_hvp(
+        _tiny_hour,
+        s0,
+        s0_dot,
+        u_a,
+        u_dot,
+        n_hours=2,
+        terminal_loss_fn=_term_loss,
+        jit_hour=True,
+        kernel_cache=hvp_cache,
+    )
+    assert "compiled_bwd_hvp" in hvp_cache
+    h2 = run_hourly_hvp(
+        _tiny_hour,
+        s0,
+        s0_dot,
+        u_b,
+        u_dot,
+        n_hours=2,
+        terminal_loss_fn=_term_loss,
+        jit_hour=True,
+        kernel_cache=hvp_cache,
+    )
+    assert np.isfinite(float(h1.loss_dot)) and np.isfinite(float(h2.loss_dot))
+    assert traces["_fwd_hour_jvp"] == 1
+    assert traces["_bwd_hour_hvp"] == 1
+    assert compiles["_bwd_hour_hvp"] == 1
+    assert execs["_bwd_hour_hvp"] == 4
+    assert clears == []
+
+
+def test_offload_steps_runs_memory_check_on_single_step_reverse_kernel(
+    model: CB6r5Model, aero_map, monkeypatch, capsys
+):
+    """With offload_steps=True, both adjoint and HVP run the reverse memory check on the single-step kernel."""
+    from types import SimpleNamespace
+    import cmaq_jax.driver_3d as d3
+    import cmaq_jax.hardware as hw_mod
+
+    gib = 1024 ** 3
+    state0, met0, grid = _make_small_3d_problem(model, aero_map, nz=2, ny=2, nx=2)
+    o3_idx = model.mech.species_index["O3"]
+    no_idx = model.mech.species_index["NO"]
+    cfg = ROS3Config(rtol=1.0e-4, atol=1.0e-9, max_steps=32)
+
+    def _hour_step(st: State3D, scale: jax.Array) -> HourlyStepOutput:
+        met_s = dataclasses.replace(met0, emis=met0.emis.at[..., no_idx].mul(scale))
+        return run_3d_hour(
+            model.rtab,
+            model.ktab,
+            st,
+            met_s,
+            grid,
+            n_steps=2,
+            dt_sec=300.0,
+            ros3_config=cfg,
+            sparse_pattern=model.sparse_lu,
+            vdiff_n_substeps=1,
+            hadv_n_substeps=1,
+            hdiff_n_substeps=1,
+            enable_aero=False,
+        )
+
+    def _hour_loss(out: HourlyStepOutput, _aux) -> jax.Array:
+        return jnp.sum(out.aconc[..., o3_idx])
+
+    s0_gas = State3D.from_conc(state0.conc)
+    s0_dot = State3D.from_conc(jnp.zeros_like(state0.conc).at[..., o3_idx].set(1.0e-3))
+    u_in = [jnp.asarray(1.0, dtype=jnp.float64)]
+    u_dot = [jnp.asarray(0.1, dtype=jnp.float64)]
+
+    class _FakeGpu:
+        platform = "gpu"
+        device_kind = "NVIDIA GH200 480GB"
+
+        def __init__(self, *, in_use_gib: float, pool_gib: float, limit_gib: float):
+            self._stats = {
+                "bytes_in_use": int(round(in_use_gib * gib)),
+                "pool_bytes": int(round(pool_gib * gib)),
+                "bytes_limit": int(round(limit_gib * gib)),
+            }
+
+        def __str__(self) -> str:
+            return "cuda:0"
+
+        def memory_stats(self):
+            return dict(self._stats)
+
+    class _FakeCompiled:
+        def __init__(self, temp_gib: float, arg_gib: float, out_gib: float):
+            self._mem = SimpleNamespace(
+                temp_size_in_bytes=int(round(temp_gib * gib)),
+                argument_size_in_bytes=int(round(arg_gib * gib)),
+                output_size_in_bytes=int(round(out_gib * gib)),
+            )
+            self.calls = 0
+
+        def memory_analysis(self):
+            return self._mem
+
+        def __call__(self, *args, **kwargs):
+            self.calls += 1
+            raise AssertionError("Single-step reverse kernel must not execute when memory check fails")
+
+    monkeypatch.setattr(hw_mod, "_query_cuda_mem_get_info_gb", lambda _dev=None: (95.58, 90.0))
+    monkeypatch.setattr(hw_mod, "_query_cuda_sm_count", lambda _dev=None: 132)
+    dev_short = _FakeGpu(in_use_gib=5.20, pool_gib=5.20, limit_gib=71.3)
+    monkeypatch.setattr(
+        d3, "_query_device_memory_stats", lambda device=None: (dev_short, dev_short.memory_stats())
+    )
+
+    orig_jit = jax.jit
+    for target_name, is_hvp in (("_bwd_step", False), ("_bwd_step_hvp", True)):
+        blocked = _FakeCompiled(73.30, 5.20, 1.50)
+
+        def _intercept(fn, *a, _target=target_name, _blocked=blocked, **kw):
+            jitted = orig_jit(fn, *a, **kw)
+            if getattr(fn, "__name__", "") != _target:
+                return jitted
+
+            class _WL:
+                def __init__(self, l):
+                    self._l = l
+
+                def compile(self):
+                    return _blocked
+
+            class _WJ:
+                def __call__(self, *ja, **jkw):
+                    return jitted(*ja, **jkw)
+
+                def lower(self, *ja, **jkw):
+                    return _WL(jitted.lower(*ja, **jkw))
+
+            return _WJ()
+
+        monkeypatch.setattr(d3.jax, "jit", _intercept)
+        if not is_hvp:
+            with pytest.raises(d3.ReverseMemoryLimitError, match="Compiled adjoint reverse step"):
+                run_hourly_adjoint(
+                    _hour_step, s0_gas, u_in, n_hours=1, hour_loss_fn=_hour_loss, offload_steps=True
+                )
+        else:
+            with pytest.raises(d3.ReverseMemoryLimitError, match="Compiled hvp reverse step"):
+                run_hourly_hvp(
+                    _hour_step,
+                    s0_gas,
+                    s0_dot,
+                    u_in,
+                    u_dot,
+                    n_hours=1,
+                    hour_loss_fn=_hour_loss,
+                    offload_steps=True,
+                )
+        assert blocked.calls == 0
+        out = capsys.readouterr().out
+        mode_lbl = "hvp" if is_hvp else "adjoint"
+        assert f"[{mode_lbl} pre-reverse memory]" in out
+        assert f"[{mode_lbl} reverse memory] required=" in out
+

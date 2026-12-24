@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import gc
 import json
 import math
 import os
@@ -2590,6 +2591,8 @@ def _chem_and_aero_block(
                     a_in,
                     m_in.zf,
                     minchk=aero_minchk,
+                    chunk_y=phot_chunk_y,
+                    checkpoint_chunks=phot_checkpoint_chunks,
                 )
                 tau_aero_eff = aero_opt.tau_aero
                 ssa_aero_eff = aero_opt.ssa_aero
@@ -5169,6 +5172,8 @@ def run_3d_hour(
                 aero_aconc,
                 zf_mid,
                 minchk=aero_minchk,
+                chunk_y=phot_chunk_y,
+                checkpoint_chunks=phot_checkpoint_chunks,
             ).aod_550
 
     return HourlyStepOutput(
@@ -5806,7 +5811,11 @@ def _build_offload_adjoint_execs(
     jit_hour: bool,
 ) -> tuple[Callable[..., Any], Callable[..., Any], dict[str, Any], dict[str, Any]]:
     """Build step-offloaded forward and reverse hour executors for :func:`run_hourly_adjoint`."""
-    step_meta: dict[str, Any] = {"n_steps": None, "chem_solver": None}
+    step_meta: dict[str, Any] = {
+        "n_steps": None,
+        "chem_solver": None,
+        "checked_bwd_step_mem": False,
+    }
 
     def _call_init(s_in: State3D, u_in: Any, static_in: Any) -> _HourInitPayload:
         ctx = _Run3DHourContext(mode="init")
@@ -5962,9 +5971,10 @@ def _build_offload_adjoint_execs(
     bwd_step_exec = wrap(_bwd_step)
     bwd_init_exec = wrap(_bwd_init)
     add_sum_bars_exec = wrap(_add_sum_cotangents)
-    tree_add_exec = wrap(_tree_add_float)
+    tree_add_u_exec = wrap(_tree_add_float)
+    tree_add_state_exec = wrap(_tree_add_float)
 
-    step_kernels = {
+    step_kernels: dict[str, Any] = {
         "init_exec": init_exec,
         "fwd_step_exec": fwd_step_exec,
         "accum_step_exec": accum_step_exec,
@@ -5973,7 +5983,8 @@ def _build_offload_adjoint_execs(
         "bwd_step_exec": bwd_step_exec,
         "bwd_init_exec": bwd_init_exec,
         "add_sum_bars_exec": add_sum_bars_exec,
-        "tree_add_exec": tree_add_exec,
+        "tree_add_exec": tree_add_u_exec,
+        "tree_add_state_exec": tree_add_state_exec,
     }
 
     def _fwd_hour_offload(
@@ -6073,6 +6084,8 @@ def _build_offload_adjoint_execs(
             bar_a_sum,
             bar_aod_sum,
         )
+        if jit_hour and not step_meta.get("checked_bwd_step_mem", False):
+            gc.collect()
 
         bwd_step_diags: list[Any] = [None] * n_steps
         for k in range(n_steps - 1, -1, -1):
@@ -6085,23 +6098,50 @@ def _build_offload_adjoint_execs(
                 _from_host_tree(bar_a_sum_host),
             )
             bar_aod_dev = _from_host_tree(bar_aod_sum_host) if bar_aod_sum_host is not None else None
-            bar_st_prev, u_bar_k, bwd_diag_k = bwd_step_exec(
-                st_k,
-                u_in,
-                static_in,
-                jnp.asarray(k, dtype=jnp.int32),
-                bar_st_eff,
-                bar_aod_dev,
-            )
+            k_idx = jnp.asarray(k, dtype=jnp.int32)
+            if jit_hour:
+                compiled_bwd_step = step_kernels.get("compiled_bwd_step")
+                if compiled_bwd_step is None:
+                    compiled_bwd_step = bwd_step_exec.lower(
+                        st_k,
+                        u_in,
+                        static_in,
+                        k_idx,
+                        bar_st_eff,
+                        bar_aod_dev,
+                    ).compile()
+                    _check_compiled_reverse_memory(compiled_bwd_step, mode="adjoint", unit="step")
+                    step_kernels["compiled_bwd_step"] = compiled_bwd_step
+                    step_meta["checked_bwd_step_mem"] = True
+                elif not step_meta.get("checked_bwd_step_mem", False):
+                    _check_compiled_reverse_memory(compiled_bwd_step, mode="adjoint", unit="step")
+                    step_meta["checked_bwd_step_mem"] = True
+                bar_st_prev, u_bar_k, bwd_diag_k = compiled_bwd_step(
+                    st_k,
+                    u_in,
+                    static_in,
+                    k_idx,
+                    bar_st_eff,
+                    bar_aod_dev,
+                )
+            else:
+                bar_st_prev, u_bar_k, bwd_diag_k = bwd_step_exec(
+                    st_k,
+                    u_in,
+                    static_in,
+                    k_idx,
+                    bar_st_eff,
+                    bar_aod_dev,
+                )
             del st_k, bar_st_eff, bar_aod_dev
             bar_st = bar_st_prev
-            u_bar_acc = tree_add_exec(u_bar_acc, u_bar_k)
+            u_bar_acc = tree_add_u_exec(u_bar_acc, u_bar_k)
             jax.block_until_ready((bar_st, u_bar_acc))
             bwd_step_diags[k] = bwd_diag_k
 
-        bar_init_total = tree_add_exec(bar_st, _from_host_tree(bar_init_dir_host))
+        bar_init_total = tree_add_state_exec(bar_st, _from_host_tree(bar_init_dir_host))
         s_bar, u_bar_init = bwd_init_exec(s_in, u_in, static_in, bar_init_total)
-        u_bar_acc = tree_add_exec(u_bar_acc, u_bar_init)
+        u_bar_acc = tree_add_u_exec(u_bar_acc, u_bar_init)
 
         bwd_diag: ROS3StepDiagnostics | None = None
         for d_k in bwd_step_diags:
@@ -6119,7 +6159,11 @@ def _build_offload_hvp_execs(
     jit_hour: bool,
 ) -> tuple[Callable[..., Any], Callable[..., Any], dict[str, Any], dict[str, Any]]:
     """Build step-offloaded forward-JVP and reverse-HVP hour executors for :func:`run_hourly_hvp`."""
-    step_meta: dict[str, Any] = {"n_steps": None, "chem_solver": None}
+    step_meta: dict[str, Any] = {
+        "n_steps": None,
+        "chem_solver": None,
+        "checked_bwd_step_mem": False,
+    }
 
     def _call_init(s_in: State3D, u_in: Any, static_in: Any) -> _HourInitPayload:
         ctx = _Run3DHourContext(mode="init")
@@ -6455,9 +6499,10 @@ def _build_offload_hvp_execs(
     bwd_step_hvp_exec = wrap(_bwd_step_hvp)
     bwd_init_hvp_exec = wrap(_bwd_init_hvp)
     add_sum_bars_exec = wrap(_add_sum_cotangents)
-    tree_add_exec = wrap(_tree_add_float)
+    tree_add_u_exec = wrap(_tree_add_float)
+    tree_add_state_exec = wrap(_tree_add_float)
 
-    step_kernels = {
+    step_kernels: dict[str, Any] = {
         "init_jvp_exec": init_jvp_exec,
         "fwd_step_jvp_exec": fwd_step_jvp_exec,
         "accum_step_jvp_exec": accum_step_jvp_exec,
@@ -6466,7 +6511,8 @@ def _build_offload_hvp_execs(
         "bwd_step_hvp_exec": bwd_step_hvp_exec,
         "bwd_init_hvp_exec": bwd_init_hvp_exec,
         "add_sum_bars_exec": add_sum_bars_exec,
-        "tree_add_exec": tree_add_exec,
+        "tree_add_exec": tree_add_u_exec,
+        "tree_add_state_exec": tree_add_state_exec,
     }
 
     def _fwd_hour_jvp_offload(
@@ -6683,6 +6729,8 @@ def _build_offload_hvp_execs(
             bar_a_sum_dot,
             bar_aod_sum_dot,
         )
+        if jit_hour and not step_meta.get("checked_bwd_step_mem", False):
+            gc.collect()
 
         bwd_step_diags: list[Any] = [None] * n_steps
         for k in range(n_steps - 1, -1, -1):
@@ -6706,28 +6754,65 @@ def _build_offload_hvp_execs(
             bar_aod_dot_dev = (
                 _from_host_tree(bar_aod_sum_dot_host) if bar_aod_sum_dot_host is not None else None
             )
-            bar_st_prev, u_bar_k, bar_st_dot_prev, u_hvp_k, bwd_diag_k = bwd_step_hvp_exec(
-                st_k,
-                u_in,
-                static_in,
-                jnp.asarray(k, dtype=jnp.int32),
-                bar_st_eff,
-                bar_aod_dev,
-                st_dot_k,
-                u_dot_in,
-                bar_st_eff_dot,
-                bar_aod_dot_dev,
-            )
+            k_idx = jnp.asarray(k, dtype=jnp.int32)
+            if jit_hour:
+                compiled_bwd_step_hvp = step_kernels.get("compiled_bwd_step_hvp")
+                if compiled_bwd_step_hvp is None:
+                    compiled_bwd_step_hvp = bwd_step_hvp_exec.lower(
+                        st_k,
+                        u_in,
+                        static_in,
+                        k_idx,
+                        bar_st_eff,
+                        bar_aod_dev,
+                        st_dot_k,
+                        u_dot_in,
+                        bar_st_eff_dot,
+                        bar_aod_dot_dev,
+                    ).compile()
+                    _check_compiled_reverse_memory(compiled_bwd_step_hvp, mode="hvp", unit="step")
+                    step_kernels["compiled_bwd_step_hvp"] = compiled_bwd_step_hvp
+                    step_meta["checked_bwd_step_mem"] = True
+                elif not step_meta.get("checked_bwd_step_mem", False):
+                    _check_compiled_reverse_memory(compiled_bwd_step_hvp, mode="hvp", unit="step")
+                    step_meta["checked_bwd_step_mem"] = True
+                bar_st_prev, u_bar_k, bar_st_dot_prev, u_hvp_k, bwd_diag_k = (
+                    compiled_bwd_step_hvp(
+                        st_k,
+                        u_in,
+                        static_in,
+                        k_idx,
+                        bar_st_eff,
+                        bar_aod_dev,
+                        st_dot_k,
+                        u_dot_in,
+                        bar_st_eff_dot,
+                        bar_aod_dot_dev,
+                    )
+                )
+            else:
+                bar_st_prev, u_bar_k, bar_st_dot_prev, u_hvp_k, bwd_diag_k = bwd_step_hvp_exec(
+                    st_k,
+                    u_in,
+                    static_in,
+                    k_idx,
+                    bar_st_eff,
+                    bar_aod_dev,
+                    st_dot_k,
+                    u_dot_in,
+                    bar_st_eff_dot,
+                    bar_aod_dot_dev,
+                )
             del st_k, st_dot_k, bar_st_eff, bar_st_eff_dot, bar_aod_dev, bar_aod_dot_dev
             bar_st = bar_st_prev
             bar_st_dot = bar_st_dot_prev
-            u_bar_acc = tree_add_exec(u_bar_acc, u_bar_k)
-            u_hvp_acc = tree_add_exec(u_hvp_acc, u_hvp_k)
+            u_bar_acc = tree_add_u_exec(u_bar_acc, u_bar_k)
+            u_hvp_acc = tree_add_u_exec(u_hvp_acc, u_hvp_k)
             jax.block_until_ready((bar_st, bar_st_dot, u_bar_acc, u_hvp_acc))
             bwd_step_diags[k] = bwd_diag_k
 
-        bar_init_total = tree_add_exec(bar_st, _from_host_tree(bar_init_dir_host))
-        bar_init_total_dot = tree_add_exec(bar_st_dot, _from_host_tree(bar_init_dir_dot_host))
+        bar_init_total = tree_add_state_exec(bar_st, _from_host_tree(bar_init_dir_host))
+        bar_init_total_dot = tree_add_state_exec(bar_st_dot, _from_host_tree(bar_init_dir_dot_host))
         s_bar, u_bar_init, s_hvp, u_hvp_init = bwd_init_hvp_exec(
             s_in,
             u_in,
@@ -6737,8 +6822,8 @@ def _build_offload_hvp_execs(
             u_dot_in,
             bar_init_total_dot,
         )
-        u_bar_acc = tree_add_exec(u_bar_acc, u_bar_init)
-        u_hvp_acc = tree_add_exec(u_hvp_acc, u_hvp_init)
+        u_bar_acc = tree_add_u_exec(u_bar_acc, u_bar_init)
+        u_hvp_acc = tree_add_u_exec(u_hvp_acc, u_hvp_init)
 
         bwd_diag: ROS3StepDiagnostics | None = None
         for d_k in bwd_step_diags:
@@ -6747,6 +6832,274 @@ def _build_offload_hvp_execs(
         return s_bar, u_bar_acc, s_hvp, u_hvp_acc, lh_val, lh_dot_val, bwd_diag
 
     return _fwd_hour_jvp_offload, _bwd_hour_hvp_offload, step_kernels, step_meta
+
+
+class ReverseMemoryLimitError(MemoryError):
+    """Raised when a compiled reverse-mode hour exceeds available JAX device memory."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        required_bytes: int,
+        available_bytes: int,
+        shortfall_bytes: int,
+        bytes_limit: int,
+        bytes_in_use: int,
+        temp_bytes: int,
+        argument_bytes: int,
+        output_bytes: int,
+        suggested_mem_fraction: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.required_bytes = int(required_bytes)
+        self.available_bytes = int(available_bytes)
+        self.shortfall_bytes = int(shortfall_bytes)
+        self.bytes_limit = int(bytes_limit)
+        self.bytes_in_use = int(bytes_in_use)
+        self.temp_bytes = int(temp_bytes)
+        self.argument_bytes = int(argument_bytes)
+        self.output_bytes = int(output_bytes)
+        self.suggested_mem_fraction = suggested_mem_fraction
+
+
+def _format_gib(n_bytes: int | None) -> str:
+    if n_bytes is None:
+        return "n/a"
+    return f"{float(n_bytes) / (1024.0 ** 3):.2f} GiB"
+
+
+def _query_device_memory_stats(
+    device: Any | None = None,
+) -> tuple[Any | None, dict[str, int | None]]:
+    """Query ``bytes_in_use``, ``pool_bytes``, and ``bytes_limit`` from a JAX device."""
+    dev = device
+    if dev is None:
+        devs = jax.devices()
+        dev = devs[0] if devs else None
+    out: dict[str, int | None] = {
+        "bytes_in_use": None,
+        "pool_bytes": None,
+        "bytes_limit": None,
+    }
+    if dev is None:
+        return None, out
+    try:
+        stats = dev.memory_stats()
+    except Exception:
+        stats = None
+    if isinstance(stats, Mapping):
+        for k in ("bytes_in_use", "pool_bytes", "bytes_limit"):
+            val = stats.get(k)
+            if val is not None:
+                try:
+                    out[k] = int(val)
+                except (TypeError, ValueError):
+                    out[k] = None
+    return dev, out
+
+
+def _log_pre_reverse_memory(mode: str, device: Any | None = None) -> dict[str, int | None]:
+    """Log JAX device ``bytes_in_use``, ``pool_bytes``, and ``bytes_limit`` before reverse sweep."""
+    dev, stats = _query_device_memory_stats(device)
+    dev_lbl = str(dev) if dev is not None else "unknown"
+    print(
+        f"[{mode} pre-reverse memory] device={dev_lbl} | "
+        f"bytes_in_use={_format_gib(stats['bytes_in_use'])} | "
+        f"pool_bytes={_format_gib(stats['pool_bytes'])} | "
+        f"bytes_limit={_format_gib(stats['bytes_limit'])}",
+        flush=True,
+    )
+    return stats
+
+
+def _estimate_physical_vram_bytes(
+    device: Any | None,
+    bytes_limit: int | None = None,
+) -> int | None:
+    """Return physical GPU VRAM [bytes] strictly from ``cudaMemGetInfo`` / ``nvidia-smi``.
+
+    Uses ``HardwareInfo.vram_total_gb`` only (never ``hw.vram_gb``, which holds JAX's
+    ``bytes_limit`` when ``memory_stats`` is available, and never name heuristics).
+    """
+    del bytes_limit  # unused; kept for signature compatibility
+    if device is not None and str(getattr(device, "platform", "")).lower() == "gpu":
+        try:
+            from .hardware import detect_hardware
+
+            hw = detect_hardware(device)
+            if hw.vram_total_gb is not None and float(hw.vram_total_gb) > 0.0:
+                return int(round(float(hw.vram_total_gb) * (1024.0 ** 3)))
+        except Exception:
+            pass
+    return None
+
+
+def _check_compiled_reverse_memory(
+    compiled_fn: Any,
+    *,
+    mode: str,
+    device: Any | None = None,
+    unit: str = "hour",
+) -> dict[str, int | float | bool | None]:
+    """Check compiled reverse-hour ``memory_analysis()`` against ``bytes_limit - bytes_in_use``.
+
+    Because input arguments are already resident in ``bytes_in_use``, compares
+    ``temp + outputs`` against ``bytes_limit - bytes_in_use`` (printing ``args`` for
+    information). Raises :class:`ReverseMemoryLimitError` before execution if
+    ``temp + outputs > bytes_limit - bytes_in_use``. If the check passes but
+    ``temp > bytes_limit - pool_bytes``, prints a non-fatal fragmentation warning
+    suggesting a higher ``XLA_PYTHON_CLIENT_MEM_FRACTION``.
+    """
+    mem = None
+    try:
+        mem = compiled_fn.memory_analysis()
+    except Exception:
+        mem = None
+
+    if mem is None:
+        print(
+            f"[{mode} reverse memory] memory_analysis() unavailable on backend; skipping pre-run check.",
+            flush=True,
+        )
+        return {
+            "required_bytes": None,
+            "available_bytes": None,
+            "shortfall_bytes": None,
+            "suggested_mem_fraction": None,
+            "fragmentation_warning": False,
+        }
+
+    temp_b = int(getattr(mem, "temp_size_in_bytes", 0) or 0)
+    arg_b = int(getattr(mem, "argument_size_in_bytes", 0) or 0)
+    out_b = int(getattr(mem, "output_size_in_bytes", 0) or 0)
+    # Arguments are already counted in bytes_in_use; new peak demand is temp + outputs.
+    req_b = temp_b + out_b
+
+    dev, stats = _query_device_memory_stats(device)
+    bytes_in_use = int(stats["bytes_in_use"]) if stats["bytes_in_use"] is not None else 0
+    pool_bytes = stats["pool_bytes"]
+    bytes_limit = stats["bytes_limit"]
+    avail_b: int | None = (
+        int(bytes_limit) - bytes_in_use
+        if (bytes_limit is not None and int(bytes_limit) > 0)
+        else None
+    )
+
+    if avail_b is not None:
+        avail_str = (
+            f"{_format_gib(avail_b)} "
+            f"(bytes_limit={_format_gib(bytes_limit)} - bytes_in_use={_format_gib(bytes_in_use)})"
+        )
+    else:
+        plat = str(getattr(dev, "platform", "unknown")) if dev is not None else "unknown"
+        avail_str = f"n/a (bytes_limit unavailable on {plat})"
+
+    print(
+        f"[{mode} reverse memory] required={_format_gib(req_b)} "
+        f"(temp={_format_gib(temp_b)}, outputs={_format_gib(out_b)}; "
+        f"args={_format_gib(arg_b)} already in bytes_in_use) | "
+        f"available={avail_str}",
+        flush=True,
+    )
+
+    if avail_b is not None and req_b > avail_b:
+        assert bytes_limit is not None
+        shortfall_b = req_b - avail_b
+        needed_limit_b = bytes_in_use + temp_b + out_b
+        phys_vram_b = _estimate_physical_vram_bytes(dev)
+        suggested_frac: float | None = None
+        if phys_vram_b is not None and phys_vram_b > 0:
+            raw_frac = float(needed_limit_b) / float(phys_vram_b)
+            cand_frac = math.ceil(raw_frac * 100.0) / 100.0
+            phys_gib = float(phys_vram_b) / (1024.0 ** 3)
+            if cand_frac <= 0.95:
+                suggested_frac = cand_frac
+                frac_hint = (
+                    f"Setting XLA_PYTHON_CLIENT_MEM_FRACTION={suggested_frac:.2f} "
+                    f"(on {phys_gib:.2f} GiB GPU) would fit."
+                )
+            elif raw_frac < 1.0:
+                frac_hint = (
+                    f"Needs XLA_PYTHON_CLIENT_MEM_FRACTION>={cand_frac:.2f} of {phys_gib:.2f} GiB "
+                    "physical VRAM (above the 0.95 practical ceiling); reduce chunk sizes."
+                )
+            else:
+                frac_hint = (
+                    f"No XLA_PYTHON_CLIENT_MEM_FRACTION can fit "
+                    f"({_format_gib(needed_limit_b)} needed > {phys_gib:.2f} GiB physical VRAM); "
+                    "reduce chunk sizes."
+                )
+        else:
+            frac_hint = (
+                "Could not determine physical GPU VRAM to compute XLA_PYTHON_CLIENT_MEM_FRACTION; "
+                "reduce chunk sizes."
+            )
+
+        raise ReverseMemoryLimitError(
+            f"Compiled {mode} reverse {unit} requires {_format_gib(req_b)} "
+            f"(temp={_format_gib(temp_b)}, outputs={_format_gib(out_b)}; "
+            f"args={_format_gib(arg_b)}) "
+            f"but only {_format_gib(avail_b)} is available "
+            f"(bytes_limit={_format_gib(bytes_limit)} - bytes_in_use={_format_gib(bytes_in_use)}); "
+            f"shortfall={_format_gib(shortfall_b)}. {frac_hint}",
+            required_bytes=req_b,
+            available_bytes=avail_b,
+            shortfall_bytes=shortfall_b,
+            bytes_limit=int(bytes_limit),
+            bytes_in_use=bytes_in_use,
+            temp_bytes=temp_b,
+            argument_bytes=arg_b,
+            output_bytes=out_b,
+            suggested_mem_fraction=suggested_frac,
+        )
+
+    frag_warn = False
+    if (
+        bytes_limit is not None
+        and int(bytes_limit) > 0
+        and pool_bytes is not None
+        and temp_b > int(bytes_limit) - int(pool_bytes)
+    ):
+        frag_warn = True
+        unpooled_b = int(bytes_limit) - int(pool_bytes)
+        frag_needed_b = int(pool_bytes) + temp_b
+        phys_vram_b = _estimate_physical_vram_bytes(dev)
+        if phys_vram_b is not None and phys_vram_b > 0:
+            frag_raw = float(frag_needed_b) / float(phys_vram_b)
+            frag_cand = math.ceil(frag_raw * 100.0) / 100.0
+            phys_gib = float(phys_vram_b) / (1024.0 ** 3)
+            if frag_cand <= 0.95:
+                frag_hint = (
+                    f"Consider setting XLA_PYTHON_CLIENT_MEM_FRACTION={frag_cand:.2f} "
+                    f"(on {phys_gib:.2f} GiB GPU) if it runs out of memory."
+                )
+            else:
+                frag_hint = (
+                    f"Consider raising XLA_PYTHON_CLIENT_MEM_FRACTION (contiguous headroom "
+                    f"would need {frag_cand:.2f} of {phys_gib:.2f} GiB) or reducing chunk sizes "
+                    "if it runs out of memory."
+                )
+        else:
+            frag_hint = (
+                "Consider setting a higher XLA_PYTHON_CLIENT_MEM_FRACTION if it runs out of memory."
+            )
+        print(
+            f"[{mode} reverse memory WARNING] allocator fragmentation risk: "
+            f"temp={_format_gib(temp_b)} > bytes_limit - pool_bytes={_format_gib(unpooled_b)} "
+            f"(bytes_limit={_format_gib(bytes_limit)}, pool_bytes={_format_gib(pool_bytes)}). "
+            f"This check cannot see fragmentation, so execution may still run out of memory. "
+            f"{frag_hint}",
+            flush=True,
+        )
+
+    return {
+        "required_bytes": req_b,
+        "available_bytes": avail_b,
+        "shortfall_bytes": 0 if avail_b is not None else None,
+        "suggested_mem_fraction": None,
+        "fragmentation_warning": frag_warn,
+    }
 
 
 def run_hourly_adjoint(
@@ -6862,10 +7215,13 @@ def run_hourly_adjoint(
         and "bwd_exec" in kernel_cache
         and kernel_cache.get("_cache_sig") in (None, cache_sig)
     )
+    step_meta: dict[str, Any] | None = None
     if cache_hit:
         assert kernel_cache is not None
         fwd_exec = kernel_cache["fwd_exec"]
         bwd_exec = kernel_cache["bwd_exec"]
+        if offload_steps_flag:
+            step_meta = kernel_cache.get("step_meta")
     elif offload_steps_flag:
         fwd_exec, bwd_exec, step_kernels, step_meta = _build_offload_adjoint_execs(
             _call_hour, hour_loss_fn, jit_hour=jit_hour
@@ -6876,6 +7232,7 @@ def run_hourly_adjoint(
             kernel_cache["bwd_exec"] = bwd_exec
             kernel_cache["step_kernels"] = step_kernels
             kernel_cache["step_meta"] = step_meta
+            kernel_cache.pop("compiled_bwd", None)
     else:
         def _fwd_hour(
             s_in: State3D, u_in: Any, static_in: Any, aux_in: Any
@@ -6924,6 +7281,9 @@ def run_hourly_adjoint(
             kernel_cache["_cache_sig"] = cache_sig
             kernel_cache["fwd_exec"] = fwd_exec
             kernel_cache["bwd_exec"] = bwd_exec
+            kernel_cache.pop("compiled_bwd", None)
+            kernel_cache.pop("step_kernels", None)
+            kernel_cache.pop("step_meta", None)
 
     # Validate / initialize checkpoint metadata
     meta_payload = dict(checkpoint_meta or {})
@@ -7256,7 +7616,33 @@ def run_hourly_adjoint(
             state_bar = _zeros_like_tree(state_final)
         loss_accum = val_term
 
+    # Release forward-pass device arrays (and executable when not caching kernels) before the first reverse hour
+    if rev_start_h >= 0:
+        state0 = None  # type: ignore[assignment]
+        state_cur = None  # type: ignore[assignment]
+        out_h = None  # type: ignore[assignment]
+        static_h = None  # type: ignore[assignment]
+        inp_h = None  # type: ignore[assignment]
+        aux_h = None  # type: ignore[assignment]
+        loss_h = None  # type: ignore[assignment]
+        if offload_to_host:
+            state_final = _to_host_tree(state_final)
+        if kernel_cache is None:
+            if jit_hour and hasattr(fwd_exec, "clear_cache"):
+                fwd_exec.clear_cache()
+            fwd_exec = None  # type: ignore[assignment]
+        gc.collect()
+        _log_pre_reverse_memory("adjoint")
+
     # 3. Reverse sweep h = rev_start_h .. 0
+    compiled_bwd: Any | None = (
+        kernel_cache.get("compiled_bwd")
+        if (jit_hour and not offload_steps_flag and kernel_cache is not None)
+        else None
+    )
+    checked_rev_mem = False
+    if offload_steps_flag and step_meta is not None:
+        step_meta["checked_bwd_step_mem"] = False
     pending_rev_hours: list[int] = []
     for h in range(rev_start_h, -1, -1):
         t_rev_h0 = time.perf_counter()
@@ -7265,6 +7651,7 @@ def run_hourly_adjoint(
             s_h = _load_state3d_npz(fwd_read_dir / f"fwd_state_h{h:04d}.npz", to_device=True)
         else:
             s_h = _from_host_tree(saved_states[h]) if offload_to_host else saved_states[h]
+            saved_states[h] = None
         inp_h = _fetch_hour_item(hour_inputs, h)
         static_h = _fetch_hour_item(hour_static, h) if has_static else None
         aux_h = (
@@ -7272,7 +7659,23 @@ def run_hourly_adjoint(
             if hour_loss_aux is not None
             else jnp.asarray(h, dtype=jnp.int32)
         )
-        state_bar, u_bar_h, lh_val, bwd_diag_h = bwd_exec(s_h, inp_h, static_h, aux_h, state_bar)
+        if jit_hour and not offload_steps_flag:
+            if compiled_bwd is None:
+                compiled_bwd = bwd_exec.lower(s_h, inp_h, static_h, aux_h, state_bar).compile()
+                _check_compiled_reverse_memory(compiled_bwd, mode="adjoint")
+                checked_rev_mem = True
+                if kernel_cache is not None:
+                    kernel_cache["compiled_bwd"] = compiled_bwd
+            elif not checked_rev_mem:
+                _check_compiled_reverse_memory(compiled_bwd, mode="adjoint")
+                checked_rev_mem = True
+            state_bar, u_bar_h, lh_val, bwd_diag_h = compiled_bwd(
+                s_h, inp_h, static_h, aux_h, state_bar
+            )
+        else:
+            state_bar, u_bar_h, lh_val, bwd_diag_h = bwd_exec(
+                s_h, inp_h, static_h, aux_h, state_bar
+            )
         jax.block_until_ready((state_bar, u_bar_h, lh_val))
         rev_wall_s = time.perf_counter() - t_rev_h0
         print(_format_reverse_hour_telemetry("adjoint", h, rev_wall_s), flush=True)
@@ -7436,10 +7839,13 @@ def run_hourly_hvp(
         and "bwd_hvp_exec" in kernel_cache
         and kernel_cache.get("_cache_sig") in (None, cache_sig)
     )
+    step_meta: dict[str, Any] | None = None
     if cache_hit:
         assert kernel_cache is not None
         fwd_jvp_exec = kernel_cache["fwd_jvp_exec"]
         bwd_hvp_exec = kernel_cache["bwd_hvp_exec"]
+        if offload_steps_flag:
+            step_meta = kernel_cache.get("step_meta")
     elif offload_steps_flag:
         fwd_jvp_exec, bwd_hvp_exec, step_kernels, step_meta = _build_offload_hvp_execs(
             _call_hour, hour_loss_fn, jit_hour=jit_hour
@@ -7450,6 +7856,7 @@ def run_hourly_hvp(
             kernel_cache["bwd_hvp_exec"] = bwd_hvp_exec
             kernel_cache["step_kernels"] = step_kernels
             kernel_cache["step_meta"] = step_meta
+            kernel_cache.pop("compiled_bwd_hvp", None)
     else:
         def _fwd_hour_jvp(
             s_in: State3D,
@@ -7541,6 +7948,9 @@ def run_hourly_hvp(
             kernel_cache["_cache_sig"] = cache_sig
             kernel_cache["fwd_jvp_exec"] = fwd_jvp_exec
             kernel_cache["bwd_hvp_exec"] = bwd_hvp_exec
+            kernel_cache.pop("compiled_bwd_hvp", None)
+            kernel_cache.pop("step_kernels", None)
+            kernel_cache.pop("step_meta", None)
 
     # Validate / initialize checkpoint metadata
     meta_payload = dict(checkpoint_meta or {})
@@ -7857,7 +8267,38 @@ def run_hourly_hvp(
         loss_accum = val_term
         loss_dot_accum = val_term_dot
 
+    # Release forward-pass device arrays (and executable when not caching kernels) before the first reverse hour
+    if rev_start_h >= 0:
+        state0 = None  # type: ignore[assignment]
+        state0_dot = None  # type: ignore[assignment]
+        state_cur = None  # type: ignore[assignment]
+        state_dot_cur = None  # type: ignore[assignment]
+        out_h = None  # type: ignore[assignment]
+        static_h = None  # type: ignore[assignment]
+        inp_h = None  # type: ignore[assignment]
+        inp_dot_h = None  # type: ignore[assignment]
+        aux_h = None  # type: ignore[assignment]
+        loss_h = None  # type: ignore[assignment]
+        loss_dot_h = None  # type: ignore[assignment]
+        if offload_to_host:
+            state_final = _to_host_tree(state_final)
+            state_final_dot = _to_host_tree(state_final_dot)
+        if kernel_cache is None:
+            if jit_hour and hasattr(fwd_jvp_exec, "clear_cache"):
+                fwd_jvp_exec.clear_cache()
+            fwd_jvp_exec = None  # type: ignore[assignment]
+        gc.collect()
+        _log_pre_reverse_memory("hvp")
+
     # 3. Reverse HVP sweep h = rev_start_h .. 0
+    compiled_bwd_hvp: Any | None = (
+        kernel_cache.get("compiled_bwd_hvp")
+        if (jit_hour and not offload_steps_flag and kernel_cache is not None)
+        else None
+    )
+    checked_rev_mem = False
+    if offload_steps_flag and step_meta is not None:
+        step_meta["checked_bwd_step_mem"] = False
     pending_rev_hours: list[int] = []
     for h in range(rev_start_h, -1, -1):
         t_rev_h0 = time.perf_counter()
@@ -7867,6 +8308,8 @@ def run_hourly_hvp(
         else:
             s_h = _from_host_tree(saved_states[h]) if offload_to_host else saved_states[h]
             s_dot_h = _from_host_tree(saved_state_dots[h]) if offload_to_host else saved_state_dots[h]
+            saved_states[h] = None
+            saved_state_dots[h] = None
         inp_h = _fetch_hour_item(hour_inputs, h)
         inp_dot_h = _fetch_hour_item(hour_input_dots, h)
         static_h = _fetch_hour_item(hour_static, h) if has_static else None
@@ -7875,9 +8318,29 @@ def run_hourly_hvp(
             if hour_loss_aux is not None
             else jnp.asarray(h, dtype=jnp.int32)
         )
-        state_bar, u_bar_h, state_bar_dot, u_hvp_h, lh_val, lh_dot_val, bwd_diag_h = bwd_hvp_exec(
-            s_h, inp_h, static_h, aux_h, state_bar, s_dot_h, inp_dot_h, state_bar_dot
-        )
+        if jit_hour and not offload_steps_flag:
+            if compiled_bwd_hvp is None:
+                compiled_bwd_hvp = bwd_hvp_exec.lower(
+                    s_h, inp_h, static_h, aux_h, state_bar, s_dot_h, inp_dot_h, state_bar_dot
+                ).compile()
+                _check_compiled_reverse_memory(compiled_bwd_hvp, mode="hvp")
+                checked_rev_mem = True
+                if kernel_cache is not None:
+                    kernel_cache["compiled_bwd_hvp"] = compiled_bwd_hvp
+            elif not checked_rev_mem:
+                _check_compiled_reverse_memory(compiled_bwd_hvp, mode="hvp")
+                checked_rev_mem = True
+            state_bar, u_bar_h, state_bar_dot, u_hvp_h, lh_val, lh_dot_val, bwd_diag_h = (
+                compiled_bwd_hvp(
+                    s_h, inp_h, static_h, aux_h, state_bar, s_dot_h, inp_dot_h, state_bar_dot
+                )
+            )
+        else:
+            state_bar, u_bar_h, state_bar_dot, u_hvp_h, lh_val, lh_dot_val, bwd_diag_h = (
+                bwd_hvp_exec(
+                    s_h, inp_h, static_h, aux_h, state_bar, s_dot_h, inp_dot_h, state_bar_dot
+                )
+            )
         jax.block_until_ready((state_bar, u_bar_h, state_bar_dot, u_hvp_h, lh_val, lh_dot_val))
         rev_wall_s = time.perf_counter() - t_rev_h0
         print(_format_reverse_hour_telemetry("hvp", h, rev_wall_s), flush=True)

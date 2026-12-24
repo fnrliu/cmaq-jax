@@ -492,6 +492,8 @@ def compute_aero_optics_3d(
     zf: jax.Array,
     *,
     minchk: bool = True,
+    chunk_y: int | None = None,
+    checkpoint_chunks: bool = False,
 ) -> AeroOpticsOutput:
     """Compute 3D ``(nz, ny, nx, n_wl)`` aerosol optics and ``(ny, nx)`` 550 nm AOD.
 
@@ -504,6 +506,13 @@ def compute_aero_optics_3d(
         aero_state: 3D ``AeroState`` with leading shape ``(nz, ny, nx)``.
         zf: Full-level heights AGL, shape ``(nz, ny, nx)`` ``[m]``.
         minchk: Enforce CMAQ ``conmin`` concentration floors (default ``True``).
+        chunk_y: Optional horizontal row chunk size along ``ny``. When
+            ``1 <= chunk_y < ny``, scans chunks of ``chunk_y`` rows along ``y``
+            (edge-padding any remainder) so reverse-mode / HVP peak intermediates
+            scale with ``chunk_y`` instead of the full ``ny``.
+        checkpoint_chunks: If ``True``, wrap each scanned ``y``-chunk (or the
+            unchunked call when ``chunk_y`` is inactive) in ``jax.checkpoint``
+            so intermediates are rematerialized during reverse-mode AD / HVP.
 
     Returns:
         :class:`AeroOpticsOutput` with ``tau_aero/ssa_aero/g_aero/bext/bscat`` of
@@ -512,4 +521,60 @@ def compute_aero_optics_3d(
     """
     zf_arr = jnp.asarray(zf, dtype=jnp.float64)
     dz = jnp.concatenate([zf_arr[:1], zf_arr[1:] - zf_arr[:-1]], axis=0)
-    return compute_aero_optics(aero_table, optics_table, aero_state, dz, minchk=minchk)
+    nz, ny, nx = zf_arr.shape
+
+    def _eval(a_st: AeroState, dz_in: jax.Array) -> AeroOpticsOutput:
+        return compute_aero_optics(aero_table, optics_table, a_st, dz_in, minchk=minchk)
+
+    if chunk_y is None:
+        eval_fn = jax.checkpoint(_eval) if checkpoint_chunks else _eval
+        return eval_fn(aero_state, dz)
+
+    cy = int(chunk_y)
+    if cy < 1:
+        raise ValueError(f"chunk_y must be a positive integer or None, got {chunk_y}")
+    if cy >= ny:
+        eval_fn = jax.checkpoint(_eval) if checkpoint_chunks else _eval
+        return eval_fn(aero_state, dz)
+
+    n_chunks = (ny + cy - 1) // cy
+    ny_pad = n_chunks * cy
+    pad = ny_pad - ny
+
+    def _chunk_axis1(arr: jax.Array) -> jax.Array:
+        a = jnp.asarray(arr)
+        if pad > 0:
+            pad_w = tuple((0, pad) if d == 1 else (0, 0) for d in range(a.ndim))
+            a = jnp.pad(a, pad_w, mode="edge")
+        new_shape = (a.shape[0], n_chunks, cy) + a.shape[2:]
+        return jnp.moveaxis(a.reshape(new_shape), 1, 0)
+
+    aero_chunks = jax.tree_util.tree_map(_chunk_axis1, aero_state)
+    dz_chunks = _chunk_axis1(dz)
+
+    def _scan_body(_carry: None, chunk_in: tuple[AeroState, jax.Array]) -> tuple[None, AeroOpticsOutput]:
+        a_c, dz_c = chunk_in
+        return None, _eval(a_c, dz_c)
+
+    if checkpoint_chunks:
+        _scan_body = jax.checkpoint(_scan_body)
+
+    _, out_chunks = jax.lax.scan(_scan_body, None, (aero_chunks, dz_chunks))
+
+    def _unchunk_3d(arr: jax.Array) -> jax.Array:
+        # (n_chunks, nz, cy, nx, ...) -> (nz, ny, nx, ...)
+        merged = jnp.moveaxis(arr, 0, 1).reshape((nz, ny_pad, nx) + arr.shape[4:])
+        return merged[:, :ny, ...]
+
+    # aod_550: (n_chunks, cy, nx) -> (ny, nx)
+    aod_550 = out_chunks.aod_550.reshape((ny_pad, nx))[:ny, :]
+
+    return AeroOpticsOutput(
+        tau_aero=_unchunk_3d(out_chunks.tau_aero),
+        ssa_aero=_unchunk_3d(out_chunks.ssa_aero),
+        g_aero=_unchunk_3d(out_chunks.g_aero),
+        bext=_unchunk_3d(out_chunks.bext),
+        bscat=_unchunk_3d(out_chunks.bscat),
+        ext_550=_unchunk_3d(out_chunks.ext_550),
+        aod_550=aod_550,
+    )

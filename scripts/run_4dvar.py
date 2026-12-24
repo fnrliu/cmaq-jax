@@ -328,6 +328,9 @@ def main(argv: Sequence[str] | str | Path | None = None) -> FourDVarResult:
         checkpoint_operators=args.checkpoint_operators,
         vram_headroom_gb=args.vram_headroom_gb,
         max_vram_gb=args.max_vram_gb,
+        n_steps=args.steps_per_hour,
+        checkpoint_segments=args.checkpoint_segments,
+        offload_steps=bool(args.offload_steps),
     )
 
     aero_enabled = (not args.disable_aero) and (state0.aero is not None)
