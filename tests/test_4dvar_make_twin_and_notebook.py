@@ -308,8 +308,8 @@ def test_make_twin_obs_ebi_end_to_end_cpu(tmp_path: Path) -> None:
     assert float(np.max(np.abs(z_scores))) < 5.0
 
 
-def test_a100_4dvar_adjoint_check_notebook_valid_structure() -> None:
-    """A100 Colab notebook is valid nbformat 4 JSON with valid Python syntax and all required steps."""
+def test_a100_4dvar_adjoint_check_notebook_valid_structure(tmp_path: Path) -> None:
+    """A100 Colab notebook is valid nbformat 4 JSON with valid Python/YAML and 40 GB / 80 GB+ stages."""
     nb_path = REPO_ROOT / "notebooks" / "cmaq_jax_a100_4dvar_adjoint_check_colab.ipynb"
     assert nb_path.is_file()
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
@@ -328,10 +328,24 @@ def test_a100_4dvar_adjoint_check_notebook_valid_structure() -> None:
     marker_end = "\n'''\nPath('/content/run_a100_adjoint_check_step.py')"
     i0 = all_src.index(marker_start) + len(marker_start)
     i1 = all_src.index(marker_end, i0)
-    ast.parse(all_src[i0:i1])
+    helper_src = all_src[i0:i1]
+    ast.parse(helper_src)
 
     for token in (
         "A100",
+        "START_HOUR       = 17",
+        "WINDOW_HOURS     = 2",
+        "MEM_FRACTION     = 0.95",
+        "XLA_PYTHON_CLIENT_MEM_FRACTION={MEM_FRACTION}",
+        "offload_steps: true",
+        "chem_chunk_size: auto",
+        "aero_chunk_z: auto",
+        "phot_chunk_y: auto",
+        "cld_chunk_y: auto",
+        "MemAvailable",
+        "MIN_REQUIRED_RAM_GIB",
+        "RUN_NO_OFFLOAD_COMPARE",
+        "NO_OFFLOAD_MIN_VRAM_GIB = 78.0",
         "ros3_dt_min: 1.0e-15",
         "NOX_LOW",
         "NOX_LIGHTNING",
@@ -340,9 +354,107 @@ def test_a100_4dvar_adjoint_check_notebook_valid_structure() -> None:
         "tropomi_no2",
         "evaluate_only: true",
         "PERTURB_DELTA    = 0.05",
-        "step1_ros3_restart_h11",
-        "step2_adjoint_h11_18",
+        "step1_ros3_restart_h",
+        "step2_adjoint_offload_h",
         "step3_fwd_perturb",
+        "step4_adjoint_no_offload_h",
         "adjoint_vs_fd_comparison.txt",
+        "offload_vs_no_offload_comparison.txt",
     ):
         assert token in all_src, f"Expected token {token!r} in A100 Colab notebook"
+
+    # Parse rendered ADJOINT_CHECK_YAML through scripts/run_4dvar.py to validate schema & defaults
+    y_start = "ADJOINT_CHECK_YAML = f'''"
+    y_end = "\n'''\nPath('/content/cfg_step2_adjoint.yaml')"
+    yi0 = all_src.index(y_start) + len(y_start)
+    yi1 = all_src.index(y_end, yi0)
+    yaml_tmpl = all_src[yi0:yi1]
+    rendered_yaml = eval(  # noqa: S307 - formatting notebook template with static constants
+        f"f'''{yaml_tmpl}'''",
+        {
+            "LOCAL_BUNDLE": str(tmp_path / "bundle"),
+            "LOCAL_OBS": str(tmp_path / "obs"),
+            "OUT_ROOT": str(tmp_path / "out"),
+            "CACHE_DIR": str(tmp_path / "cache"),
+            "START_HOUR": 17,
+            "WINDOW_HOURS": 2,
+            "STEPS_PER_HOUR": 12,
+        },
+    )
+    cfg_file = tmp_path / "cfg_step2_adjoint.yaml"
+    cfg_file.write_text(rendered_yaml, encoding="utf-8")
+    r4d = _load_script("scripts/run_4dvar.py", "_test_r4d_nb")
+    _, rargs, icfg, _ = r4d._parse_4dvar_config([str(cfg_file)])
+    assert rargs.start_hour == 17
+    assert rargs.hours == 2
+    assert rargs.steps_per_hour == 12
+    assert rargs.offload_steps is True
+    assert rargs.chem_chunk_size == "auto"
+    assert rargs.aero_chunk_z == "auto"
+    assert rargs.phot_chunk_y == "auto"
+    assert rargs.cld_chunk_y == "auto"
+    assert rargs.ros3_dt_min == 1.0e-15
+    assert icfg.control_z_ranges_km == {
+        "NOX_LOW": (None, 4.0),
+        "NOX_LIGHTNING": (4.0, None),
+    }
+
+    # Smoke-test embedded helper's compare and compare-offload commands
+    helper_file = tmp_path / "helper.py"
+    helper_file.write_text(helper_src, encoding="utf-8")
+    hspec = importlib.util.spec_from_file_location("_test_a100_helper", helper_file)
+    assert hspec is not None and hspec.loader is not None
+    hmod = importlib.util.module_from_spec(hspec)
+    hspec.loader.exec_module(hmod)
+
+    off_dir = tmp_path / "off"
+    no_dir = tmp_path / "no_off"
+    off_dir.mkdir()
+    no_dir.mkdir()
+    for d, off_flag, peak_gib, h18_s, h17_s, eps in (
+        (off_dir, True, 31.4, 210.0, 95.0, 1.0e-9),
+        (no_dir, False, 38.9, 175.0, 62.0, 0.0),
+    ):
+        (d / "adjoint_result.json").write_text(
+            json.dumps(
+                {
+                    "status": "ok",
+                    "offload_steps": off_flag,
+                    "J_obs": 120.5 + eps,
+                    "grad_by_group": {"NOX_LOW": -42.0 + eps, "NOX_LIGHTNING": -8.5 - eps},
+                    "ros3_unfinished_cells": 0,
+                    "wall_s": h18_s + h17_s + 40.0,
+                    "start_hour": 17,
+                    "n_hours": 2,
+                    "rev_hour_wall_s": {"h18": h18_s, "h17": h17_s},
+                    "peak_vram_gib": peak_gib,
+                    "resolved_chunks": {"chem_chunk_size": 1920, "aero_chunk_z": 7},
+                }
+            )
+        )
+        np.savez(
+            d / "adjoint_grads.npz",
+            group_names=np.asarray(["NOX_LOW", "NOX_LIGHTNING"], dtype=str),
+            hour_grads=np.full((2, 2, 2, 2), -5.0 + eps, dtype=np.float64),
+            grad_spatial=np.full((2, 2, 2), -10.0 + 2 * eps, dtype=np.float64),
+            J_obs=np.asarray(120.5 + eps, dtype=np.float64),
+        )
+
+    from types import SimpleNamespace
+
+    cmp_off_json = tmp_path / "offload_vs_no_offload.json"
+    cmp_off_txt = tmp_path / "offload_vs_no_offload.txt"
+    hmod.cmd_compare_offload(
+        SimpleNamespace(
+            offload_dir=str(off_dir),
+            no_offload_dir=str(no_dir),
+            out_json=str(cmp_off_json),
+            out_txt=str(cmp_off_txt),
+        )
+    )
+    cmp_off = json.loads(cmp_off_json.read_text())
+    assert cmp_off["peak_vram_saved_gib"] == 7.5
+    assert cmp_off["hour_grads_l2_rel_diff"] < 1.0e-8
+    txt = cmp_off_txt.read_text()
+    assert "Peak VRAM:" in txt and "Rev Hour" in txt and "h18" in txt and "h17" in txt
+
