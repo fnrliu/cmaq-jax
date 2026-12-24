@@ -153,6 +153,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "'exact' solves exact simultaneous equilibrium in O7 while keeping CALCM8 on."
         ),
     )
+    p.add_argument(
+        "--isorropia-p13",
+        type=str,
+        choices=("exact", "cmaq"),
+        default="exact",
+        help=(
+            "Forward-mode ISORROPIA II solver in crustal-rich subcase P13 (SO4RAT>=2, CRNARAT>=2, CRRAT>2): "
+            "'exact' (default) solves exact simultaneous gas-aerosol equilibrium; "
+            "'cmaq' reproduces CMAQ v6.0 CALCP13 (isofwd.f:11572-11862), which holds the chloride and nitrate "
+            "of its pre-allocated Na, Ca, K and Mg salts as non-volatile."
+        ),
+    )
     _ros3_def = ROS3Config()
     p.add_argument("--rtol", type=float, default=_ros3_def.rtol, help="ROS3 relative tolerance.")
     p.add_argument("--atol", type=float, default=_ros3_def.atol, help="ROS3 absolute tolerance.")
@@ -407,6 +419,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             isorropia_compat=isorropia_compat_from_config(
                 isorropia_reverse_bugfix=args.isorropia_reverse_bugfix,
                 isorropia_sulfate_poor=args.isorropia_sulfate_poor,
+                isorropia_p13=args.isorropia_p13,
             ),
             enable_grav_setl=grav_setl_enabled,
             enable_pvo3=pvo3_enabled,
@@ -541,6 +554,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
                 "aqchem_smooth_ph": bool(args.aqchem_smooth_ph),
                 "isorropia_reverse_bugfix": bool(args.isorropia_reverse_bugfix),
                 "isorropia_sulfate_poor": str(args.isorropia_sulfate_poor),
+                "isorropia_p13": str(args.isorropia_p13),
                 "enable_sfc_hono": bool(sfc_hono_enabled),
                 "hadv_cfl": float(args.hadv_cfl),
                 "enable_pvo3": bool(pvo3_enabled),

@@ -1219,6 +1219,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--isorropia-p13",
+        type=str,
+        choices=("exact", "cmaq"),
+        default="exact",
+        help=(
+            "Forward-mode ISORROPIA II solver in crustal-rich subcase P13 (SO4RAT>=2, CRNARAT>=2, CRRAT>2): "
+            "'exact' (default) solves exact simultaneous gas-aerosol equilibrium; "
+            "'cmaq' reproduces CMAQ v6.0 CALCP13 (isofwd.f:11572-11862), which holds the chloride and nitrate "
+            "of its pre-allocated Na, Ca, K and Mg salts as non-volatile."
+        ),
+    )
+    p.add_argument(
         "--enable-sfc-hono",
         type=parse_bool_or_auto,
         default="auto",
@@ -1785,6 +1797,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
     iso_compat = isorropia_compat_from_config(
         isorropia_reverse_bugfix=args.isorropia_reverse_bugfix,
         isorropia_sulfate_poor=args.isorropia_sulfate_poor,
+        isorropia_p13=args.isorropia_p13,
     )
 
     if args.chem_solver == "ebi" and args.mode != "forward":
@@ -1836,6 +1849,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "enable_sfc_hono": bool(sfc_hono_enabled),
         "isorropia_reverse_bugfix": bool(args.isorropia_reverse_bugfix),
         "isorropia_sulfate_poor": str(args.isorropia_sulfate_poor),
+        "isorropia_p13": str(args.isorropia_p13),
         "aero_icbc_check": bool(args.aero_icbc_check),
         "bc_aero_m2wet": bool(args.bc_aero_m2wet),
         "bc_aero_m2use": bool(args.bc_aero_m2use),
@@ -1993,7 +2007,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         f"phot_aero={phot_aero_optics_enabled}, "
         f"online_aero_depv={online_aero_depv_enabled}, abflux={abflux_enabled}, "
         f"pvo3={pvo3_enabled}, sfc_hono={sfc_hono_enabled}, isorropia_reverse_bugfix={args.isorropia_reverse_bugfix}, "
-        f"isorropia_sulfate_poor={args.isorropia_sulfate_poor}, "
+        f"isorropia_sulfate_poor={args.isorropia_sulfate_poor}, isorropia_p13={args.isorropia_p13}, "
         f"aqchem_smooth_ph={aqchem_smooth_ph}, volinorg_stop_grad_coarse_rev={volinorg_stop_grad_coarse_rev})",
         flush=True,
     )
@@ -2055,6 +2069,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "sfc_hono_enabled": sfc_hono_enabled,
         "isorropia_reverse_bugfix": bool(args.isorropia_reverse_bugfix),
         "isorropia_sulfate_poor": str(args.isorropia_sulfate_poor),
+        "isorropia_p13": str(args.isorropia_p13),
         "aero_icbc_check": bool(args.aero_icbc_check),
         "bc_aero_m2wet": bool(args.bc_aero_m2wet),
         "bc_aero_m2use": bool(args.bc_aero_m2use),
