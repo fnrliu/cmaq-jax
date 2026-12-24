@@ -1,0 +1,6 @@
+# Example config for tools/parity/isorropia_surface_replay.py (paths are placeholders).
+inputs: /path/to/replay_inputs.npz        # W (48,80,100,8) [mol m^-3] Na,SO4,NH4,NO3,Cl,Ca,K,Mg; RH; T
+fortran_bin: /path/to/eval_isorropia      # CMAQ v6.0 ISORROPIA II driver (tests/test_isorropia.py protocol)
+output: /path/to/replay_result.json
+fortran: {iacalc: 0, nsweep: 50, maxit: 500, eps: 1.0e-10, epsact: 1.0e-6}
+chunk: 2048
