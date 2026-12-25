@@ -107,7 +107,7 @@ def test_permutation_keys(problem, model) -> None:
     """NO key on the first step, 3x3 maximum then own count afterwards, stable for ties."""
     conc = problem[0].conc
     no = model.mech.species_index["NO"]
-    by_no = np.argsort(np.asarray(conc[..., no]).ravel(), kind="stable")
+    by_no = np.argsort(-np.asarray(conc[..., no]).ravel(), kind="stable")
     assert _chem_sort_permutation("none", conc, no, None) is None
     np.testing.assert_array_equal(_chem_sort_permutation("no_conc", conc, no, None), by_no)
     first = jnp.full((NZ, NY, NX), -1, jnp.int32)
@@ -117,7 +117,7 @@ def test_permutation_keys(problem, model) -> None:
     hi = np.zeros_like(cnt)
     for k, j, i in np.ndindex(cnt.shape):
         hi[k, j, i] = cnt[k, max(j - 1, 0): j + 2, max(i - 1, 0): i + 2].max()
-    want = np.argsort((1000 * hi + cnt).ravel(), kind="stable")
+    want = np.argsort(-(1000 * hi + cnt).ravel(), kind="stable")
     np.testing.assert_array_equal(
         _chem_sort_permutation("step_count", conc, no, jnp.asarray(cnt)), want
     )

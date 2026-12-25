@@ -1822,7 +1822,8 @@ def _chem_sort_permutation(
     """Return the cell order that groups similar chemistry cost, or ``None`` for grid order.
 
     The order only decides which cells share a chunk. It has no derivative, so the key is
-    wrapped in ``stop_gradient``. The sort is stable, so equal keys stay in grid order.
+    wrapped in ``stop_gradient``. The largest key comes first, so a partly filled last chunk
+    holds the cheapest cells. The sort is stable, so equal keys stay in grid order.
 
     Args:
         chem_sort: ``"none"``, ``"no_conc"`` or ``"step_count"``.
@@ -1857,7 +1858,7 @@ def _chem_sort_permutation(
         hi = jnp.maximum(jnp.maximum(hi[:, :, :-2], hi[:, :, 1:-1]), hi[:, :, 2:])
         cnt_key = (1000 * hi + cnt).reshape((-1,)).astype(jnp.float64)
         key = jnp.where(jnp.min(cnt) >= 0, cnt_key, key)
-    return jnp.argsort(jax.lax.stop_gradient(key), stable=True)
+    return jnp.argsort(-jax.lax.stop_gradient(key), stable=True)
 
 
 @op_scope("chem")
