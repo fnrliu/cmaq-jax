@@ -103,6 +103,30 @@ def test_sorted_chemistry_matches_grid_order(model, problem, solver, chunk) -> N
             assert int(out[2]) == int(ref[2])
 
 
+def test_backup_cell_position_is_in_grid_order(model, problem) -> None:
+    """`ebi_nbkups_idx` names the first grid cell with the most EBI step halvings, ties included."""
+    st, met, grid = problem
+    spc = model.mech.species_index
+    conc = np.array(st.conc)
+    flat = conc.reshape(-1, conc.shape[-1])
+    for cell, no in ((5, 1.0e-3), (13, 5.0e-3), (20, 2.0e-3)):
+        flat[cell] = flat[5]  # identical stiff cells apart from their place in the NO order
+        for name, v in (("ISOP", 10.0), ("PAR", 2.0), ("FORM", 1.0), ("SO2", 50.0), ("NO", no)):
+            flat[cell, spc[name]] = v
+    stiff = (State3D.from_conc(jnp.asarray(conc)), met, grid)
+    ref = _chem(model, stiff, "ebi", chunk_size=7)
+    assert int(ref[1].max_nbkups) > 0 and int(ref[2]) >= 0
+    for kw in (
+        {"chem_sort": "no_conc"},
+        {"chem_sort": "step_count", "step_counts": ref[-1]},
+    ):
+        out = _chem(model, stiff, "ebi", chunk_size=7, **kw)
+        assert int(out[1].max_nbkups) == int(ref[1].max_nbkups)
+        assert int(out[2]) == int(ref[2])
+        np.testing.assert_array_equal(out[-1], ref[-1])
+        np.testing.assert_allclose(out[0], ref[0], rtol=1.0e-12, atol=0.0)
+
+
 def test_permutation_keys(problem, model) -> None:
     """NO key on the first step, 3x3 maximum then own count afterwards, stable for ties."""
     conc = problem[0].conc
