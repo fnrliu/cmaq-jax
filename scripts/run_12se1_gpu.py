@@ -1684,6 +1684,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         nx=nx,
         mode=args.mode,
         precision=args.precision,
+        chem_solver=args.chem_solver,
         chem_chunk_size=args.chem_chunk_size,
         aero_chunk_z=args.aero_chunk_z,
         phot_chunk_y=args.phot_chunk_y,

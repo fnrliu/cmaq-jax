@@ -417,9 +417,9 @@ def test_hardware_auto_chunk_profile_continuous_scaling_and_overrides():
     p_t4, p_l4, p_a100, p_h100, p_h200, p_b200 = fwd_profiles
     # Forward mode keeps no reverse tape, so rematerialization stays off even on small GPUs
     assert p_t4.checkpoint_chunks is False and p_t4.checkpoint_operators is False
-    # Chemistry chunk = min(memory cap, ~18 cells per SM): L4 (58 SMs) -> 1024, H200 (132 SMs) -> 2368
-    assert (p_l4.chem_chunk_size, p_l4.chem_chunk_basis) == (1024, "speed")
-    assert (p_h200.chem_chunk_size, p_h200.chem_chunk_basis) == (2368, "speed")
+    # Forward ROS3: 72 cells per SM, or 26 on GPUs with slow float64 (L4)
+    assert (p_l4.chem_chunk_target, p_l4.chem_chunk_basis) == (1508, "speed")
+    assert (p_h200.chem_chunk_target, p_h200.chem_chunk_basis) == (9504, "speed")
     assert p_t4.chem_chunk_size < p_l4.chem_chunk_size < p_a100.chem_chunk_size < p_h100.chem_chunk_size
     assert p_h200.aero_chunk_z == 35 and p_h200.phot_chunk_y == 80
     assert p_h200.checkpoint_chunks is False and p_h200.checkpoint_operators is False
@@ -933,3 +933,41 @@ def test_phot_aero_optics_yaml_config(tmp_path: Path):
             run_mod.build_arg_parser(), [str(root / cfg_rel)], section="run", required_fields=("bundle_dir", "output_dir")
         )
         assert a.phot_aero_optics is True
+
+
+def test_chem_chunk_rule_by_solver_gpu_mode_and_grid():
+    """The chemistry speed target follows GPU, solver and mode; the grid acts only through memory."""
+    from cmaq_jax.hardware import HardwareInfo, _has_fast_fp64, resolve_auto_chunk_profile
+
+    def gpu(kind, vram, sm):
+        return HardwareInfo(platform="gpu", device_kind=kind, vram_gb=vram, cpu_ram_gb=64.0,
+                            cpu_count=8, sm_count=sm, sm_source="pjrt")
+
+    l4, a100 = gpu("NVIDIA L4", 22.5, 58), gpu("NVIDIA A100-SXM4-40GB", 39.5, 108)
+    gh200 = gpu("NVIDIA GH200 480GB", 95.0, 132)
+
+    def prof(hw, solver, mode="forward", grid=(35, 80, 100)):
+        nz, ny, nx = grid
+        return resolve_auto_chunk_profile(nz=nz, ny=ny, nx=nx, mode=mode, hardware=hw, chem_solver=solver)
+
+    # Within 12% of the sizes measured fastest on the L4 and A100
+    for hw, solver, best in ((l4, "ebi", 4096), (l4, "ros3", 1536), (a100, "ebi", 8192), (a100, "ros3", 8192)):
+        p = prof(hw, solver)
+        assert p.chem_chunk_basis == "speed"
+        assert abs(p.chem_chunk_size - best) <= 0.12 * best, (hw.device_kind, solver, p.chem_chunk_size)
+    # Sensitivity modes keep the previous, smaller target
+    assert prof(gh200, "ros3", mode="adjoint").chem_chunk_target == 2376
+    assert prof(gh200, "ros3", mode="ddm").chem_chunk_target == 2376
+    # The target does not depend on the grid; a very large grid can only lower the chunk
+    small, conus = prof(gh200, "ebi", grid=(30, 80, 89)), prof(a100, "ebi", grid=(35, 299, 459))
+    assert small.chem_chunk_target == prof(gh200, "ebi").chem_chunk_target
+    assert conus.chem_chunk_target == prof(a100, "ebi").chem_chunk_target
+    assert conus.chem_chunk_size <= prof(a100, "ebi").chem_chunk_size
+    assert prof(a100, "ebi", grid=(1, 4, 5)).chem_chunk_size == 20  # never more than the grid
+    # float64 class by name
+    for kind in ("NVIDIA A100-SXM4-40GB", "NVIDIA H100 NVL", "NVIDIA GH200 480GB", "Tesla V100-SXM2-16GB", "NVIDIA B200"):
+        assert _has_fast_fp64(kind), kind
+    for kind in ("NVIDIA L4", "NVIDIA L40S", "Tesla T4", "NVIDIA A10G", "NVIDIA RTX A3000", "NVIDIA GeForce RTX 4090", "gpu"):
+        assert not _has_fast_fp64(kind), kind
+    with pytest.raises(ValueError, match="chem_solver"):
+        prof(l4, "gear")

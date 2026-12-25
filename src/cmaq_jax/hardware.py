@@ -9,9 +9,10 @@ from estimated usable memory, domain shape ``(nz, ny, nx)``, execution mode
 (``fp64``, ``mixed``).
 
 The chemistry chunk is the smaller of a memory cap and a speed target. Each chunk
-runs ROS3 until its stiffest cell finishes, so beyond the size that keeps the GPU's
-streaming multiprocessors (SMs) busy, larger chunks only add lockstep waste. The
-speed target scales with the GPU's SM count (see ``_CHEM_CELLS_PER_SM``).
+runs the gas solver until its stiffest cell finishes, so beyond the size that keeps the
+GPU's streaming multiprocessors (SMs) busy, larger chunks only add lockstep waste. The
+speed target scales with the GPU's SM count and does not depend on the grid. The grid
+matters only through the memory cap (see ``_chem_cells_per_sm``).
 
 Any parameter explicitly overridden by the user in YAML (non-``None``, non-``"auto"``)
 takes precedence over the auto-tuned value.
@@ -97,12 +98,19 @@ _CLD_GB_PER_ROW_REF: float = 0.075       # RESCLD + CONVCLD_ACM + AQCHEM per 100
 _REF_HORIZ_CELLS: float = 8000.0  # 12SE1 ny*nx = 80*100
 _REF_NX: float = 100.0            # 12SE1 nx = 100
 _CHEM_MIN_CHUNK: int = 256
-# Speed-optimal chemistry chunk ~= cells needed to keep every SM busy. Calibrated on an
-# NVIDIA L4 (58 SMs), 12SE1 cb6r5_ae7_aq, mixed precision, forward mode (hour-1 wall time,
-# other chunks auto): 512 cells +11%, 1024 best, 2048 +5%, 4096 +16%, 9344 (memory-max) +26%.
-# 1024 / 58 ~= 18 cells per SM. Provisional for other GPUs, mechanisms and modes until
-# calibrated (e.g. an H200 sweep); explicit ``chem_chunk_size`` always overrides it.
-_CHEM_CELLS_PER_SM: float = 18.0
+# Speed-optimal chemistry chunk, in cells per SM. Measured on one captured 12SE1 17 UTC
+# chemistry step (cb6r5_ae7_aq, fp64), best size of each sweep:
+#   L4   (58 SMs):  EBI 4096 (71 per SM), ROS3 1536 (26 per SM; 1024 is 1% slower, 4096 20%)
+#   A100 (108 SMs): EBI 8192 (76 per SM), ROS3 6144-12288 (57-114 per SM, within 2%)
+# ROS3 is dominated by float64 arithmetic, which saturates GPUs with slow float64 (L4 and
+# other graphics-class chips) at small chunks. H100/H200/GH200/B200 are not measured yet.
+# An explicit ``chem_chunk_size`` always overrides these values.
+_CHEM_CELLS_PER_SM_FWD: float = 72.0
+_CHEM_CELLS_PER_SM_FWD_ROS3_SLOW_FP64: float = 26.0
+# DDM/HDDM/adjoint/HVP hold extra derivative arrays per cell and have not been swept.
+_CHEM_CELLS_PER_SM_SENS: float = 18.0
+# GPUs whose float64 rate is 1/2 to 1/3 of float32. Any other GPU is treated as slow.
+_FAST_FP64_KIND = re.compile(r"(?<![A-Z0-9])(?:V100|A30|A100|A800|G?H100|H800|G?H200|G?B200)(?![0-9])")
 # CPU has no SM count; small chunks also limit lockstep cost there (provisional).
 _CPU_CHEM_TARGET_CELLS: int = 1024
 # Fallback SM counts by device name (checked in order; more specific names first).
@@ -280,12 +288,29 @@ def _resolve_sm_count(device: Any | None, device_kind: str) -> tuple[int | None,
     return None, None
 
 
-def _chem_speed_target(hw: "HardwareInfo") -> int | None:
+def _has_fast_fp64(device_kind: str) -> bool:
+    """Whether the GPU model has full-rate (data-center class) ``float64`` hardware."""
+    return _FAST_FP64_KIND.search(str(device_kind).upper()) is not None
+
+
+def _chem_cells_per_sm(device_kind: str, *, mode: str, chem_solver: str) -> float:
+    """Chemistry cells per SM that gave the shortest wall time (see the constants above)."""
+    if mode != "forward":
+        return _CHEM_CELLS_PER_SM_SENS
+    if chem_solver == "ros3" and not _has_fast_fp64(device_kind):
+        return _CHEM_CELLS_PER_SM_FWD_ROS3_SLOW_FP64
+    return _CHEM_CELLS_PER_SM_FWD
+
+
+def _chem_speed_target(
+    hw: "HardwareInfo", *, mode: str = "forward", chem_solver: str = "ros3"
+) -> int | None:
     """Speed-optimal chemistry chunk target in cells (``None`` if unknown)."""
     if hw.platform == "gpu":
         n_sm = hw.sm_count if hw.sm_count else _parse_sm_count_from_device_kind(hw.device_kind)
         if n_sm:
-            return max(_CHEM_MIN_CHUNK, int(round(_CHEM_CELLS_PER_SM * float(n_sm))))
+            per_sm = _chem_cells_per_sm(hw.device_kind, mode=mode, chem_solver=chem_solver)
+            return max(_CHEM_MIN_CHUNK, int(round(per_sm * float(n_sm))))
         return None
     if hw.platform == "cpu":
         return _CPU_CHEM_TARGET_CELLS
@@ -531,6 +556,7 @@ def resolve_auto_chunk_profile(
     nx: int,
     mode: str = "forward",
     precision: str = "fp64",
+    chem_solver: str = "ros3",
     hardware: HardwareInfo | None = None,
     chem_chunk_size: int | str | None = "auto",
     aero_chunk_z: int | str | None = "auto",
@@ -546,8 +572,9 @@ def resolve_auto_chunk_profile(
     Scales smoothly with device memory (16 GB T4, 24 GB L4, 40 GB A100, 80-94 GB H100,
     141 GB H200, 192 GB B200+, or CPU host RAM), domain dimensions ``(nz, ny, nx)``,
     mode (``forward``, ``ddm``, ``hddm``, ``adjoint``, ``hvp``), and precision
-    (``fp64``, ``mixed``). Explicit user overrides (non-``None``, non-``"auto"``)
-    always take precedence.
+    (``fp64``, ``mixed``). ``chem_solver`` (``ros3``, ``ebi``) selects the chemistry
+    speed target. Explicit user overrides (non-``None``, non-``"auto"``) always take
+    precedence.
 
     Shared-GPU headroom controls:
         - ``vram_headroom_gb``: Extra GiB reserved before chunk sizing (default ``0.0``).
@@ -567,6 +594,9 @@ def resolve_auto_chunk_profile(
     n_cells = nz_i * ny_i * nx_i
     mode_l = str(mode).strip().lower()
     prec_l = str(precision).strip().lower()
+    solver_l = str(chem_solver).strip().lower()
+    if solver_l not in ("ros3", "ebi"):
+        raise ValueError(f"chem_solver must be 'ros3' or 'ebi', got {chem_solver!r}")
     is_rev = mode_l in ("adjoint", "hvp")
 
     prec_mult = 0.65 if prec_l == "mixed" else 1.0
@@ -599,7 +629,7 @@ def resolve_auto_chunk_profile(
 
     # Continuous operator chunk sizing with balanced scan tightening (minimizes lax.scan padding)
     raw_chem_mem = eff_op_budget_gb / _CHEM_GB_PER_CELL
-    chem_target = _chem_speed_target(hw)
+    chem_target = _chem_speed_target(hw, mode=mode_l, chem_solver=solver_l)
     if chem_target is not None and chem_target < raw_chem_mem:
         raw_chem, chem_basis = float(chem_target), "speed"
     else:

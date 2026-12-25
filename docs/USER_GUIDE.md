@@ -195,16 +195,16 @@ See [`notebooks/cmaq_jax_12se1_colab.ipynb`](../notebooks/cmaq_jax_12se1_colab.i
 
 With `chem_chunk_size: auto` (the default), the chemistry chunk is the smaller of two limits:
 
-- **Speed target:** about 18 cells per streaming multiprocessor (SM), read from the GPU at startup (L4: 58 SMs → `1024`; H100/H200: 132 SMs → `2368`; B200: 148 SMs → `2624`). Each chunk runs ROS3 until its stiffest cell finishes, so once a chunk keeps every SM busy, making it larger only adds waiting. On an L4 (12SE1, `cb6r5_ae7_aq`, `mixed`, forward), hour-1 wall time was lowest at `1024` cells: `512` was 11% slower, `2048` 5%, `4096` 16%, and the old memory-maximal `9344` 26% slower. The 18-cells-per-SM constant is provisional for other GPUs until measured there.
+- **Speed target:** a number of cells per streaming multiprocessor (SM), read from the GPU at startup. For forward runs it is 72 cells per SM, or 26 for `ROS3` on GPUs with slow `float64` (L4, L40, T4, A10 and RTX cards). `ddm`, `hddm`, `adjoint` and `hvp` use 18. The target does not depend on the grid. On one captured 12SE1 midday step (`fp64`), the fastest sizes were `4096` (`EBI`) and `1536` (`ROS3`) on an L4, and `8192` (`EBI`) and `6144` to `12288` (`ROS3`) on an A100. H100, H200, GH200 and B200 have not been measured. To measure a GPU, run `tools/chem_sort/time_chem.py`.
 - **Memory cap:** the largest chunk that fits the memory budget. It applies for second-order modes on small GPUs and for large domains (e.g. `12US1` on an 80 GB GPU).
 
 `run_summary.json` records which limit applied (`chem_chunk_basis`: `speed`, `memory` or `user`) and the GPU's SM count. Rematerialization (`checkpoint_chunks`, `checkpoint_operators`) is turned on automatically only for `adjoint` and `hvp`, the modes that have a reverse pass. An explicit `chem_chunk_size` always overrides `auto`.
 
 | GPU / Device | Recommended Precision | Forward `chem_chunk_size` | Adjoint / HVP `chem_chunk_size` | Notes |
 | :--- | :---: | ---: | ---: | :--- |
-| **NVIDIA H100 / H200** | `fp64` | `auto` (`2368`, not yet measured) | `auto` | Archived H100 NVL run: `28.1 s/hr` warm `fp64` on 12SE1 with chem `16384`; a chunk-size sweep is pending. The 12SE1 reverse hour needs about 55 GB. |
-| **NVIDIA A100 40–80 GB** | `fp64` | `auto` (`1920`) | `auto` | Measured on A100 80 GB, 48h 12SE1 `fp64` forward: `28.8 s/hr` with `EBI`, `46.3 s/hr` with `ROS3`. |
-| **NVIDIA L4 24 GB** | `fp64` | `1024` (measured best) | not feasible for 12SE1 | 48h 12SE1 `fp64` `EBI` forward: `126 s/hr`, `12.5 GB` peak, run with `XLA_PYTHON_CLIENT_MEM_FRACTION=0.92`. `mixed` remains an option to save memory. The 12SE1 adjoint/HVP reverse hour (about 55 GB) does not fit. |
+| **NVIDIA H100 / H200** | `fp64` | `auto` (about `9300`, not yet measured) | `auto` | Archived H100 NVL run: `28.1 s/hr` warm `fp64` on 12SE1 with chem `16384`; a chunk-size sweep is pending. The 12SE1 reverse hour needs about 55 GB. |
+| **NVIDIA A100 40–80 GB** | `fp64` | `auto` (about `7600`) | `auto` | 48h 12SE1 `fp64` forward with `chem_sort: step_count`: `17.0 s/hr` with `EBI` (A100 40 GB, chunk `8192`), `29.6 s/hr` with `ROS3` (chunk `6144`). |
+| **NVIDIA L4 24 GB** | `fp64` | `auto` (about `4100` `EBI`, `1500` `ROS3`) | not feasible for 12SE1 | 48h 12SE1 `fp64` `EBI` forward with `chem_sort: step_count`: `61.5 s/hr`, `12.3 GB` peak. `mixed` remains an option to save memory. The 12SE1 adjoint/HVP reverse hour (about 55 GB) does not fit. |
 | **CPU (testing)** | `fp64` | `auto` (`1024`) | `auto` | Small bundles only. |
 
 ---

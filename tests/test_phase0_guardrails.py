@@ -764,9 +764,12 @@ def test_gpu_sm_count_detection_and_speed_target() -> None:
 
     l4 = HardwareInfo(platform="gpu", device_kind="NVIDIA L4", vram_gb=16.5, cpu_ram_gb=53.0, cpu_count=12,
                       sm_count=58, sm_source="cudart")
-    assert _chem_speed_target(l4) == 1044  # 18 cells/SM x 58 SMs, before 64-alignment
+    # cells per SM x 58 SMs, before 64-alignment
+    assert _chem_speed_target(l4, mode="adjoint") == 1044  # 18: sensitivity modes
+    assert _chem_speed_target(l4) == 1508  # 26: forward ROS3 on a GPU with slow float64
+    assert _chem_speed_target(l4, chem_solver="ebi") == 4176  # 72: forward EBI
     p = resolve_auto_chunk_profile(nz=35, ny=80, nx=100, mode="forward", precision="mixed", hardware=l4)
-    assert (p.chem_chunk_size, p.chem_chunk_basis, p.chem_chunk_target) == (1024, "speed", 1044)
+    assert (p.chem_chunk_basis, p.chem_chunk_target) == ("speed", 1508)
     assert p.checkpoint_chunks is False and p.checkpoint_operators is False
     assert "[speed, 58 SMs]" in format_auto_chunk_summary(p)
 
