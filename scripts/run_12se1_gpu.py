@@ -1074,6 +1074,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--chem-sort",
+        type=str,
+        choices=("none", "no_conc", "step_count"),
+        default="none",
+        help=(
+            "Which cells share a chemistry chunk (speed only): 'none' (default, grid order), "
+            "'no_conc' (sorted by NO) or 'step_count' (sorted by the last step's solver count)."
+        ),
+    )
+    p.add_argument(
         "--rtol",
         type=float,
         default=_DEFAULT_ROS3.rtol,
@@ -1429,6 +1439,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
     spc = model.mech.species_index
     o3_idx = spc["O3"]
     no2_idx = spc["NO2"]
+    no_idx = spc.get("NO")
     hono_idx = spc.get("HONO")
     hno3_idx = spc.get("HNO3")
 
@@ -1907,6 +1918,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             dt_sec=args.dt_sec,
             ros3_config=ros3_cfg,
             chem_solver=args.chem_solver,
+            chem_sort=args.chem_sort,
+            no_idx=no_idx,
             sparse_pattern=model.sparse_lu,
             chem_chunk_size=chem_chunk,
             chem_checkpoint_chunks=ckpt_chunks,
@@ -2034,6 +2047,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "hardware_work_budget_gb": round(chunk_profile.work_budget_gb, 2),
         "gpu_sm_count": chunk_profile.hardware.sm_count,
         "gpu_sm_source": chunk_profile.hardware.sm_source,
+        "chem_sort": str(args.chem_sort),
         "chem_chunk_basis": chunk_profile.chem_chunk_basis,
         "chem_chunk_target": chunk_profile.chem_chunk_target,
         "grid_shape": [nz, ny, nx],

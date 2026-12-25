@@ -140,6 +140,10 @@ from .volinorg import AERO_DYN_TSTEP
 from .zadv import zadv_coupled_step
 from cmaq_jax.profiling import op_scope
 
+# Which cells share a chemistry chunk (speed only; see `_chem_sort_permutation`).
+ChemSortMode = Literal["none", "no_conc", "step_count"]
+CHEM_SORT_MODES: tuple[str, ...] = ("none", "no_conc", "step_count")
+
 SplittingScheme = Literal["strang", "sequential"]
 PrecisionMode = Literal["fp64", "mixed"]
 
@@ -1802,6 +1806,60 @@ def _merge_opt_ebi_step_diagnostics(
     return _merge_ebi_step_diagnostics(acc, inc_norm)
 
 
+def _initial_chem_step_counts(chem_sort: ChemSortMode, conc: jax.Array) -> jax.Array | None:
+    """Return the "no previous step" counts that start a step loop, or ``None`` if not needed."""
+    if chem_sort != "step_count":
+        return None
+    return jnp.full(conc.shape[:3], -1, dtype=jnp.int32)
+
+
+def _chem_sort_permutation(
+    chem_sort: ChemSortMode,
+    conc: jax.Array,
+    no_idx: int | None,
+    step_counts: jax.Array | None,
+) -> jax.Array | None:
+    """Return the cell order that groups similar chemistry cost, or ``None`` for grid order.
+
+    The order only decides which cells share a chunk. It has no derivative, so the key is
+    wrapped in ``stop_gradient``. The sort is stable, so equal keys stay in grid order.
+
+    Args:
+        chem_sort: ``"none"``, ``"no_conc"`` or ``"step_count"``.
+        conc: Mixing ratios entering chemistry, shape ``(nz, ny, nx, n_spc)`` ``[ppmV]``.
+        no_idx: Species index of ``NO``, or ``None`` if the mechanism has no ``NO``.
+        step_counts: Solver iterations per cell in the previous sync step, shape
+            ``(nz, ny, nx)`` ``int32``. Negative values mean "no previous step".
+
+    Returns:
+        ``perm`` with ``sorted[i] = flat[perm[i]]``, shape ``(nz * ny * nx,)``, or ``None``.
+    """
+    if chem_sort == "none":
+        return None
+    if no_idx is None:
+        first = "the first step of each hour uses" if chem_sort == "step_count" else "using"
+        warnings.warn(
+            f"chem_sort={chem_sort!r}: no NO species index was given (no_idx=None); "
+            f"{first} grid order.",
+            stacklevel=3,
+        )
+        if chem_sort == "no_conc" or step_counts is None:
+            return None
+        key = jnp.zeros((conc.shape[0] * conc.shape[1] * conc.shape[2],), dtype=jnp.float64)
+    else:
+        key = jax.lax.stop_gradient(conc[..., int(no_idx)]).reshape((-1,))
+    if chem_sort == "step_count" and step_counts is not None:
+        cnt = jax.lax.stop_gradient(step_counts).astype(jnp.int32)
+        # Largest count in the 3x3 horizontal neighborhood (edges use the cells that exist),
+        # because a hard cell can move one cell between steps.
+        hi = jnp.pad(cnt, ((0, 0), (1, 1), (1, 1)), mode="edge")
+        hi = jnp.maximum(jnp.maximum(hi[:, :-2, :], hi[:, 1:-1, :]), hi[:, 2:, :])
+        hi = jnp.maximum(jnp.maximum(hi[:, :, :-2], hi[:, :, 1:-1]), hi[:, :, 2:])
+        cnt_key = (1000 * hi + cnt).reshape((-1,)).astype(jnp.float64)
+        key = jnp.where(jnp.min(cnt) >= 0, cnt_key, key)
+    return jnp.argsort(jax.lax.stop_gradient(key), stable=True)
+
+
 @op_scope("chem")
 def chem_3d_step(
     rtab: RateTable,
@@ -1821,11 +1879,11 @@ def chem_3d_step(
     return_diagnostics: bool = False,
     track_clamped_mass: bool | None = None,
     return_ebi_nbkups_idx: bool = False,
-) -> (
-    jax.Array
-    | tuple[jax.Array, ROS3StepDiagnostics | EBIStepDiagnostics]
-    | tuple[jax.Array, EBIStepDiagnostics, jax.Array]
-):
+    chem_sort: ChemSortMode = "none",
+    no_idx: int | None = None,
+    step_counts: jax.Array | None = None,
+    return_step_counts: bool = False,
+) -> Any:
     """Advance gas-phase CB6r5 chemistry across all `(nz, ny, nx)` grid cells.
 
     Vectorizes `chem_step` over all `nz * ny * nx` cells via `jax.vmap` (or
@@ -1863,11 +1921,22 @@ def chem_3d_step(
             VRAM. `None` or `>= nz * ny * nx` runs a single flat `jax.vmap`.
         checkpoint_chunks: If `True` and `chunk_size` is active, wrap each
             scanned chunk in `jax.checkpoint` to minimize reverse-mode AD VRAM.
+        chem_sort: Which cells share a chunk: `"none"` (grid order), `"no_conc"` (sorted
+            by `NO`) or `"step_count"` (sorted by `step_counts`, or by `NO` without them).
+            Results are returned in grid order. Ignored when there is only one chunk.
+        no_idx: Species index of `NO`, used by `chem_sort`.
+        step_counts: Previous sync step's solver iterations per cell, `(nz, ny, nx)` `int32`;
+            negative values mean there was no previous step.
+        return_step_counts: If `True`, append this step's iterations per cell, `(nz, ny, nx)`
+            `int32` in grid order, as the last output.
 
     Returns:
         Updated gas-phase mixing ratios `conc_next`, shape
-        `(nz, ny, nx, n_spc)` `[ppmV]`.
+        `(nz, ny, nx, n_spc)` `[ppmV]`, followed by the requested optional outputs:
+        diagnostics, `ebi_nbkups_idx`, step counts.
     """
+    if chem_sort not in CHEM_SORT_MODES:
+        raise ValueError(f"Unsupported chem_sort={chem_sort!r}; expected one of {CHEM_SORT_MODES}.")
     conc_arr = jnp.asarray(conc, dtype=jnp.float64)
     if conc_arr.ndim != 4:
         raise ValueError(
@@ -1899,6 +1968,12 @@ def chem_3d_step(
     if chem_solver not in ("ros3", "ebi"):
         raise ValueError(f"Unsupported chem_solver={chem_solver!r}; expected 'ros3' or 'ebi'.")
 
+    cell_diag = bool(return_diagnostics or return_step_counts)
+
+    def _cell_counts(diag) -> jax.Array:
+        n = diag.n_iter if chem_solver == "ebi" else diag.n_steps
+        return jax.lax.stop_gradient(n.astype(jnp.int32))
+
     def _cell_chem(
         c: jax.Array,
         t: jax.Array,
@@ -1924,8 +1999,12 @@ def chem_3d_step(
             config=config,
             sparse_pattern=sparse_pattern,
             solver=chem_solver,
-            return_diagnostics=return_diagnostics,
-            track_clamped_mass=track_clamped_mass,
+            return_diagnostics=cell_diag,
+            track_clamped_mass=(
+                track_clamped_mass
+                if return_diagnostics or not cell_diag
+                else bool(track_clamped_mass)
+            ),
         )
 
     def _agg_diag(
@@ -1990,14 +2069,17 @@ def chem_3d_step(
         return max_nb, local_idx
 
     if chunk_size is None:
-        if return_diagnostics:
+        if cell_diag:
             out_flat, diag_flat = jax.vmap(_cell_chem)(*flat_inputs)
+            cnt_out = (_cell_counts(diag_flat).reshape((nz, ny, nx)),) if return_step_counts else ()
+            if not return_diagnostics:
+                return (out_flat.reshape((nz, ny, nx, n_spc)), *cnt_out)
             agg = _agg_diag(diag_flat)
             if want_ebi_idx:
                 max_nb, idx_nb = _ebi_nbkups_argmax(diag_flat.max_nbkups)
                 ebi_idx = jnp.where(max_nb > 0, idx_nb, jnp.int32(-1))
-                return out_flat.reshape((nz, ny, nx, n_spc)), agg, ebi_idx
-            return out_flat.reshape((nz, ny, nx, n_spc)), agg
+                return out_flat.reshape((nz, ny, nx, n_spc)), agg, ebi_idx, *cnt_out
+            return out_flat.reshape((nz, ny, nx, n_spc)), agg, *cnt_out
         out_flat = jax.vmap(_cell_chem)(*flat_inputs)
         return out_flat.reshape((nz, ny, nx, n_spc))
 
@@ -2005,14 +2087,17 @@ def chem_3d_step(
     if cs < 1:
         raise ValueError(f"chunk_size must be a positive integer or None, got {chunk_size}")
     if cs >= n_cells:
-        if return_diagnostics:
+        if cell_diag:
             out_flat, diag_flat = jax.vmap(_cell_chem)(*flat_inputs)
+            cnt_out = (_cell_counts(diag_flat).reshape((nz, ny, nx)),) if return_step_counts else ()
+            if not return_diagnostics:
+                return (out_flat.reshape((nz, ny, nx, n_spc)), *cnt_out)
             agg = _agg_diag(diag_flat)
             if want_ebi_idx:
                 max_nb, idx_nb = _ebi_nbkups_argmax(diag_flat.max_nbkups)
                 ebi_idx = jnp.where(max_nb > 0, idx_nb, jnp.int32(-1))
-                return out_flat.reshape((nz, ny, nx, n_spc)), agg, ebi_idx
-            return out_flat.reshape((nz, ny, nx, n_spc)), agg
+                return out_flat.reshape((nz, ny, nx, n_spc)), agg, ebi_idx, *cnt_out
+            return out_flat.reshape((nz, ny, nx, n_spc)), agg, *cnt_out
         out_flat = jax.vmap(_cell_chem)(*flat_inputs)
         return out_flat.reshape((nz, ny, nx, n_spc))
 
@@ -2026,6 +2111,34 @@ def chem_3d_step(
             pad_width = ((0, pad),) + ((0, 0),) * (arr.ndim - 1)
             arr = jnp.pad(arr, pad_width, mode="edge")
         return arr.reshape((n_chunks, cs) + arr.shape[1:])
+
+    # Group cells of similar cost into the same chunk; undone below.
+    perm = _chem_sort_permutation(chem_sort, conc_arr, no_idx, step_counts)
+    if perm is not None:
+        inv_perm = jnp.zeros_like(perm).at[perm].set(
+            jnp.arange(n_cells, dtype=perm.dtype), unique_indices=True
+        )
+        flat_inputs = tuple(
+            jnp.take(a, perm, axis=0, mode="clip", unique_indices=True) for a in flat_inputs
+        )
+
+    def _to_grid(chunks: jax.Array) -> jax.Array:
+        """Join chunks, drop padding and return to grid order, shape ``(n_cells, ...)``."""
+        flat = chunks.reshape((n_pad,) + chunks.shape[2:])[:n_cells]
+        if perm is None:
+            return flat
+        return jnp.take(flat, inv_perm, axis=0, mode="clip", unique_indices=True)
+
+    # Extra per-cell outputs of each chunk. Empty, and so absent from the program, by default.
+    idx_from_cells = want_ebi_idx and perm is not None
+
+    def _cell_extras(diag) -> tuple[jax.Array, ...]:
+        return ((_cell_counts(diag),) if return_step_counts else ()) + (
+            (diag.max_nbkups.astype(jnp.int32),) if idx_from_cells else ()
+        )
+
+    def _counts_out(extras: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
+        return (_to_grid(extras[0]).reshape((nz, ny, nx)),) if return_step_counts else ()
 
     chunked_inputs = tuple(_pad_and_chunk(a) for a in flat_inputs)
 
@@ -2041,7 +2154,7 @@ def chem_3d_step(
             else _zero_ros3_step_diagnostics(n_spc)
         )
 
-        if want_ebi_idx:
+        if want_ebi_idx and not idx_from_cells:
             chunk_offsets = jnp.arange(n_chunks, dtype=jnp.int32) * jnp.int32(cs)
 
             def _scan_body_diag_ebi(carry, scan_in):
@@ -2054,43 +2167,53 @@ def chem_3d_step(
                 take_c = (c_max_nb > diag_acc.max_nbkups) | ((best_idx < 0) & (c_global_i >= 0))
                 best_next = jnp.where(take_c, c_global_i, best_idx)
                 diag_next = merge_diag(diag_acc, c_agg)
-                return (diag_next, best_next), y_chunk
+                return (diag_next, best_next), (y_chunk, _cell_extras(d_chunk))
 
             if checkpoint_chunks:
                 _scan_body_diag_ebi = jax.checkpoint(_scan_body_diag_ebi)
 
-            (diag_tot, best_ebi_idx), out_chunks = jax.lax.scan(
+            (diag_tot, best_ebi_idx), (out_chunks, extras) = jax.lax.scan(
                 _scan_body_diag_ebi,
                 (zero_diag, jnp.asarray(-1, dtype=jnp.int32)),
                 (chunked_inputs, valid_chunks, chunk_offsets),
             )
-            out_flat = out_chunks.reshape((n_pad, n_spc))[:n_cells]
-            return out_flat.reshape((nz, ny, nx, n_spc)), diag_tot, best_ebi_idx
+            out_flat = _to_grid(out_chunks)
+            return (
+                out_flat.reshape((nz, ny, nx, n_spc)), diag_tot, best_ebi_idx, *_counts_out(extras)
+            )
 
         def _scan_body_diag(diag_acc, scan_in):
             chunk_in, valid_mask = scan_in
             y_chunk, d_chunk = jax.vmap(_cell_chem)(*chunk_in)
             diag_next = merge_diag(diag_acc, _agg_diag(d_chunk, valid_mask))
-            return diag_next, y_chunk
+            return diag_next, (y_chunk, _cell_extras(d_chunk))
 
         if checkpoint_chunks:
             _scan_body_diag = jax.checkpoint(_scan_body_diag)
 
-        diag_tot, out_chunks = jax.lax.scan(
+        diag_tot, (out_chunks, extras) = jax.lax.scan(
             _scan_body_diag, zero_diag, (chunked_inputs, valid_chunks)
         )
-        out_flat = out_chunks.reshape((n_pad, n_spc))[:n_cells]
-        return out_flat.reshape((nz, ny, nx, n_spc)), diag_tot
+        conc_next = _to_grid(out_chunks).reshape((nz, ny, nx, n_spc))
+        if idx_from_cells:
+            # Search in grid order, so ties resolve to the same cell as without sorting.
+            max_nb, idx_nb = _ebi_nbkups_argmax(_to_grid(extras[-1]))
+            ebi_idx = jnp.where(max_nb > 0, idx_nb, jnp.int32(-1))
+            return conc_next, diag_tot, ebi_idx, *_counts_out(extras)
+        return conc_next, diag_tot, *_counts_out(extras)
 
     def _scan_body(_carry, chunk_in):
-        return None, jax.vmap(_cell_chem)(*chunk_in)
+        if cell_diag:
+            y_chunk, d_chunk = jax.vmap(_cell_chem)(*chunk_in)
+            return None, (y_chunk, _cell_extras(d_chunk))
+        return None, (jax.vmap(_cell_chem)(*chunk_in), ())
 
     if checkpoint_chunks:
         _scan_body = jax.checkpoint(_scan_body)
 
-    _, out_chunks = jax.lax.scan(_scan_body, None, chunked_inputs)
-    out_flat = out_chunks.reshape((n_pad, n_spc))[:n_cells]
-    return out_flat.reshape((nz, ny, nx, n_spc))
+    _, (out_chunks, extras) = jax.lax.scan(_scan_body, None, chunked_inputs)
+    conc_next = _to_grid(out_chunks).reshape((nz, ny, nx, n_spc))
+    return (conc_next, *_counts_out(extras)) if return_step_counts else conc_next
 
 
 class TransportDensityBounds(NamedTuple):
@@ -2501,6 +2624,9 @@ def _chem_and_aero_block(
     return_ros3_diagnostics: bool = False,
     track_ros3_clamped_mass: bool | None = None,
     return_sanity: bool = False,
+    chem_sort: ChemSortMode = "none",
+    no_idx: int | None = None,
+    chem_step_counts: jax.Array | None = None,
 ) -> tuple[Any, ...]:
     """Run exact CMAQ ``sciproc.F`` block: ``[PHOT ->] [CLDPROC ->] [KHETERO ->] CHEM [-> PVO3] [-> AERO]``.
 
@@ -2514,6 +2640,9 @@ def _chem_and_aero_block(
         aggregate hydrometeor optics (``GET_AGGREGATE_OPTICS``), and (when
         ``phot_use_acm_cloud=True``) two-pass ``USE_ACM_CLOUD`` subgrid
         convective cloud attenuation via ``compute_acm_cloud_props_3d``.
+
+    With ``chem_step_counts`` (last step's solver iterations per cell) the result is
+    ``(usual result, this step's counts)``.
     """
     out_dtype = conc.dtype if jnp.issubdtype(conc.dtype, jnp.floating) else jnp.float64
     conc = jnp.asarray(conc, dtype=jnp.float64)
@@ -2746,7 +2875,9 @@ def _chem_and_aero_block(
 
     want_ebi_idx = bool(return_sanity and return_ros3_diagnostics and chem_solver == "ebi")
 
-    def _run_chem(c_in, m_in, h_in, rj_in, lsun_in, dt_in):
+    carry_counts = chem_step_counts is not None
+
+    def _run_chem(c_in, m_in, h_in, rj_in, lsun_in, dt_in, cnt_in=None):
         return chem_3d_step(
             rtab,
             ktab,
@@ -2764,6 +2895,10 @@ def _chem_and_aero_block(
             return_diagnostics=return_ros3_diagnostics,
             track_clamped_mass=track_ros3_clamped_mass,
             return_ebi_nbkups_idx=want_ebi_idx,
+            chem_sort=chem_sort,
+            no_idx=no_idx,
+            step_counts=cnt_in,
+            return_step_counts=carry_counts,
         )
 
     if checkpoint_operators:
@@ -2771,13 +2906,23 @@ def _chem_and_aero_block(
 
     ros3_diag: ROS3StepDiagnostics | EBIStepDiagnostics | None = None
     ebi_nbkups_idx = jnp.asarray(-1, dtype=jnp.int32)
+    counts_in = (chem_step_counts,) if carry_counts else ()
+    counts_out: jax.Array | None = None
+
+    def _with_counts(out: tuple[Any, ...]) -> tuple[Any, ...]:
+        return (out, counts_out) if carry_counts else out
+
     if not aero_active:
+        chem_out = _run_chem(conc, met, None, rj_eff, lsun_eff, dt_arr, *counts_in)
+        if carry_counts:
+            *chem_out, counts_out = chem_out
+            chem_out = chem_out if return_ros3_diagnostics else chem_out[0]
         if want_ebi_idx:
-            conc_chem, ros3_diag, ebi_nbkups_idx = _run_chem(conc, met, None, rj_eff, lsun_eff, dt_arr)
+            conc_chem, ros3_diag, ebi_nbkups_idx = chem_out
         elif return_ros3_diagnostics:
-            conc_chem, ros3_diag = _run_chem(conc, met, None, rj_eff, lsun_eff, dt_arr)
+            conc_chem, ros3_diag = chem_out
         else:
-            conc_chem = _run_chem(conc, met, None, rj_eff, lsun_eff, dt_arr)
+            conc_chem = chem_out
         if pvo3_active:
             assert (
                 o3_idx is not None
@@ -2822,9 +2967,9 @@ def _chem_and_aero_block(
                 ros3_diag,
                 chem_aero_sanity,
             )
-            return (*base_out, aod_550_step) if return_aod_550 else base_out
+            return _with_counts((*base_out, aod_550_step) if return_aod_550 else base_out)
         base_out = (c_ret, nr_ret, a_ret, wdep_inc, nr_wdep_inc, aero_wdep_inc, hp_wdep_inc, ros3_diag)
-        return (*base_out, aod_550_step) if return_aod_550 else base_out
+        return _with_counts((*base_out, aod_550_step) if return_aod_550 else base_out)
 
     assert aero_map is not None and aero is not None and rho is not None
 
@@ -2894,14 +3039,16 @@ def _chem_and_aero_block(
     )
 
     # 3. Gas-phase + heterogeneous ROS3 chemistry
+    chem_out = _run_chem(conc_in_chem, met, het_3d, rj_eff, lsun_eff, dt_arr, *counts_in)
+    if carry_counts:
+        *chem_out, counts_out = chem_out
+        chem_out = chem_out if return_ros3_diagnostics else chem_out[0]
     if want_ebi_idx:
-        conc_after_chem, ros3_diag, ebi_nbkups_idx = _run_chem(
-            conc_in_chem, met, het_3d, rj_eff, lsun_eff, dt_arr
-        )
+        conc_after_chem, ros3_diag, ebi_nbkups_idx = chem_out
     elif return_ros3_diagnostics:
-        conc_after_chem, ros3_diag = _run_chem(conc_in_chem, met, het_3d, rj_eff, lsun_eff, dt_arr)
+        conc_after_chem, ros3_diag = chem_out
     else:
-        conc_after_chem = _run_chem(conc_in_chem, met, het_3d, rj_eff, lsun_eff, dt_arr)
+        conc_after_chem = chem_out
 
     # 3b. Optional CMAQ v6.0 PVO3 stratospheric O3 scaling (sciproc.F L313-320)
     if pvo3_active:
@@ -2954,9 +3101,9 @@ def _chem_and_aero_block(
             ros3_diag,
             chem_aero_sanity,
         )
-        return (*base_out, aod_550_step) if return_aod_550 else base_out
+        return _with_counts((*base_out, aod_550_step) if return_aod_550 else base_out)
     base_out = (c_ret, nr_ret, a_ret, wdep_inc, nr_wdep_inc, aero_wdep_inc, hp_wdep_inc, ros3_diag)
-    return (*base_out, aod_550_step) if return_aod_550 else base_out
+    return _with_counts((*base_out, aod_550_step) if return_aod_550 else base_out)
 
 
 def _resolve_cldproc_active(
@@ -3150,6 +3297,9 @@ def step_3d(
     transport_density_bounds: TransportDensityBounds | None = None,
     return_sanity_diagnostics: bool = False,
     return_aod_550: bool = False,
+    chem_sort: ChemSortMode = "none",
+    no_idx: int | None = None,
+    chem_step_counts: jax.Array | None = None,
 ) -> Any:
     """Advance the 3D CMAQ model (gas-only or coupled gas + aerosol) by one sync step `dt_sec`.
 
@@ -3225,6 +3375,11 @@ def step_3d(
             (:class:`TransportDensityBounds`) for CMAQ `COUPLE`/`ZADV`/aerosol `DECOUPLE`
             timing in `splitting="sequential"`; `run_3d_hour` supplies it. `None` uses
             `met.rhoj`/`DENS` throughout (ignored for `"strang"`).
+        chem_sort: Cell order used to form chemistry chunks (see `chem_3d_step`).
+        no_idx: Species index of `NO`, used by `chem_sort`.
+        chem_step_counts: Last step's solver iterations per cell `(nz, ny, nx)` `int32`
+            (negative before the first step). When given, the return value becomes
+            `(usual result, this step's counts)`.
 
     Returns:
         Updated `State3D` with updated `conc`, `ddep`, `xy_first`, and (when present)
@@ -3338,7 +3493,15 @@ def step_3d(
         return_ros3_diagnostics=return_ros3_diagnostics,
         track_ros3_clamped_mass=track_ros3_clamped_mass,
         return_sanity=return_sanity_diagnostics,
+        chem_sort=chem_sort,
+        no_idx=no_idx,
+        chem_step_counts=chem_step_counts,
     )
+    carry_counts = chem_step_counts is not None
+    counts_out: jax.Array | None = None
+
+    def _with_counts(out: Any) -> Any:
+        return (out, counts_out) if carry_counts else out
 
     def _run_vdiff(st_in, m_in, dt_in):
         return vdiff_3d_step(
@@ -3440,6 +3603,8 @@ def step_3d(
             dt_f64,
             **chem_aero_kwargs,
         )
+        if carry_counts:
+            chem_res, counts_out = chem_res
         aod_550_step: jax.Array | None = None
         if return_aod_550:
             aod_550_step = chem_res[-1]
@@ -3545,17 +3710,17 @@ def step_3d(
             )
             if return_ros3_diagnostics:
                 assert ros3_diag is not None
-                return (
+                return _with_counts(
                     (state_out, ros3_diag, sanity_diag, aod_550_step)
                     if return_aod_550
                     else (state_out, ros3_diag, sanity_diag)
                 )
-            return (state_out, sanity_diag, aod_550_step) if return_aod_550 else (state_out, sanity_diag)
+            return _with_counts((state_out, sanity_diag, aod_550_step) if return_aod_550 else (state_out, sanity_diag))
         state_out = _run_vdiff(st_post_in, met, half_dt)
         if return_ros3_diagnostics:
             assert ros3_diag is not None
-            return (state_out, ros3_diag, aod_550_step) if return_aod_550 else (state_out, ros3_diag)
-        return (state_out, aod_550_step) if return_aod_550 else state_out
+            return _with_counts((state_out, ros3_diag, aod_550_step) if return_aod_550 else (state_out, ros3_diag))
+        return _with_counts((state_out, aod_550_step) if return_aod_550 else state_out)
 
     # Sequential CMAQ v6.0 sciproc.F order:
     # VDIFF(dt) -> COUPLE -> HADV(dt) -> ZADV(dt) -> HDIFF(dt) -> DECOUPLE -> [PHOT -> CLDPROC -> KHETERO] -> CHEM(dt) -> [AERO(dt)]
@@ -3590,6 +3755,8 @@ def step_3d(
             dt_f64,
             **chem_aero_kwargs,
         )
+        if carry_counts:
+            chem_res, counts_out = chem_res
         aod_550_step = chem_res[-1] if return_aod_550 else None
         if return_aod_550:
             chem_res = chem_res[:-1]
@@ -3635,6 +3802,8 @@ def step_3d(
             dt_f64,
             **chem_aero_kwargs,
         )
+        if carry_counts:
+            chem_res, counts_out = chem_res
         aod_550_step = chem_res[-1] if return_aod_550 else None
         if return_aod_550:
             chem_res = chem_res[:-1]
@@ -3687,16 +3856,16 @@ def step_3d(
         )
         if return_ros3_diagnostics:
             assert ros3_diag is not None
-            return (
+            return _with_counts(
                 (state_out, ros3_diag, sanity_diag, aod_550_step)
                 if return_aod_550
                 else (state_out, ros3_diag, sanity_diag)
             )
-        return (state_out, sanity_diag, aod_550_step) if return_aod_550 else (state_out, sanity_diag)
+        return _with_counts((state_out, sanity_diag, aod_550_step) if return_aod_550 else (state_out, sanity_diag))
     if return_ros3_diagnostics:
         assert ros3_diag is not None
-        return (state_out, ros3_diag, aod_550_step) if return_aod_550 else (state_out, ros3_diag)
-    return (state_out, aod_550_step) if return_aod_550 else state_out
+        return _with_counts((state_out, ros3_diag, aod_550_step) if return_aod_550 else (state_out, ros3_diag))
+    return _with_counts((state_out, aod_550_step) if return_aod_550 else state_out)
 
 
 def run_3d_trajectory(
@@ -3773,6 +3942,8 @@ def run_3d_trajectory(
     precision: PrecisionMode = "fp64",
     return_ros3_diagnostics: bool = False,
     track_ros3_clamped_mass: bool | None = None,
+    chem_sort: ChemSortMode = "none",
+    no_idx: int | None = None,
 ) -> State3D | tuple[State3D, ROS3StepDiagnostics]:
     """Integrate a 3D CMAQ trajectory (gas-only or coupled gas + aerosol) via checkpointed `jax.lax.scan`.
 
@@ -3918,49 +4089,60 @@ def run_3d_trajectory(
         hono_idx=hono_idx,
         hno3_idx=hno3_idx,
         precision=precision,
+        chem_sort=chem_sort,
+        no_idx=no_idx,
     )
+    counts0 = _initial_chem_step_counts(chem_sort, state_init.conc)
 
     if dens1_is_seq:
         dens1_seq = jnp.asarray(dens1, dtype=jnp.float64)
 
         @jax.checkpoint
         def _scan_step(
-            carry: State3D,
+            carry: tuple[State3D, jax.Array | None],
             step_in: tuple[Met3D, jax.Array],
-        ) -> tuple[State3D, State3D]:
+        ) -> tuple[tuple[State3D, jax.Array | None], State3D]:
             met_t, dens1_t = step_in
+            st_cur, counts = carry
             next_state = step_3d(
                 rtab,
                 ktab,
-                carry,
+                st_cur,
                 met_t,
                 grid,
                 dt_sec,
                 dens1=dens1_t,
+                chem_step_counts=counts,
                 **step_kwargs,
             )
-            return next_state, next_state
+            if counts is not None:
+                next_state, counts = next_state
+            return (next_state, counts), next_state
 
-        _, hist = jax.lax.scan(_scan_step, state_init, (met_seq, dens1_seq))
+        _, hist = jax.lax.scan(_scan_step, (state_init, counts0), (met_seq, dens1_seq))
     else:
         @jax.checkpoint
         def _scan_step(
-            carry: State3D,
+            carry: tuple[State3D, jax.Array | None],
             met_t: Met3D,
-        ) -> tuple[State3D, State3D]:
+        ) -> tuple[tuple[State3D, jax.Array | None], State3D]:
+            st_cur, counts = carry
             next_state = step_3d(
                 rtab,
                 ktab,
-                carry,
+                st_cur,
                 met_t,
                 grid,
                 dt_sec,
                 dens1=dens1,
+                chem_step_counts=counts,
                 **step_kwargs,
             )
-            return next_state, next_state
+            if counts is not None:
+                next_state, counts = next_state
+            return (next_state, counts), next_state
 
-        _, hist = jax.lax.scan(_scan_step, state_init, met_seq)
+        _, hist = jax.lax.scan(_scan_step, (state_init, counts0), met_seq)
 
     return jax.tree_util.tree_map(
         lambda init_leaf, hist_leaf: jnp.concatenate(
@@ -4560,6 +4742,8 @@ def run_3d_hour(
     track_ros3_clamped_mass: bool | None = None,
     cmaq_transport_density_timing: bool = True,
     return_sanity_diagnostics: bool = False,
+    chem_sort: ChemSortMode = "none",
+    no_idx: int | None = None,
 ) -> HourlyStepOutput:
     """Stream one hour (`n_steps` sync steps of `dt_sec`) without stacking history in VRAM.
 
@@ -4623,6 +4807,10 @@ def run_3d_hour(
         aero_coag_moments: Number of coagulating moments (`2` or `3`).
         aero_do_modemerge: Enable mode merging (`True`).
         aero_minchk: Enforce CMAQ minimum concentration floors in `KHETERO`/`AERO`.
+        chem_sort: Cell order used to form chemistry chunks: `"none"`, `"no_conc"` or
+            `"step_count"`. Speed only. Step counts are carried within the hour and are not
+            part of the state, so each hour starts from `NO`.
+        no_idx: Species index of `NO`, used by `chem_sort`.
 
     Returns:
         :class:`HourlyStepOutput` containing `state_end` (with cumulative
@@ -4748,7 +4936,10 @@ def run_3d_hour(
         track_ros3_clamped_mass=track_ros3_clamped_mass,
         return_sanity_diagnostics=return_sanity_diagnostics,
         return_aod_550=phot_aero_optics_active,
+        chem_sort=chem_sort,
+        no_idx=no_idx,
     )
+    counts0 = _initial_chem_step_counts(chem_sort, state_init.conc)
 
     offset = 0.5 if interp_midpoint else 0.0
     weights = (jnp.arange(n_steps_int, dtype=jnp.float64) + offset) / float(n_steps_int)
@@ -4805,7 +4996,7 @@ def run_3d_hour(
     @jax.checkpoint
     def _scan_step(carry, w_in):
         w_k, ws_k, we_k = w_in
-        st_cur, c_sum, nr_sum, a_sum, r_diag, s_diag, aod_sum = carry
+        st_cur, c_sum, nr_sum, a_sum, r_diag, s_diag, aod_sum, counts = carry
         met_k = _interp_met_3d(met_start, met_end, w_k)
         if met_k.beis_met is not None:
             met_k = _add_online_beis4(met_k, grid)
@@ -4820,8 +5011,11 @@ def run_3d_hour(
             grid,
             dt_sec,
             transport_density_bounds=db_k,
+            chem_step_counts=counts,
             **step_kwargs,
         )
+        if counts is not None:
+            step_res, counts = step_res
         if phot_aero_optics_active:
             step_aod = step_res[-1]
             step_core = step_res[:-1] if len(step_res) > 2 else step_res[0]
@@ -4861,11 +5055,11 @@ def run_3d_hour(
             if (a_sum is not None and st_next.aero is not None)
             else None
         )
-        return (st_next, c_sum_n, nr_sum_n, a_sum_n, r_diag_n, s_diag_n, aod_sum_n), None
+        return (st_next, c_sum_n, nr_sum_n, a_sum_n, r_diag_n, s_diag_n, aod_sum_n, counts), None
 
-    (state_end, conc_sum, nr_sum, aero_sum, chem_diag_end, sanity_diag_end, aod_sum_end), _ = jax.lax.scan(
+    (state_end, conc_sum, nr_sum, aero_sum, chem_diag_end, sanity_diag_end, aod_sum_end, _), _ = jax.lax.scan(
         _scan_step,
-        (state_init, conc_sum0, nr_sum0, aero_sum0, chem_diag0, sanity_diag0, aod_sum0),
+        (state_init, conc_sum0, nr_sum0, aero_sum0, chem_diag0, sanity_diag0, aod_sum0, counts0),
         (weights, w_start, w_end),
     )
 
