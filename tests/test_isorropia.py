@@ -2048,17 +2048,132 @@ def test_vmapped_rescue_keeps_stage_conditionals(kind: str, n_cond: int):
 
     If the stage body is wrapped in ``lax.cond(done, ...)``, ``vmap`` batches the stage
     index ``k`` and every guard becomes a select, so the 200-iteration Picard loop runs in
-    all stages. Results do not change, so only the lowered program shows it.
+    all stages. The same happens if the forward ``while_loop`` over stages sits inside the
+    ``vmap``. Results do not change, so only the lowered program shows it.
     """
-    from cmaq_jax.isorropia import _fwd_rescue_single, _rev_rescue_single
+    from cmaq_jax.isorropia import _fwd_rescue_batch, _rev_rescue_single
 
     n = 4
     if kind == "forward":
-        fn = lambda th, x, r: _fwd_rescue_single(th, x, r, cmaq_iso_compat=(True, True))
+        fn = lambda th, x, r: _fwd_rescue_batch(th, x, r, cmaq_iso_compat=(True, True))
         args = (jnp.ones((n, 10)), jnp.ones((n, 7)), jnp.ones(n))
     else:
         aq = kind == "reverse_with_aq"
-        fn = lambda th, x, r: _rev_rescue_single(th, x, r, aq, True)
+        fn = jax.vmap(lambda th, x, r: _rev_rescue_single(th, x, r, aq, True))
         args = (jnp.ones((n, 11)), jnp.ones((n, 6)), jnp.ones(n))
-    hlo = jax.jit(jax.vmap(fn)).lower(*args).as_text()
+    hlo = jax.jit(fn).lower(*args).as_text()
     assert hlo.count("stablehlo.case") >= n_cond
+
+
+# Synthetic cells (Na, SO4, NH4, NO3, Cl, Ca, K, Mg, RH, T) that miss Pass 1 and finish in
+# forward rescue stage 0, 1 and 2, in that order.
+_RESCUE_STAGE_CELLS = np.array(
+    [
+        [
+            1.8175114872097249e-09, 3.7922990315212483e-08, 2.1449237410676756e-08, 3.814733734909778e-08,
+            1.2935565199025466e-09, 1.4280724549283985e-10, 1.9211208311214024e-09, 2.655714860181444e-10,
+            0.6682490720991157, 271.1373721004711,
+        ],
+        [
+            8.374223311830259e-10, 1.072782090193805e-09, 6.2092107538027095e-09, 3.8088804670065525e-09,
+            1.9674471248304462e-10, 8.857672655893726e-10, 3.220187905080159e-10, 2.930464084946945e-11,
+            0.017599577112558048, 276.68338038549325,
+        ],
+        [
+            1.5654592343173625e-09, 9.677513727806077e-11, 3.0580703619986794e-08, 2.5103988305401723e-08,
+            3.137546816452778e-09, 4.5771985266781387e-10, 3.751009742426794e-09, 9.190487421161211e-11,
+            0.20631329492148212, 275.2268172577717,
+        ],
+    ]
+)
+
+
+def _forward_rescue_parts():
+    """Jitted ``(pass1, setup, stage, loop)`` over a batch, with ``k`` unbatched."""
+    from functools import partial
+
+    from cmaq_jax import isorropia as iso
+
+    mode = {"cmaq_iso_compat": (True, True)}
+    setup = jax.vmap(partial(iso._fwd_rescue_setup, **mode))
+    stage = jax.vmap(partial(iso._fwd_rescue_stage, **mode), in_axes=(None, 0, 0, 0))
+
+    def loop(th, x1, r1):
+        seeds, carry = setup(th, x1, r1)
+        return iso._fwd_rescue_loop(lambda k, c: stage(k, th, seeds, c), carry)
+
+    pass1 = jax.jit(jax.vmap(partial(iso._fwd_pass1_single, **mode)))
+    return pass1, jax.jit(setup), jax.jit(stage), jax.jit(loop)
+
+
+def test_forward_rescue_stops_when_batch_is_done():
+    """The stage loop runs only as many stages as the slowest cell of the batch needs."""
+    pass1, setup, _, loop = _forward_rescue_parts()
+    th = jnp.asarray(_RESCUE_STAGE_CELLS)
+    x1, r1 = pass1(th)
+    assert np.all(np.asarray(r1) >= 1.0e-10)
+    for last in range(3):
+        # Cells after `last` become empty slots (res1 = 0), as in _packed_rescue_batch.
+        r_sub = jnp.where(jnp.arange(3) <= last, r1, 0.0)
+        done0 = np.asarray(setup(th, x1, r_sub)[1][5])
+        np.testing.assert_array_equal(done0, np.arange(3) > last)
+        carry, n_stages = loop(th, x1, r_sub)
+        assert int(n_stages) == last + 1
+        assert np.all(np.asarray(carry[5]))
+        np.testing.assert_array_equal(np.asarray(carry[0])[last + 1 :], np.asarray(x1)[last + 1 :, 1:])
+    assert int(loop(th, x1, jnp.zeros(3))[1]) == 0
+
+
+def test_forward_rescue_finished_cell_is_frozen():
+    """A finished cell keeps its state bit for bit while other cells continue."""
+    pass1, setup, stage, _ = _forward_rescue_parts()
+    th = jnp.asarray(_RESCUE_STAGE_CELLS)
+    x1, r1 = pass1(th)
+    seeds, carry = setup(th, x1, r1)
+    finished_in = np.full(3, -1)
+    for k in range(7):
+        new = stage(jnp.asarray(k, dtype=jnp.int32), th, seeds, carry)
+        done = np.asarray(carry[5])
+        for a, b in zip(carry, new):
+            np.testing.assert_array_equal(np.asarray(a)[done], np.asarray(b)[done])
+        finished_in[np.asarray(new[5]) & ~done] = k
+        carry = new
+    np.testing.assert_array_equal(finished_in, [0, 1, 2])
+
+
+@pytest.mark.parametrize("batched", [True, False])
+def test_ad_never_enters_forward_rescue(monkeypatch, batched: bool):
+    """Derivatives come from the implicit rule, never through the rescue ``while_loop``."""
+    from cmaq_jax import isorropia as iso
+
+    name = "_fwd_rescue_batch" if batched else "_fwd_rescue_single"
+    original = getattr(iso, name)
+    calls = []
+
+    def guarded(theta, x1, res1, *, cmaq_iso_compat=False):
+        @jax.custom_jvp
+        def run(t, x, r):
+            calls.append(name)
+            return original(t, x, r, cmaq_iso_compat=cmaq_iso_compat)
+
+        @run.defjvp
+        def _run_jvp(primals, tangents):
+            raise AssertionError(f"AD reached {name}")
+
+        return run(theta, x1, res1)
+
+    monkeypatch.setattr(iso, name, guarded)
+    jax.clear_caches()  # drop solver cores traced without the guard
+    try:
+        lead = (2,) if batched else ()
+        wi, rh, temp = jnp.full(lead + (8,), 1.0e-8), jnp.full(lead, 0.6), jnp.full(lead, 280.0)
+
+        def obj(w):
+            out = iso.isorropia_forward(w, rh, temp)
+            return jnp.sum(out.gas) + jnp.sum(out.ph)
+
+        jax.make_jaxpr(jax.grad(obj))(wi)
+        jax.make_jaxpr(lambda w: jax.jvp(jax.grad(obj), (w,), (w,)))(wi)
+        assert calls
+    finally:
+        jax.clear_caches()  # drop solver cores traced with the guard
