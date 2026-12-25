@@ -2037,3 +2037,28 @@ def test_cmaq_calco7_regression_and_ad() -> None:
     )
     for arr in (*bg1, *bg2):
         assert np.all(np.isfinite(np.asarray(arr)))
+
+
+@pytest.mark.parametrize(
+    "kind, n_cond",
+    [("forward", 3), ("reverse_no_aq", 1), ("reverse_with_aq", 2)],
+)
+def test_vmapped_rescue_keeps_stage_conditionals(kind: str, n_cond: int):
+    """The per-stage ``lax.cond(k == ...)`` guards must stay real conditionals under ``vmap``.
+
+    If the stage body is wrapped in ``lax.cond(done, ...)``, ``vmap`` batches the stage
+    index ``k`` and every guard becomes a select, so the 200-iteration Picard loop runs in
+    all stages. Results do not change, so only the lowered program shows it.
+    """
+    from cmaq_jax.isorropia import _fwd_rescue_single, _rev_rescue_single
+
+    n = 4
+    if kind == "forward":
+        fn = lambda th, x, r: _fwd_rescue_single(th, x, r, cmaq_iso_compat=(True, True))
+        args = (jnp.ones((n, 10)), jnp.ones((n, 7)), jnp.ones(n))
+    else:
+        aq = kind == "reverse_with_aq"
+        fn = lambda th, x, r: _rev_rescue_single(th, x, r, aq, True)
+        args = (jnp.ones((n, 11)), jnp.ones((n, 6)), jnp.ones(n))
+    hlo = jax.jit(jax.vmap(fn)).lower(*args).as_text()
+    assert hlo.count("stablehlo.case") >= n_cond
