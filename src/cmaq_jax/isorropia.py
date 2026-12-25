@@ -2349,7 +2349,8 @@ def _packed_rescue_batch(
         theta_flat: Flattened parameter batch, shape ``(N, p)``.
         x1_all: Pass-1 state batch, shape ``(N, d)`` ``[1]``.
         res1_all: Pass-1 reduced residual infinity norms, shape ``(N,)`` ``[1]``.
-        rescue_fn: Per-cell rescue callable ``(theta_i, x1_i, res1_i) -> x_star_i``.
+        rescue_fn: Mini-batch rescue callable ``(theta, x1, res1) -> x_star`` over ``chunk``
+            cells. Empty slots are passed with ``res1 = 0``, i.e. already converged.
         chunk_max: Static gather/scatter mini-batch width (default ``256``).
 
     Returns:
@@ -2373,9 +2374,7 @@ def _packed_rescue_batch(
         idx = jnp.nonzero(bad, size=chunk, fill_value=n_cells)[0]
         idx_safe = jnp.minimum(idx, n_cells - 1)
         res_sub = jnp.where(idx < n_cells, res1_all[idx_safe], 0.0)
-        x_sub = jax.vmap(rescue_fn)(
-            theta_flat[idx_safe], x_all[idx_safe], res_sub
-        )
+        x_sub = rescue_fn(theta_flat[idx_safe], x_all[idx_safe], res_sub)
         x_all_next = x_all.at[idx].set(x_sub, mode="drop")
         bad_next = bad.at[idx].set(False, mode="drop")
         return (x_all_next, bad_next, step + 1)
@@ -2519,45 +2518,29 @@ def _fwd_pass1_single(
     return jnp.concatenate([jnp.array([y1]), z1]), res1
 
 
-def _fwd_rescue_single(
+def _fwd_rescue_setup(
     theta: jax.Array,
     x1: jax.Array,
     res1: jax.Array,
     *,
     cmaq_iso_compat: bool = False,
-) -> jax.Array:
-    """Multi-stage Forward rescue solver for the <0.5% of cells that miss Pass 1.
-
-    Executes Passes 2–5 through a single ``jax.lax.fori_loop`` calling
-    ``_fwd_schur_lm_stage`` once per HLO graph:
-    - ``k = 0`` (Pass 2): targeted basin seed (dry-floor evaporation or bisulfate saddle)
-    - ``k = 1`` (Pass 3): high-``I`` clamped-``gamma`` basin seed (solves fold/Hopf dips)
-    - ``k = 2`` (Pass 4): adaptive-damping Picard (``alpha_min = 0.005``, ``n_iter = 200``)
-      + Schur-LM polish (solves steep negative-feedback cliffs with ``eig ~ 20-150``)
-    - ``k = 3..6`` (Pass 5): activity-coefficient homotopy ``tau = 0.20 -> 0.50 -> 0.80 -> 1.0``
+) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
+    """Per-cell seeds and initial carry for ``_fwd_rescue_stage`` (computed once).
 
     Args:
         theta: Non-negative parameter vector ``(wi[0..7], rh, temp)``, shape ``(10,)``.
         x1: Pass-1 state ``(y1, z1)``, shape ``(7,)`` ``[1]``.
         res1: Pass-1 reduced residual infinity norm, shape ``()`` ``[1]``.
+        cmaq_iso_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
 
     Returns:
-        Converged forward state ``x_star``, shape ``(7,)`` ``[1]``.
+        ``(seeds, carry)`` with ``seeds = (z0, y0, om_flr, p1_z, p1_y)`` and
+        ``carry = (best_z, best_y, best_res, hom_z, hom_y, done)``.
     """
     wi = theta[0:8]
     rh = theta[8]
     temp = theta[9]
-
     om_min = float(np.log(W_MIN))
-    g_lo = LOG10_GAMA_MIN * LN10
-    g_hi = LOG10_GAMA_MAX * LN10
-    z_lo = jnp.array([om_min, g_lo, g_lo, g_lo, g_lo, g_lo], dtype=jnp.float64)
-    z_hi = jnp.array([20.0, g_hi, g_hi, g_hi, g_hi, g_hi], dtype=jnp.float64)
-    taus = jnp.array([1.0, 1.0, 1.0, 0.20, 0.50, 0.80, 1.0], dtype=jnp.float64)
-    n_iters = jnp.array([18, 28, 16, 12, 12, 12, 12], dtype=jnp.int32)
-    eval_G = lambda zz, yh: _eval_fwd_G(
-        zz, yh, theta, n_inner=24, cmaq_iso_compat=cmaq_iso_compat
-    )
 
     w0 = calc_zsr_water(wi, rh, w_regime=wi, mode_reverse=False)
     omega0 = _safe_log(w0, W_MIN)
@@ -2580,6 +2563,53 @@ def _fwd_rescue_single(
 
     p1_y = x1[0]
     p1_z = x1[1:7]
+    return (z0, y0, om_flr, p1_z, p1_y), (p1_z, p1_y, res1, z0, y0, res1 < 1.0e-10)
+
+
+def _fwd_rescue_stage(
+    k: jax.Array,
+    theta: jax.Array,
+    seeds: tuple[jax.Array, ...],
+    carry: tuple[jax.Array, ...],
+    *,
+    cmaq_iso_compat: bool = False,
+) -> tuple[jax.Array, ...]:
+    """One forward rescue stage for one cell; a cell that is already done is unchanged.
+
+    Stages (Passes 2–5), all through one ``_fwd_schur_lm_stage`` call in the HLO graph:
+    - ``k = 0`` (Pass 2): targeted basin seed (dry-floor evaporation or bisulfate saddle)
+    - ``k = 1`` (Pass 3): high-``I`` clamped-``gamma`` basin seed (solves fold/Hopf dips)
+    - ``k = 2`` (Pass 4): adaptive-damping Picard (``alpha_min = 0.005``, ``n_iter = 200``)
+      + Schur-LM polish (solves steep negative-feedback cliffs with ``eig ~ 20-150``)
+    - ``k = 3..6`` (Pass 5): activity-coefficient homotopy ``tau = 0.20 -> 0.50 -> 0.80 -> 1.0``
+
+    Args:
+        k: Stage index, scalar int. Must stay unbatched under ``vmap`` (``in_axes=None``).
+        theta: Non-negative parameter vector ``(wi[0..7], rh, temp)``, shape ``(10,)``.
+        seeds: Per-cell seeds from ``_fwd_rescue_setup``.
+        carry: Per-cell state from ``_fwd_rescue_setup`` or the previous stage.
+        cmaq_iso_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
+
+    Returns:
+        Updated carry, same structure as ``carry``.
+    """
+    wi = theta[0:8]
+    rh = theta[8]
+    temp = theta[9]
+    z0, y0, om_flr, p1_z, p1_y = seeds
+    omega0 = z0[0]
+    ln_g0 = z0[1:6]
+
+    om_min = float(np.log(W_MIN))
+    g_lo = LOG10_GAMA_MIN * LN10
+    g_hi = LOG10_GAMA_MAX * LN10
+    z_lo = jnp.array([om_min, g_lo, g_lo, g_lo, g_lo, g_lo], dtype=jnp.float64)
+    z_hi = jnp.array([20.0, g_hi, g_hi, g_hi, g_hi, g_hi], dtype=jnp.float64)
+    taus = jnp.array([1.0, 1.0, 1.0, 0.20, 0.50, 0.80, 1.0], dtype=jnp.float64)
+    n_iters = jnp.array([18, 28, 16, 12, 12, 12, 12], dtype=jnp.int32)
+    eval_G = lambda zz, yh: _eval_fwd_G(
+        zz, yh, theta, n_inner=24, cmaq_iso_compat=cmaq_iso_compat
+    )
 
     def _prep_pass2(_):
         is_alk_cliff = (p1_z[3] > 5.0) & (p1_y < -40.0)
@@ -2622,55 +2652,139 @@ def _fwd_rescue_single(
             z0, y0, eval_G, z_lo, z_hi, n_iter=200, alpha_init=0.20, alpha_min=0.005, alpha_max=0.35
         )
 
-    def _run_stage(k, carry):
-        best_z, best_y, best_res, hom_z, hom_y, _ = carry
+    best_z, best_y, best_res, hom_z, hom_y, done = carry
 
-        z_p2, y_p2 = jax.lax.cond(k == 0, _prep_pass2, lambda _: (z0, y0), None)
-        z_p3, y_p3 = jax.lax.cond(k == 1, _prep_pass3_hi_clamp, lambda _: (z0, y0), None)
-        z_pol4, y_pol4, z_ap4, y_ap4, r_ap4 = jax.lax.cond(
-            k == 2,
-            _prep_pass4_picard,
-            lambda _: (z0, y0, z0, y0, jnp.asarray(1.0e300, dtype=jnp.float64)),
-            None,
+    z_p2, y_p2 = jax.lax.cond(k == 0, _prep_pass2, lambda _: (z0, y0), None)
+    z_p3, y_p3 = jax.lax.cond(k == 1, _prep_pass3_hi_clamp, lambda _: (z0, y0), None)
+    z_pol4, y_pol4, z_ap4, y_ap4, r_ap4 = jax.lax.cond(
+        k == 2,
+        _prep_pass4_picard,
+        lambda _: (z0, y0, z0, y0, jnp.asarray(1.0e300, dtype=jnp.float64)),
+        None,
+    )
+
+    z_hom_in = jnp.where(k == 3, z0, hom_z)
+    y_hom_in = jnp.where(k == 3, y0, hom_y)
+    z_seed = jnp.where(
+        k == 0, z_p2, jnp.where(k == 1, z_p3, jnp.where(k == 2, z_pol4, z_hom_in))
+    )
+    y_seed = jnp.where(
+        k == 0, y_p2, jnp.where(k == 1, y_p3, jnp.where(k == 2, y_pol4, y_hom_in))
+    )
+
+    z_out, y_out, r_out = _fwd_schur_lm_stage(
+        z_seed, y_seed, theta, taus[k], n_iters[k], cmaq_iso_compat
+    )
+
+    # For Pass 4 (k=2), retain best pre-polish Picard iterate if it had lower residual
+    pre_better = (k == 2) & (r_ap4 < r_out)
+    z_cand = jnp.where(pre_better, z_ap4, z_out)
+    y_cand = jnp.where(pre_better, y_ap4, y_out)
+    r_cand = jnp.where(pre_better, r_ap4, r_out)
+
+    is_phys = (k <= 2) | (k == 6)
+    use_cand = is_phys & (r_cand < best_res)
+    best_z_n = jnp.where(use_cand, z_cand, best_z)
+    best_y_n = jnp.where(use_cand, y_cand, best_y)
+    best_res_n = jnp.where(use_cand, r_cand, best_res)
+
+    hom_z_n = jnp.where(k >= 3, z_out, hom_z)
+    hom_y_n = jnp.where(k >= 3, y_out, hom_y)
+    done_n = best_res_n < 1.0e-10
+    out = (best_z_n, best_y_n, best_res_n, hom_z_n, hom_y_n, done_n)
+    # A finished cell keeps its state while other cells of the batch continue.
+    return jax.tree_util.tree_map(lambda old, new: jnp.where(done, old, new), carry, out)
+
+
+def _fwd_rescue_loop(
+    stage_fn: Callable[[jax.Array, tuple[jax.Array, ...]], tuple[jax.Array, ...]],
+    carry: tuple[jax.Array, ...],
+) -> tuple[tuple[jax.Array, ...], jax.Array]:
+    """Run rescue stages ``k = 0..6`` until every cell in ``carry`` is done.
+
+    Do not put this loop inside a ``vmap``, and do not wrap the stage in
+    ``lax.cond(done, ...)``. ``done`` differs by cell, so either one makes ``vmap``
+    batch the stage index ``k``. The ``k == 0/1/2`` conds in ``_fwd_rescue_stage`` then
+    become selects, and the 200-iteration Picard loop runs in every stage. Put the
+    ``vmap`` inside ``stage_fn``, with ``k`` unbatched, as in ``_fwd_rescue_batch``.
+
+    Args:
+        stage_fn: ``(k, carry) -> carry`` for one cell or for a whole batch.
+        carry: Initial carry, one cell or batched along axis 0.
+
+    Returns:
+        ``(carry, n_stages)`` with the number of stages run.
+    """
+    (k_end, carry) = jax.lax.while_loop(
+        lambda kc: (kc[0] < 7) & jnp.any(~kc[1][5]),
+        lambda kc: (kc[0] + 1, stage_fn(kc[0], kc[1])),
+        (jnp.asarray(0, dtype=jnp.int32), carry),
+    )
+    return carry, k_end
+
+
+def _fwd_rescue_single(
+    theta: jax.Array,
+    x1: jax.Array,
+    res1: jax.Array,
+    *,
+    cmaq_iso_compat: bool = False,
+) -> jax.Array:
+    """Multi-stage Forward rescue for one cell that missed Pass 1 (see ``_fwd_rescue_stage``).
+
+    Do not ``vmap`` this function (see ``_fwd_rescue_loop``); use ``_fwd_rescue_batch``.
+
+    Args:
+        theta: Non-negative parameter vector ``(wi[0..7], rh, temp)``, shape ``(10,)``.
+        x1: Pass-1 state ``(y1, z1)``, shape ``(7,)`` ``[1]``.
+        res1: Pass-1 reduced residual infinity norm, shape ``()`` ``[1]``.
+        cmaq_iso_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
+
+    Returns:
+        Converged forward state ``x_star``, shape ``(7,)`` ``[1]``.
+    """
+    seeds, carry = _fwd_rescue_setup(theta, x1, res1, cmaq_iso_compat=cmaq_iso_compat)
+
+    def _stage(k, c):
+        # The loop already stops when `done`, so this cond never skips a stage. It keeps the
+        # stage in its own XLA computation; without it CPU results move by ~2e-15.
+        return jax.lax.cond(
+            c[5],
+            lambda c: c,
+            lambda c: _fwd_rescue_stage(k, theta, seeds, c, cmaq_iso_compat=cmaq_iso_compat),
+            c,
         )
 
-        z_hom_in = jnp.where(k == 3, z0, hom_z)
-        y_hom_in = jnp.where(k == 3, y0, hom_y)
-        z_seed = jnp.where(
-            k == 0, z_p2, jnp.where(k == 1, z_p3, jnp.where(k == 2, z_pol4, z_hom_in))
-        )
-        y_seed = jnp.where(
-            k == 0, y_p2, jnp.where(k == 1, y_p3, jnp.where(k == 2, y_pol4, y_hom_in))
-        )
+    carry, _ = _fwd_rescue_loop(_stage, carry)
+    return jnp.concatenate([jnp.array([carry[1]]), carry[0]])
 
-        z_out, y_out, r_out = _fwd_schur_lm_stage(
-            z_seed, y_seed, theta, taus[k], n_iters[k], cmaq_iso_compat
-        )
 
-        # For Pass 4 (k=2), retain best pre-polish Picard iterate if it had lower residual
-        pre_better = (k == 2) & (r_ap4 < r_out)
-        z_cand = jnp.where(pre_better, z_ap4, z_out)
-        y_cand = jnp.where(pre_better, y_ap4, y_out)
-        r_cand = jnp.where(pre_better, r_ap4, r_out)
+def _fwd_rescue_batch(
+    theta: jax.Array,
+    x1: jax.Array,
+    res1: jax.Array,
+    *,
+    cmaq_iso_compat: bool = False,
+) -> jax.Array:
+    """Multi-stage Forward rescue for a mini-batch, stopping once every cell is done.
 
-        is_phys = (k <= 2) | (k == 6)
-        use_cand = is_phys & (r_cand < best_res)
-        best_z_n = jnp.where(use_cand, z_cand, best_z)
-        best_y_n = jnp.where(use_cand, y_cand, best_y)
-        best_res_n = jnp.where(use_cand, r_cand, best_res)
+    Args:
+        theta: Non-negative parameter batch, shape ``(N, 10)``.
+        x1: Pass-1 state batch, shape ``(N, 7)`` ``[1]``.
+        res1: Pass-1 reduced residual infinity norms, shape ``(N,)`` ``[1]``.
+        cmaq_iso_compat: If True, match CMAQ v6.0 ``CALCM8`` marine NaNO3/NaCl clamping.
 
-        hom_z_n = jnp.where(k >= 3, z_out, hom_z)
-        hom_y_n = jnp.where(k >= 3, y_out, hom_y)
-        done_n = best_res_n < 1.0e-10
-        return (best_z_n, best_y_n, best_res_n, hom_z_n, hom_y_n, done_n)
-
-    def _stage_body(k, carry):
-        done = carry[5]
-        return jax.lax.cond(done, lambda c: c, lambda c: _run_stage(k, c), carry)
-
-    init_carry = (p1_z, p1_y, res1, z0, y0, res1 < 1.0e-10)
-    z_star, y_star, _, _, _, _ = jax.lax.fori_loop(0, 7, _stage_body, init_carry)
-    return jnp.concatenate([jnp.array([y_star]), z_star])
+    Returns:
+        Converged forward state batch ``x_star``, shape ``(N, 7)`` ``[1]``.
+    """
+    seeds, carry = jax.vmap(partial(_fwd_rescue_setup, cmaq_iso_compat=cmaq_iso_compat))(
+        theta, x1, res1
+    )
+    stage_v = jax.vmap(
+        partial(_fwd_rescue_stage, cmaq_iso_compat=cmaq_iso_compat), in_axes=(None, 0, 0, 0)
+    )
+    carry, _ = _fwd_rescue_loop(lambda k, c: stage_v(k, theta, seeds, c), carry)
+    return jnp.concatenate([carry[1][:, None], carry[0]], axis=1)
 
 
 @partial(jax.jit, static_argnames=("cmaq_iso_compat",))
@@ -2747,7 +2861,7 @@ def _solve_forward_batch_raw(
         theta_flat,
         x1_all,
         res1_all,
-        lambda th, x1, r1: _fwd_rescue_single(th, x1, r1, cmaq_iso_compat=cmaq_iso_compat),
+        lambda th, x1, r1: _fwd_rescue_batch(th, x1, r1, cmaq_iso_compat=cmaq_iso_compat),
     )
     return jax.vmap(
         lambda xs, th: _fwd_final_y_sync(xs, th, cmaq_iso_compat=cmaq_iso_compat)
@@ -3674,8 +3788,11 @@ def _rev_rescue_single(
         return (best_z_n, best_y_n, best_res_n, best_res_n < 1.0e-10)
 
     def _stage_body(k, carry):
+        # jnp.where, not lax.cond(done, ...): see _fwd_rescue_loop.
+        # An outer cond would batch `k` under vmap and turn the inner conds into selects.
         done = carry[3]
-        return jax.lax.cond(done, lambda c: c, lambda c: _run_stage(k, c), carry)
+        out = _run_stage(k, carry)
+        return jax.tree_util.tree_map(lambda old, new: jnp.where(done, old, new), carry, out)
 
     init_carry = (p1_z, p1_y, res1, res1 < 1.0e-10)
     z_star, y_star, _, _ = jax.lax.fori_loop(0, n_stages, _stage_body, init_carry)
@@ -3750,7 +3867,7 @@ def _solve_reverse_batch_raw(
                 th, include_undissociated_aq, x_hint=xh, cmaq_iso_compat=cmaq_iso_compat
             )
         )(theta_tilde_flat, jax.lax.stop_gradient(x_hint_flat))
-    x_all = _packed_rescue_batch(theta_tilde_flat, x1_all, res1_all, rescue_fn)
+    x_all = _packed_rescue_batch(theta_tilde_flat, x1_all, res1_all, jax.vmap(rescue_fn))
     return jax.vmap(sync_fn)(x_all, theta_tilde_flat)
 
 
