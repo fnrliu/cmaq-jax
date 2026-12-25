@@ -2665,8 +2665,13 @@ def _fwd_rescue_single(
         return (best_z_n, best_y_n, best_res_n, hom_z_n, hom_y_n, done_n)
 
     def _stage_body(k, carry):
+        # Select per cell with jnp.where; do not wrap the stage in lax.cond(done, ...).
+        # Under vmap `done` differs by cell, so that cond becomes a select and batches
+        # every operand, including `k`. The `k == 0/1/2` conds inside _run_stage then
+        # become selects too, and the 200-iteration Picard loop runs in all 7 stages.
         done = carry[5]
-        return jax.lax.cond(done, lambda c: c, lambda c: _run_stage(k, c), carry)
+        out = _run_stage(k, carry)
+        return jax.tree_util.tree_map(lambda old, new: jnp.where(done, old, new), carry, out)
 
     init_carry = (p1_z, p1_y, res1, z0, y0, res1 < 1.0e-10)
     z_star, y_star, _, _, _, _ = jax.lax.fori_loop(0, 7, _stage_body, init_carry)
@@ -3674,8 +3679,11 @@ def _rev_rescue_single(
         return (best_z_n, best_y_n, best_res_n, best_res_n < 1.0e-10)
 
     def _stage_body(k, carry):
+        # jnp.where, not lax.cond(done, ...): see _stage_body in _fwd_rescue_single.
+        # An outer cond would batch `k` under vmap and turn the inner conds into selects.
         done = carry[3]
-        return jax.lax.cond(done, lambda c: c, lambda c: _run_stage(k, c), carry)
+        out = _run_stage(k, carry)
+        return jax.tree_util.tree_map(lambda old, new: jnp.where(done, old, new), carry, out)
 
     init_carry = (p1_z, p1_y, res1, res1 < 1.0e-10)
     z_star, y_star, _, _ = jax.lax.fori_loop(0, n_stages, _stage_body, init_carry)
