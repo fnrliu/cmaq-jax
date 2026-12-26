@@ -356,6 +356,8 @@ def test_raw_12se1_preprocessing_and_coupled_3d_run(tmp_path: Path) -> None:
         enable_m3dry=True,
         enable_aero_depv=True,
         enable_beis4=True,
+        beis4_per_step=False,  # hourly path: biogenic and HCHO bidi emissions are written to `emis`
+        stage_gas_per_step=False,
         beis_norm_emis_path=case["beis_norm_emis_path"],
         enable_desid=True,
     )
@@ -811,6 +813,8 @@ def test_io_cmaq_beis4_soil_no_injection(tmp_path: Path) -> None:
         aero_table=aero_map.aero_table,
         nr_names=aero_map.nr_names,
         enable_beis4=True,
+        beis4_per_step=False,  # hourly path: biogenic and HCHO bidi emissions are written to `emis`
+        stage_gas_per_step=False,
         beis_norm_emis_path=beis_no_p,
         enable_desid=True,
         n_hours=2,
@@ -1039,7 +1043,7 @@ def test_form_primary_and_sesq_emission_budget_per_stream(tmp_path):
     # B) BEIS4-only stream: FORM == FORM_PRIMARY > 0 and SESQ > 0
     b_beis = tmp_path / "b_BEIS4"
     preprocess_cmaq_netcdf_case(
-        b_beis, **base_kw, enable_beis4=True, beis_norm_emis_path=beis_p
+        b_beis, **base_kw, enable_beis4=True, beis_norm_emis_path=beis_p, beis4_per_step=False
     )
     beis_fp = _invert_bundle_mol_s(b_beis, i_fp)
     beis_fm = _invert_bundle_mol_s(b_beis, i_form)
@@ -1056,6 +1060,8 @@ def test_form_primary_and_sesq_emission_budget_per_stream(tmp_path):
             ("PT_RXFIRES", sg_rx, in_rx),
         ],
         enable_beis4=True,
+        beis4_per_step=False,  # hourly path: biogenic and HCHO bidi emissions are written to `emis`
+        stage_gas_per_step=False,
         beis_norm_emis_path=beis_p,
     )
     b_all_nobidi = tmp_path / "b_all_nobidi"

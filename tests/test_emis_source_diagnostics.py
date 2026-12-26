@@ -417,6 +417,8 @@ def test_emis_source_diagnostics_sum_and_bit_exact_preservation(tmp_path: Path) 
         enable_hcho_bidi=True,
         enable_aero_depv=True,
         enable_beis4=True,
+        beis4_per_step=False,  # hourly path: biogenic and HCHO bidi emissions are written to `emis`
+        stage_gas_per_step=False,
         beis_norm_emis_path=case["beis_norm_emis_path"],
         enable_soil_no=True,
         enable_ssemis=True,
