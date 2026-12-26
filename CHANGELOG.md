@@ -12,6 +12,8 @@ Forward runs are 1.6 to 2 times faster, with the same results apart from roundin
 
 ### Closer to CMAQ v6.0
 
+Over the 48-hour `12SE1` benchmark, surface biases against CMAQ v6.0 are +0.9% for O3 (v1.0: +1.5%), -1.0% for HNO3 (v1.0: +11.5%) and -2.7% for PM2.5 ammonium (v1.0: -8.8%). PM2.5 nitrate is -3.4% (v1.0: -2.1%), with less error overall. See [48-Hour Accuracy](docs/EVALUATION_12SE1.md#48-hour-accuracy-v11).
+
 - CMAQ's own `EBI` chemistry solver for `cb6r5_ae7_aq` (`chem_solver: ebi`, forward runs only). The parity config uses it.
 - Biogenic emissions (`BEIS4`) and `STAGE` gas deposition are computed every sync step instead of once per hour.
 - Aerosols now affect photolysis (`phot_aero_optics`), and marine DMS emissions (`MGEMIS`) are included.
@@ -37,7 +39,7 @@ Forward runs are 1.6 to 2 times faster, with the same results apart from roundin
 
 ### Known limits
 
-- The parity tables in `docs/EVALUATION_12SE1.md` are still from v1.0.0 and will be replaced.
+- The Atlanta adjoint results in `docs/SENSITIVITY_ATLANTA.md` are still from v1.0.0.
 - v1.1 has not been timed on H100, H200, GH200 or B200 GPUs, or in the sensitivity modes.
 - One run uses one GPU.
 

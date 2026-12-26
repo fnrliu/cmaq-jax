@@ -63,7 +63,7 @@ BUNDLE_DIR=./data/bundle_12se1_48h OUT_ROOT=./outputs \
 
 For Google Colab, see [`notebooks/cmaq_jax_12se1_colab.ipynb`](notebooks/cmaq_jax_12se1_colab.ipynb).
 
-### 3. Expected Speed
+### 3. Expected Speed and Accuracy
 
 48-hour `12SE1` forward run (`280,000` cells, full physics, `fp64`, one GPU):
 
@@ -74,6 +74,8 @@ For Google Colab, see [`notebooks/cmaq_jax_12se1_colab.ipynb`](notebooks/cmaq_ja
 | NVIDIA L4 (24 GB) | `EBI` | **61.5** | 126 | 53 min |
 
 For reference, EPA's CMAQ v6.0 benchmark run takes 15.6 s per model hour with `EBI` on 32 CPU processes. Run times include hourly output; the 48-hour totals also include compilation. See [docs/EVALUATION_12SE1.md](docs/EVALUATION_12SE1.md#current-speed-v11) for details.
+
+Against EPA's CMAQ v6.0 run, 48-hour surface biases are +0.9% for O3, -2.0% for NO2 and -0.9% for PM2.5 with `EBI`. [Full table](docs/EVALUATION_12SE1.md#48-hour-accuracy-v11).
 
 To get these speeds, keep `chem_sort: step_count` and `chem_chunk_size: auto` in the run config, as in the provided forward configs. **Upgrading from v1.0?** Follow the steps in [CHANGELOG.md](CHANGELOG.md#upgrading-from-v10).
 

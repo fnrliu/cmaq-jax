@@ -101,15 +101,14 @@ Every physics module ported from [U.S. EPA CMAQ v6.0](https://github.com/USEPA/C
 
 ### End-to-End 48h `12SE1` Benchmark Summary
 
-On the official EPA 48-hour Southeast US `12SE1` benchmark (archived `v1.0.0` run with `ROS3`, before the per-step `BEIS4`/`STAGE`, photolysis aerosol optics and marine DMS updates; see the provenance note in [`EVALUATION_12SE1.md`](EVALUATION_12SE1.md); `35 × 80 × 100` = `280,000` cells at `12 km`, `2022-07-01` to `2022-07-03`, CMAQ-compatible marine `CALCM8` (then `cmaq_m8_compat`; now always on) and `sfc_hono: true`), `cmaq-jax` achieves `0` non-finite values with:
-- Surface `O3`: `NMB = +1.52%`, `NME = 1.62%`, `R² = 0.9969`
-- Surface `NO2`: `NMB = -1.75%`, `NME = 2.80%`, `R² = 0.9980`
-- Surface `PM25_TOT`: `NMB = +0.94%`, `NME = 2.46%`, `R² = 0.9905`
-- Surface `PM10_TOT`: `NMB = -1.34%`, `NME = 2.16%`, `R² = 0.9985`
-- Aloft 3D `O3` (hour 48): `NMB = +0.43%`, `NME = 0.56%`, `R² = 1.0000`
-- **NVIDIA H100 NVL (`fp64`):** `28.1 s/hr` warm (`28.6 min` total, `11.32 GB` peak VRAM).
-
-The current code (v1.1) is faster: `17.0 s/hr` with `EBI` and `29.6 s/hr` with `ROS3` on an A100 40 GB. See [Current Speed](EVALUATION_12SE1.md#current-speed-v11).
+On EPA's 48-hour Southeast US `12SE1` benchmark (280,000 cells at 12 km, 1–2 July 2022), v1.1 with the `EBI` solver on one A100 compares with CMAQ v6.0 as follows:
+- Surface `O3`: `NMB = +0.91%`, `NME = 1.01%`, `R² = 0.9983`
+- Surface `NO2`: `NMB = -1.99%`, `NME = 2.46%`, `R² = 0.9987`
+- Surface `PM25_TOT`: `NMB = -0.90%`, `NME = 1.21%`, `R² = 0.9971`
+- Surface `PM10_TOT`: `NMB = -0.29%`, `NME = 0.81%`, `R² = 0.9996`
+- 3D `O3` at hour 48: `NMB = +0.19%`, `NME = 0.35%`, `R² = 1.0000`
+- No non-finite values in 48 hours
+- Speed: `17.0 s/hr` with `EBI` and `29.6 s/hr` with `ROS3` (A100 40 GB, `fp64`)
 
 See the full parity table, figures, and JSON summaries in [docs/EVALUATION_12SE1.md](EVALUATION_12SE1.md), and the end-to-end workflow and option reference in [docs/USER_GUIDE.md](USER_GUIDE.md).
 
