@@ -23,6 +23,7 @@ run:
   advanced:
     hadv_cfl: 0.95                 # CMAQ CTM_ADV_CFL in the EPA 12SE1 run script
     chem_solver: ros3
+    chem_sort: step_count          # speed only, same results
     rtol: 1.0e-3
     atol: 1.0e-7
     ros3_max_steps: 128

@@ -5,4 +5,4 @@ from jax import config as _jax_config
 # Stiff atmospheric chemistry requires 64-bit floating-point precision.
 _jax_config.update("jax_enable_x64", True)
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"

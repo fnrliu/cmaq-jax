@@ -21,6 +21,7 @@ run:
   advanced:
     hadv_cfl: 0.95                 # CMAQ CTM_ADV_CFL in the EPA 12SE1 run script
     chem_solver: ebi
+    chem_sort: step_count          # speed only, same results
   guardrails:
     fail_on_ros3_unfinished: false
 evaluate:

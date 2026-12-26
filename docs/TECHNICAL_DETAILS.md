@@ -67,6 +67,13 @@ Porting a legacy atmospheric CTM to end-to-end 1st- and 2nd-order automatic diff
 - **Host- & Disk-Offloaded Hourly Checkpointing (`run_hourly_adjoint`, `run_hourly_hvp`)**: Streams forward hours onto host RAM or atomic disk checkpoints (`save_forward_checkpoints`, `reuse_forward_dir`, `checkpoint_dir`), keeping GPU VRAM bounded independently of simulation length and supporting crash-resilient resume.
 - **Nested Rematerialization & Static Active Packing**: Combines operator-level `jax.checkpoint` inside `step_3d`, chunked inner loops (`chem_chunk_size`, `aero_chunk_z`, `phot_chunk_y`, `cld_chunk_y`), and static-shape active cloudy-cell packing (`RESCLD`, `CONVCLD_ACM`) for `O(1)` XLA compilation across all 48 hours.
 
+### 2.4 Forward Throughput (v1.1)
+
+- **Why chunks and sorting matter:** on a GPU, all cells in a chemistry chunk step together until the slowest one finishes. Chunks must be large enough to keep the GPU busy, and the cells in each chunk should need a similar number of steps.
+- **Chunk size (`hardware.py`):** `chem_chunk_size: auto` uses a number of cells per streaming multiprocessor (SM) that depends on the solver, the GPU's `float64` speed and the mode, limited by memory. It doesn't depend on the grid until memory runs short.
+- **Sorting (`chem_sort: step_count`, `driver_3d.py`):** cells are ordered by their solver count in the previous sync step, taking the largest count in a 3x3 neighborhood. The first step of each hour orders them by `NO`. Results return in grid order.
+- **ISORROPIA rescue (`isorropia.py`):** the backup stages run as a batch with an unbatched stage index. Under `vmap`, a per-cell stage index would turn each `lax.cond` into a select and run the 200-iteration Picard stage every time.
+
 ---
 
 ## 3. Exact Differences vs. Official EPA CMAQ v6.0
@@ -101,6 +108,8 @@ On the official EPA 48-hour Southeast US `12SE1` benchmark (archived `v1.0.0` ru
 - Surface `PM10_TOT`: `NMB = -1.34%`, `NME = 2.16%`, `R² = 0.9985`
 - Aloft 3D `O3` (hour 48): `NMB = +0.43%`, `NME = 0.56%`, `R² = 1.0000`
 - **NVIDIA H100 NVL (`fp64`):** `28.1 s/hr` warm (`28.6 min` total, `11.32 GB` peak VRAM).
+
+The current code (v1.1) is faster: `17.0 s/hr` with `EBI` and `29.6 s/hr` with `ROS3` on an A100 40 GB. See [Current Speed](EVALUATION_12SE1.md#current-speed-v11).
 
 See the full parity table, figures, and JSON summaries in [docs/EVALUATION_12SE1.md](EVALUATION_12SE1.md), and the end-to-end workflow and option reference in [docs/USER_GUIDE.md](USER_GUIDE.md).
 

@@ -64,7 +64,7 @@ advanced:
 
   # Gas solver & bounded substep budgets
   chem_solver: ros3                # ros3 (default, differentiable) | ebi (cb6r5_ae7_aq forward parity only)
-  chem_sort: none                  # none (grid order) | no_conc | step_count: group similar cells per chunk (speed only)
+  chem_sort: step_count            # none (grid order) | no_conc | step_count: group similar cells per chunk (speed only)
   rtol: 1.0e-3
   atol: 1.0e-7
   ros3_max_steps: 128

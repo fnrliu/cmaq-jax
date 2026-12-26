@@ -712,6 +712,7 @@ _PARITY_DEFAULT_EXCEPTIONS = {
     },
     "run": {
         "chem_solver": "ROS3 is the default (adjoint-capable); the parity template selects EBI like EPA",
+        "chem_sort": "speed only, same results; the code default keeps grid order",
         "enable_sfc_hono": "'auto' enables surface HONO whenever PURB/LAI are in the bundle (true for 12SE1)",
         "restart_hours": "run control, not physics",
         "start_hour": "run control, not physics",

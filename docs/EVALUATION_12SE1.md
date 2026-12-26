@@ -6,7 +6,40 @@ This document records the end-to-end 3D parity and GPU performance results of **
 
 ---
 
-## Benchmark Configuration & GPU Throughput
+## Current Speed (v1.1)
+
+48-hour `12SE1` forward runs on the v3 bundle with the current physics, `fp64`, one GPU (Google Colab), measured 25 December 2026. Averages are over hours 2 to 48, so they leave out compilation, and include hourly output.
+
+| GPU | Solver | Chemistry chunk | Mean, s per model hour (range) | Before v1.1 | Speedup | 48-h total, with compilation | Peak GPU memory |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| NVIDIA A100 (40 GB) | `EBI` | 8192 | **17.0** (12.3–22.4) | 29 | 1.7x | 17.0 min | 13.6 GB |
+| NVIDIA A100 (40 GB) | `ROS3` | 6144 | **29.6** (24.9–34.9) | 46 | 1.6x | 27.1 min | 13.4 GB |
+| NVIDIA L4 (24 GB) | `EBI` | 4096 | **61.5** (51.1–76.9) | 126 | 2.0x | 53.0 min | 12.3 GB |
+
+- **How the runs were set up:** `chem_sort: step_count`, with the chunk sizes above set by hand. With `chem_chunk_size: auto`, v1.1 picks sizes close to these (`7616`, `7616` and `4160`). In a one-step test, all sizes near the best one were within a few percent of it.
+- **Before v1.1:** the A100 values are from earlier runs on an 80 GB A100 and come from before the last physics updates, so those speedups are approximate.
+- **CMAQ for comparison:** EPA's reference run used `EBI` on 32 CPU processes and took 15.6 s per model hour (from its log files). The CPU model isn't recorded there. Compare it with the `EBI` rows only.
+- **Not measured with v1.1:** H100, H200, GH200 and B200 GPUs, and the adjoint, DDM, HDDM and HVP modes.
+
+### What made it faster
+
+| Change | What it does |
+| :--- | :--- |
+| Larger chemistry chunks | `chem_chunk_size: auto` now gives forward runs 72 cells per GPU core block (SM), up from 18. `ROS3` on GPUs with slow `float64`, such as the L4, uses 26. |
+| Sorting cells (`chem_sort: step_count`) | Cells that need a similar number of solver steps share a chunk, so easy cells don't wait for hard ones. |
+| ISORROPIA rescue solver | The few cells that need the slower backup solver no longer run all of its stages. The batch stops when every cell has converged. |
+
+### Do the results change?
+
+No, apart from rounding.
+
+- **48-hour runs:** normalized mean biases against CMAQ on the L4 and A100 differ by at most 0.002 percentage points from a run of the code before these changes on a different GPU (GH200).
+- **Winter-like test:** with air down to about -25 °C at the surface and extra ammonia and nitric acid, the aerosol step gave bit-identical results on a CPU. The rescue solver ran more than 22,000 times in this test.
+- **Gradients:** adjoint gradients through chemistry and aerosols, tested on 3,200 cells in July and winter-like conditions, match to about 1 part in 10^17, with and without sorting.
+
+---
+
+## Archived v1.0.0 Benchmark Configuration & GPU Throughput
 
 - **Domain:** EPA `12SE1` Southeast US (`nz=35, ny=80, nx=100` = `280,000` grid cells, `12 km` horizontal resolution)
 - **Period:** `2022-07-01 00:00 UTC` – `2022-07-03 00:00 UTC` (`48 hours`, fixed `300 s` sync step = `576` steps)

@@ -63,6 +63,20 @@ BUNDLE_DIR=./data/bundle_12se1_48h OUT_ROOT=./outputs \
 
 For Google Colab, see [`notebooks/cmaq_jax_12se1_colab.ipynb`](notebooks/cmaq_jax_12se1_colab.ipynb).
 
+### 3. Expected Speed
+
+48-hour `12SE1` forward run (`280,000` cells, full physics, `fp64`, one GPU):
+
+| GPU | Solver | Seconds per model hour | Before v1.1 | 48-hour run |
+| :--- | :---: | ---: | ---: | ---: |
+| NVIDIA A100 (40 GB) | `EBI` | **17.0** | 29 | 17 min |
+| NVIDIA A100 (40 GB) | `ROS3` | **29.6** | 46 | 27 min |
+| NVIDIA L4 (24 GB) | `EBI` | **61.5** | 126 | 53 min |
+
+For reference, EPA's CMAQ v6.0 benchmark run takes 15.6 s per model hour with `EBI` on 32 CPU processes. Run times include hourly output; the 48-hour totals also include compilation. See [docs/EVALUATION_12SE1.md](docs/EVALUATION_12SE1.md#current-speed-v11) for details.
+
+To get these speeds, keep `chem_sort: step_count` and `chem_chunk_size: auto` in the run config, as in the provided forward configs. **Upgrading from v1.0?** Follow the steps in [CHANGELOG.md](CHANGELOG.md#upgrading-from-v10).
+
 ---
 
 ## Repository Layout
@@ -83,6 +97,7 @@ cmaq-jax/
 
 ## Documentation
 
+- **[CHANGELOG.md](CHANGELOG.md)** — What changed in each version.
 - **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)** — Complete workflow guide: I/O API → `.npz` preprocessing, HPC/Slurm & Colab execution, full option reference mapped to EPA CMAQ `CTM_*` flags, and `.npz` output interpretation.
 - **[docs/EVALUATION_12SE1.md](docs/EVALUATION_12SE1.md)** — Full 48h `12SE1` parity results, GPU throughput comparisons, summary figures, and reproduction steps.
 - **[docs/SENSITIVITY_ATLANTA.md](docs/SENSITIVITY_ATLANTA.md)** — 23h Atlanta surface `O3` spatial adjoint results, matched 2nd-order `HVP` workflows, and production AD verification.
@@ -102,7 +117,7 @@ If you use CMAQ-JAX in your research, please cite this software using [`CITATION
 @software{liu2026cmaqjax,
   author       = {Liu, Jiachen},
   title        = {{CMAQ-JAX}: Differentiable 3D GPU-Native Atmospheric Chemical Transport Model in JAX},
-  version      = {1.0.0},
+  version      = {1.1.0},
   year         = {2026},
   url          = {https://github.com/fnrliu/cmaq-jax},
   license      = {MIT}

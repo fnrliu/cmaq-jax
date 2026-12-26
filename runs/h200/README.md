@@ -71,13 +71,13 @@ Before the first submission, open `submit_slurm.sh` or `submit_pbs.sh` and fill 
 
 Steps 4, 5, 6 and 7 need step 2 to have finished. Step 6 isn't part of the default run; ask for it with `run_all.sh 6`. Step 7 must not share the GPU with another job, or its timings are meaningless.
 
-Run times measured on one A100 80 GB (Colab), with the H200 expected to be roughly 2.5–3.5× faster. They were measured before the latest physics updates (aerosol optics in photolysis, per-step biogenic emissions and deposition), which add some cost per hour, so treat them as rough guides:
+Run times measured on one A100 (Colab). Steps 1 and 2 were measured with the v1.1 speed changes on a 40 GB A100. Steps 0 and 3 are older, from an 80 GB A100 before the latest physics updates, so treat them as rough guides. An H200 should be faster, but v1.1 hasn't been timed on one:
 
 | Part | A100 80 GB, measured | Notes |
 | :--- | :--- | :--- |
 | Step 0 | ~40 min | pytest ~10 min; the 2-h smoke adjoint spends ~17 min compiling its reverse pass |
-| Step 1, 48-h EBI forward | 26 min + 3 min compile | 29 s per model hour on average (21 s at night, 38 s by day) |
-| Step 2, 48-h ROS3 forward | 40 min | 46 s per model hour |
+| Step 1, 48-h EBI forward | 17 min, with compile | 17.0 s per model hour on average (12 to 22 s) |
+| Step 2, 48-h ROS3 forward | 27 min, with compile | 29.6 s per model hour on average (25 to 35 s) |
 | Step 3, 23-h adjoint | ~3.5 h | forward sweep ~63 s per hour (includes writing the hourly checkpoint), reverse ~8.4 min per hour after a ~15-min compile; peak GPU memory 43 GB |
 
 The brute-force runs of steps 3 and 4 cost about as much as the forward runs of the same length. Each hour of model time prints a line like `[Hour 0012] wall= 95.31s | ...` (or `[adjoint bwd 05/23] ...` in the reverse sweep), so the step 0 log gives a first estimate on your GPU. The compile times run on the CPU and don't get faster with a bigger GPU.

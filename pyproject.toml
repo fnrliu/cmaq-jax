@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cmaq-jax"
-version = "1.0.0"
+version = "1.1.0"
 description = "Differentiable 3D GPU-native JAX implementation of U.S. EPA CMAQ v6.0 (CB6r5_AE7_AQ, CRACMM2, CRACMM3)"
 readme = "README.md"
 license = { file = "LICENSE" }
