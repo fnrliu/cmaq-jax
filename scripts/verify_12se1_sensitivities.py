@@ -270,6 +270,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--isorropia-p13",
+        type=str,
+        choices=("exact", "cmaq"),
+        default="cmaq",
+        help=(
+            "Forward-mode ISORROPIA II solver in crustal-rich subcase P13 (SO4RAT>=2, CRNARAT>=2, CRRAT>2): "
+            "'cmaq' (default) reproduces CMAQ v6.0 CALCP13 (isofwd.f:11572-11862), which holds the chloride and nitrate "
+            "of its pre-allocated Na, Ca, K and Mg salts as non-volatile; "
+            "'exact' solves exact simultaneous gas-aerosol equilibrium."
+        ),
+    )
+    p.add_argument(
         "--volinorg-stop-grad-coarse-rev",
         type=str,
         choices=("auto", "true", "false"),
@@ -419,6 +431,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
     iso_compat = isorropia_compat_from_config(
         isorropia_reverse_bugfix=args.isorropia_reverse_bugfix,
         isorropia_sulfate_poor=args.isorropia_sulfate_poor,
+        isorropia_p13=args.isorropia_p13,
     )
 
     chunk_profile = resolve_auto_chunk_profile(
@@ -1011,6 +1024,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "kz_per_step_source": kz_per_step_source,
         "isorropia_reverse_bugfix": bool(args.isorropia_reverse_bugfix),
         "isorropia_sulfate_poor": str(args.isorropia_sulfate_poor),
+        "isorropia_p13": str(args.isorropia_p13),
         "volinorg_stop_grad_coarse_rev": bool(volinorg_stop_grad_coarse_rev),
         "fd_eps": eps,
         "smooth_ph_check": smooth_ph_check,

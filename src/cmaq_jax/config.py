@@ -112,7 +112,8 @@ _REMOVED_KEYS: dict[str, str] = {
     "cmaq_iso_compat": (
         "`cmaq_iso_compat` was removed. ISORROPIA II's CALCM8 sequential sodium allocation is now always "
         "used (as in CMAQ v6.0 and GEOS-Chem). Use `isorropia_sulfate_poor: cmaq | exact` (default: cmaq) "
-        "to switch forward O7 between CMAQ v6.0 CALCO7 (isofwd.f:7285-7520) and exact simultaneous equilibrium, and "
+        "to switch forward O7 between CMAQ v6.0 CALCO7 (isofwd.f:7285-7520) and exact simultaneous equilibrium, "
+        "`isorropia_p13: cmaq | exact` (default: cmaq) for forward P13 (CMAQ v6.0 CALCP13, isofwd.f:11572-11862), and "
         "`isorropia_reverse_bugfix: true` to fix CMAQ v6.0's reverse-mode (coarse) ISORROPIA bug (default "
         "false reproduces CMAQ v6.0). Delete the `cmaq_iso_compat` line."
     ),

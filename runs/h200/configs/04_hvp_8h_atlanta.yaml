@@ -18,6 +18,7 @@ run:
     sfc_hono: true
     pvo3: false                    # CTM_PVO3=N, as in the EPA 12SE1 run script
     isorropia_reverse_bugfix: false
+    isorropia_p13: cmaq
   sensitivity:
     objective: o3
     receptor_y: 39

@@ -94,6 +94,7 @@ run:
     hdiff_max_substeps: 32
     grav_setl_max_substeps: 11
     isorropia_sulfate_poor: cmaq     # cmaq (default: CALCO7 isofwd.f:7285-7520) | exact (simultaneous O7 equilibrium; CALCM8 stays on)
+    isorropia_p13: cmaq              # cmaq (default: CALCP13 isofwd.f:11572-11862) | exact (simultaneous P13 equilibrium)
 
   # Guardrails & diagnostics
   guardrails:

@@ -1670,22 +1670,22 @@ def test_isorropia_compat_config_and_routing(aero_table, monkeypatch):
     from cmaq_jax.isorropia import IsorropiaCompat, as_isorropia_compat, isorropia_compat_from_config
 
     assert isorropia_compat_from_config() == IsorropiaCompat(
-        calcm8=True, reverse_activity=True, sulfate_poor="cmaq"
+        calcm8=True, reverse_activity=True, sulfate_poor="cmaq", p13="cmaq"
     )
     assert isorropia_compat_from_config(isorropia_reverse_bugfix=True) == IsorropiaCompat(
-        calcm8=True, reverse_activity=False, sulfate_poor="cmaq"
+        calcm8=True, reverse_activity=False, sulfate_poor="cmaq", p13="cmaq"
     )
     assert isorropia_compat_from_config(isorropia_sulfate_poor="exact") == IsorropiaCompat(
-        calcm8=True, reverse_activity=True, sulfate_poor="exact"
+        calcm8=True, reverse_activity=True, sulfate_poor="exact", p13="cmaq"
     )
     assert isorropia_compat_from_config(
-        isorropia_reverse_bugfix=True, isorropia_sulfate_poor="exact"
-    ) == IsorropiaCompat(calcm8=True, reverse_activity=False, sulfate_poor="exact")
+        isorropia_reverse_bugfix=True, isorropia_sulfate_poor="exact", isorropia_p13="exact"
+    ) == IsorropiaCompat(calcm8=True, reverse_activity=False, sulfate_poor="exact", p13="exact")
     with pytest.raises(ValueError, match="isorropia_sulfate_poor"):
         isorropia_compat_from_config(isorropia_sulfate_poor="invalid")
 
-    assert as_isorropia_compat(True) == IsorropiaCompat(True, True, "cmaq")
-    assert as_isorropia_compat(False) == IsorropiaCompat(False, False, "exact")
+    assert as_isorropia_compat(True) == IsorropiaCompat(True, True, "cmaq", "cmaq")
+    assert as_isorropia_compat(False) == IsorropiaCompat(False, False, "exact", "exact")
 
     # Routing: record the flags each ISORROPIA call receives while volinorg_step traces.
     seen: dict[str, list] = {"fwd": [], "rev": []}
@@ -1728,3 +1728,71 @@ def test_isorropia_compat_config_and_routing(aero_table, monkeypatch):
     )
     res_pair = _run(IsorropiaCompat(True, True, "cmaq"))
     np.testing.assert_array_equal(np.asarray(res_default.aero.mass), np.asarray(res_pair.aero.mass))
+
+
+@pytest.mark.parametrize("low_nh4", [False, True])
+def test_p13_cmaq_low_cl_conserves_cl_and_nh4(aero_table, monkeypatch, low_nh4: bool):
+    """``isorropia_p13: cmaq`` floors total Cl and NH4 at 1e-10 mol m^-3 inside ISORROPIA.
+
+    In a P13 fine-mode cell with total Cl below 1e-10 (TRUSTCL blocks HCl transfer) and,
+    optionally, total NH4 below 1e-10, the coupled VOLINORG step must still conserve total
+    Cl and reduced N to machine precision.
+    """
+    import cmaq_jax.volinorg as vmod
+    from cmaq_jax.isorropia import IsorropiaCompat, _cmaq_p13_prealloc
+
+    seen = []  # (wi_fine, p13 mode) per ISORROPIA call; wi captured from inside jit
+    orig_fwd = vmod.isorropia_forward
+
+    def _fwd(wi, *args, **kwargs):
+        mode = kwargs.get("p13")
+        jax.debug.callback(lambda w: seen.append((np.asarray(w), mode)), wi)
+        return orig_fwd(wi, *args, **kwargs)
+
+    monkeypatch.setattr(vmod, "isorropia_forward", _fwd)
+    jax.clear_caches()  # retrace so the recorder is part of the compiled step
+
+    nh4_j, nh3 = (0.0005, 0.0005) if low_nh4 else (0.10, 0.30)
+    state = AeroState.from_modal_params(
+        aero_table,
+        {
+            "ASO4I": 0.02, "ANO3I": 0.03, "AH2OI": 0.05,
+            "ASO4J": 0.30, "ANO3J": 0.60, "ANH4J": nh4_j, "ACLJ": 0.001,
+            "ACAJ": 0.50, "AKJ": 0.05, "AMGJ": 0.06, "ANAJ": 0.01, "AH2OJ": 0.80,
+            "ASOIL": 0.20, "ACORS": 0.10, "ASO4K": 0.01, "AH2OK": 0.01,
+        },
+        dg_dry=(2.0e-8, 1.2e-7, 1.0e-6),
+        sigma_g=(1.70, 2.00, 2.20),
+    )
+    gas = VolInorgGas(sulf=0.01, nh3=nh3, hno3=0.40, hcl=0.0005)
+    mw = np.asarray(aero_table.mw)
+    i_nh4, i_cl = aero_table.anh4_idx, aero_table.acl_idx
+
+    results = {}
+    for mode in ("exact", "cmaq"):
+        seen.clear()
+        res = volinorg_step(
+            aero_table, state, gas, jnp.asarray(291.0), jnp.asarray(100000.0), jnp.asarray(0.78), 300.0, 0.0,
+            minchk=False, isorropia_compat=IsorropiaCompat(p13=mode),
+        )
+        jax.block_until_ready(res.aero.mass)
+        jax.effects_barrier()
+        results[mode] = res
+        # ISORROPIA saw a P13 cell with total Cl (and NH4) below the 1e-10 floor
+        assert seen and all(p == mode for _, p in seen)
+        wi_fine = seen[-1][0]
+        assert bool(_cmaq_p13_prealloc(jnp.asarray(wi_fine)).is_p13), wi_fine
+        assert wi_fine[4] < 1e-10
+        if low_nh4:
+            assert wi_fine[2] < 1e-10
+
+        m0, m1 = np.asarray(state.mass), np.asarray(res.aero.mass)
+        cl_init = np.sum(m0[i_cl]) / mw[i_cl] + float(gas.hcl) / MW_HCL_DEFAULT
+        cl_fin = np.sum(m1[i_cl]) / mw[i_cl] + float(res.gas.hcl) / MW_HCL_DEFAULT
+        np.testing.assert_allclose(cl_fin, cl_init, rtol=1e-13, atol=1e-18, err_msg=f"Cl ({mode})")
+        n_init = np.sum(m0[i_nh4]) / mw[i_nh4] + float(gas.nh3) / MW_NH3_DEFAULT
+        n_fin = np.sum(m1[i_nh4]) / mw[i_nh4] + float(res.gas.nh3) / MW_NH3_DEFAULT
+        np.testing.assert_allclose(n_fin, n_init, rtol=1e-13, atol=1e-18, err_msg=f"NHx ({mode})")
+        assert np.all(np.asarray(res.aero.mass) >= 0.0)
+    # the CMAQ P13 path was actually taken (results differ from exact)
+    assert not np.array_equal(np.asarray(results["cmaq"].aero.mass), np.asarray(results["exact"].aero.mass))

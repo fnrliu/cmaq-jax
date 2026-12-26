@@ -1575,6 +1575,7 @@ def _volinorg_single(
         t_safe,
         cmaq_iso_compat=compat.calcm8,
         sulfate_poor=compat.sulfate_poor,
+        p13=compat.p13,
     )
     return _volinorg_fine_post_single(
         table,
@@ -1903,6 +1904,7 @@ def _volinorg_batch(
         t_safe_b,
         cmaq_iso_compat=compat.calcm8,
         sulfate_poor=compat.sulfate_poor,
+        p13=compat.p13,
     )
 
     fine_post_fn = partial(_volinorg_fine_post_single, table, minchk=minchk, gas_mw=gas_mw)

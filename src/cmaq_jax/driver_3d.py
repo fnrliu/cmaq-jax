@@ -5733,6 +5733,7 @@ def _load_pytree_with_extras_npz(
 
 _CHECKPOINT_META_LEGACY_DEFAULTS: dict[str, Any] = {
     "kz_per_step": False,
+    "isorropia_p13": "exact",
 }
 
 
@@ -5784,7 +5785,7 @@ def _validate_checkpoint_meta(
                     legacy_val = _CHECKPOINT_META_LEGACY_DEFAULTS[key]
                     if legacy_val != cur_val:
                         mismatches.append(
-                            f"{key}: checkpoint={legacy_val!r} (absent; legacy hourly default) != current={cur_val!r}"
+                            f"{key}: checkpoint={legacy_val!r} (absent; legacy default) != current={cur_val!r}"
                         )
                 elif require_all_expected:
                     mismatches.append(f"{key}: missing in checkpoint (current={cur_val!r})")
