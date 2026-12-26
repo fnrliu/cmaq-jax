@@ -59,7 +59,9 @@ from cmaq_jax.driver_3d import (
     Met3D,
     State3D,
     _normalize_state3d,
+    collect_bundle_defaults_in_use,
     resolve_kz_per_step_mode,
+    resolve_phot_o3_column_timing,
     resolve_phot_surface_albedo_mode,
     resolve_solar_per_step_mode,
     run_3d_hour,
@@ -74,7 +76,7 @@ from cmaq_jax.mechanisms import (
     get_mechanism_spec,
     normalize_mechanism_name,
 )
-from cmaq_jax.phot_data import load_csqy_data, load_optics_data
+from cmaq_jax.phot_data import load_csqy_data, load_optics_data, seasonal_strat_o3_min
 from cmaq_jax.solvers.ros3 import ROS3Config
 
 
@@ -345,6 +347,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "default_alb (0.05/0.10) with a WARNING otherwise; true requires phot_alb_ref; false uses fixed default_alb."
         ),
     )
+    p.add_argument(
+        "--phot-o3-column-timing",
+        type=str,
+        choices=("cmaq", "interpolate", "auto"),
+        default="cmaq",
+        help=(
+            "Total ozone column map timing for inline photolysis ('cmaq' default, 'interpolate', or 'auto')."
+        ),
+    )
     p.add_argument("--objective", type=str, choices=("o3_pm25", "o3", "pm25", "species"), default="o3_pm25")
     p.add_argument(
         "--objective-species",
@@ -550,6 +561,51 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
     phot_surface_albedo_enabled, phot_surface_albedo_source = resolve_phot_surface_albedo_mode(
         args.phot_surface_albedo, grid, met_peek, label="phot_surface_albedo"
     )
+    phot_o3_timing_mode, phot_o3_timing_source = resolve_phot_o3_column_timing(
+        args.phot_o3_column_timing, grid, met_peek, label="phot_o3_column_timing"
+    )
+    vgtop_pa = loader.static_extras.get("vgtop")
+    _strat_o3_cache: dict[int, jax.Array] = {}
+    if vgtop_pa is not None and met_peek.solar_jdate is not None and int(np.asarray(met_peek.solar_jdate).item()) > 0:
+        min_strat_o3_source = f"seasonal(VGTOP={float(vgtop_pa):.0f}Pa)"
+    else:
+        min_strat_o3_source = "default_0.55"
+
+    def _min_strat_o3_for_met(m: Met3D) -> jax.Array:
+        if vgtop_pa is None or m.solar_jdate is None:
+            return jnp.asarray(0.55, dtype=jnp.float64)
+        jd = int(np.asarray(m.solar_jdate).item())
+        if jd <= 0:
+            return jnp.asarray(0.55, dtype=jnp.float64)
+        if jd not in _strat_o3_cache:
+            _strat_o3_cache[jd] = jnp.asarray(
+                seasonal_strat_o3_min(jd, float(vgtop_pa)), dtype=jnp.float64
+            )
+        return _strat_o3_cache[jd]
+
+    min_strat_o3_init = float(np.asarray(_min_strat_o3_for_met(met_peek)).item())
+    defaults_in_use = collect_bundle_defaults_in_use(
+        grid,
+        met_peek,
+        loader.static_extras,
+        kz_per_step_enabled=kz_per_step_enabled,
+        kz_per_step_source=kz_per_step_source,
+        solar_per_step_enabled=solar_per_step_enabled,
+        phot_surface_albedo_enabled=phot_surface_albedo_enabled,
+        phot_o3_column_timing=phot_o3_timing_mode,
+        phot_o3_column_timing_source=phot_o3_timing_source,
+        min_strat_o3_source="seasonal" if min_strat_o3_source.startswith("seasonal") else "default",
+        sfc_hono_enabled=sfc_hono_enabled,
+        sfc_hono_requested=args.enable_sfc_hono,
+        online_aero_depv_enabled=online_aero_depv_enabled,
+        online_aero_depv_requested=(not args.disable_online_aero_depv),
+        abflux_enabled=abflux_enabled,
+        abflux_requested=(not args.disable_abflux),
+        cldproc_enabled=cldproc_enabled,
+        cldproc_requested=(not args.disable_cldproc),
+        pvo3_enabled=pvo3_enabled,
+        pvo3_requested=(not args.disable_pvo3),
+    )
     if (not abflux_enabled) and state0.abflux_state is not None:
         state0 = dataclasses.replace(state0, abflux_state=None)
     if cldproc_enabled:
@@ -590,7 +646,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
     hour_w = 1.0 / float(n_hours)
     hour_loss_aux = [jnp.asarray(hour_w, dtype=jnp.float64) for _ in range(n_hours)]
 
-    def _load_met_pair(offset: int) -> tuple[Met3D, Met3D]:
+    def _load_met_pair(offset: int) -> tuple[Met3D, Met3D, jax.Array]:
         h = args.start_hour + int(offset)
         ms = loader.load_hour(h)
         me = loader.load_hour(h + 1) if (h + 1) < n_avail else ms
@@ -636,11 +692,11 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                 ms = dataclasses.replace(ms, pv=None, pvo3_lat=None, pvo3_gc=None)
             if me.pv is not None or me.pvo3_lat is not None or me.pvo3_gc is not None:
                 me = dataclasses.replace(me, pv=None, pvo3_lat=None, pvo3_gc=None)
-        return ms, me
+        return ms, me, _min_strat_o3_for_met(ms)
 
     def _make_hour_fn(smooth_ph: bool, stop_grad_coarse_rev: bool):
-        def _hour_step_ctrl(st: State3D, scale: jax.Array, static_pair: tuple[Met3D, Met3D]) -> HourlyStepOutput:
-            ms, me = static_pair
+        def _hour_step_ctrl(st: State3D, scale: jax.Array, static_pair: tuple[Met3D, Met3D, jax.Array]) -> HourlyStepOutput:
+            ms, me, min_strat_h = static_pair
             ms_s = _scale_met_emissions(ms, scale, ctrl_gas_idx, ctrl_nr_idx)
             me_s = _scale_met_emissions(me, scale, ctrl_gas_idx, ctrl_nr_idx)
             return run_3d_hour(
@@ -696,6 +752,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                 kz_per_step=kz_per_step_enabled,
                 solar_per_step=solar_per_step_enabled,
                 phot_surface_albedo=phot_surface_albedo_enabled,
+                phot_o3_column_timing=phot_o3_timing_mode,
+                min_strat_o3_frac=min_strat_h,
             )
         return _hour_step_ctrl
 
@@ -714,13 +772,13 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         )
 
     @jax.jit
-    def _fwd_hour_smooth(st, u, ms, me, w):
-        hr = step_smooth(st, u, (ms, me))
+    def _fwd_hour_smooth(st, u, ms, me, min_strat_h, w):
+        hr = step_smooth(st, u, (ms, me, min_strat_h))
         return hr.state_end, _hour_loss(hr, w)
 
     @jax.jit
-    def _fwd_hour_exact(st, u, ms, me, w):
-        hr = step_exact(st, u, (ms, me))
+    def _fwd_hour_exact(st, u, ms, me, min_strat_h, w):
+        hr = step_exact(st, u, (ms, me, min_strat_h))
         return hr.state_end, _hour_loss(hr, w)
 
     def _eval_forward_vec(u_vec: jax.Array, *, exact_ph: bool = False) -> tuple[float, float]:
@@ -730,8 +788,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         acc = 0.0
         fn = _fwd_hour_exact if exact_ph else _fwd_hour_smooth
         for offset in range(n_hours):
-            ms, me = _load_met_pair(offset)
-            st, v = fn(st, u, ms, me, hour_loss_aux[offset])
+            ms, me, min_strat_h = _load_met_pair(offset)
+            st, v = fn(st, u, ms, me, min_strat_h, hour_loss_aux[offset])
             jax.block_until_ready(v)
             acc += float(v)
         return acc, time.perf_counter() - t0
@@ -740,9 +798,9 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         return _eval_forward_vec(jnp.full((n_ctrl,), scale_val, dtype=jnp.float64), exact_ph=exact_ph)
 
     @jax.jit
-    def _ddm_hour(st, st_dot, u, u_dot, ms, me, w):
+    def _ddm_hour(st, st_dot, u, u_dot, ms, me, min_strat_h, w):
         def _f(s_in, u_in):
-            hr = step_smooth(s_in, u_in, (ms, me))
+            hr = step_smooth(s_in, u_in, (ms, me, min_strat_h))
             return hr.state_end, _hour_loss(hr, w)
         return jax.jvp(_f, (st, u), (st_dot, u_dot))
 
@@ -755,8 +813,10 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         loss_acc = 0.0
         d1_acc = 0.0
         for offset in range(n_hours):
-            ms, me = _load_met_pair(offset)
-            (st, v), (st_dot, v_dot) = _ddm_hour(st, st_dot, u, u_dot, ms, me, hour_loss_aux[offset])
+            ms, me, min_strat_h = _load_met_pair(offset)
+            (st, v), (st_dot, v_dot) = _ddm_hour(
+                st, st_dot, u, u_dot, ms, me, min_strat_h, hour_loss_aux[offset]
+            )
             jax.block_until_ready(v_dot)
             loss_acc += float(v)
             d1_acc += float(v_dot)
@@ -932,9 +992,9 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
     hddm_d2: float | None = None
     if not args.skip_second_order:
         @jax.jit
-        def _hddm_hour(st, st_d1, st_d2, st_d12, u, u_d1, ms, me, w):
+        def _hddm_hour(st, st_d1, st_d2, st_d12, u, u_d1, ms, me, min_strat_h, w):
             def _f(s_in, u_in):
-                hr = step_smooth(s_in, u_in, (ms, me))
+                hr = step_smooth(s_in, u_in, (ms, me, min_strat_h))
                 return hr.state_end, _hour_loss(hr, w)
 
             def _jvp1(s_in, s_t, u_in, u_t):
@@ -952,9 +1012,9 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         u_one = jnp.ones((n_ctrl,), dtype=jnp.float64)
         d2_acc = 0.0
         for offset in range(n_hours):
-            ms, me = _load_met_pair(offset)
+            ms, me, min_strat_h = _load_met_pair(offset)
             ((st, _), (st_d1, _)), ((st_d2, _), (st_d12, v_d2)) = _hddm_hour(
-                st, st_d1, st_d2, st_d12, u_one, u_one, ms, me, hour_loss_aux[offset]
+                st, st_d1, st_d2, st_d12, u_one, u_one, ms, me, min_strat_h, hour_loss_aux[offset]
             )
             jax.block_until_ready(v_d2)
             d2_acc += float(v_d2)
@@ -1058,6 +1118,11 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "solar_per_step_source": solar_per_step_source,
         "phot_surface_albedo": bool(phot_surface_albedo_enabled),
         "phot_surface_albedo_source": phot_surface_albedo_source,
+        "phot_o3_column_timing": str(phot_o3_timing_mode),
+        "phot_o3_column_timing_source": phot_o3_timing_source,
+        "min_strat_o3_frac_init": min_strat_o3_init,
+        "min_strat_o3_source": min_strat_o3_source,
+        "defaults_in_use": defaults_in_use,
         "isorropia_reverse_bugfix": bool(args.isorropia_reverse_bugfix),
         "isorropia_sulfate_poor": str(args.isorropia_sulfate_poor),
         "isorropia_p13": str(args.isorropia_p13),

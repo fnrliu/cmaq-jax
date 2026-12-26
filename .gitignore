@@ -16,6 +16,7 @@ dist/
 *.tar
 *.tar.gz
 *.npz
+!src/cmaq_jax/data/phot/inline/seas_strat_o3_min.npz
 *.nc
 *.ncf
 *.o

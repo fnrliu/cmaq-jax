@@ -1029,7 +1029,8 @@ def _write_bundle_manifest(
         f"online_aero_depv={physics['online_aero_depv']}, "
         f"abflux={physics['abflux']} (bidi_fert_nh3={physics['bidi_fert_nh3']})",
         f"  Inline photolysis    : True (on_disk_rj={summary['has_rj_on_disk']}, PhotMet3D={summary['has_phot_met']}, "
-        f"phot_alb_scheme={grid_meta.get('phot_alb_scheme', 'none')})",
+        f"phot_alb_scheme={grid_meta.get('phot_alb_scheme', 'none')}, "
+        f"phot_omi_dates={len(grid_meta['phot_omi_jdates']) if 'phot_omi_jdates' in grid_meta else 0})",
         f"  Clouds (CLDPROC)     : {summary['has_cloud_met']}",
         f"  Biogenics (BEIS4)    : {physics['beis4']} (soil_no={physics['soil_no']})",
         f"  Per-step BEIS4/STAGE : beis4_per_step={physics.get('beis4_per_step', False)}, "

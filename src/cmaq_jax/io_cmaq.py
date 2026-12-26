@@ -45,7 +45,7 @@ from .beis4 import (
     soil_wsat_from_sltyp,
 )
 from .cldproc import CloudMet3D
-from .driver_3d import Grid3D, Met3D, PhotMet3D, StageAeroDepMet2D, State3D
+from .driver_3d import Grid3D, Met3D, PhotMet3D, PhotOmiMaps, StageAeroDepMet2D, State3D
 from .eddyx import compute_vdiff_met_from_mcip
 from .hadv import HadvBcon
 from .ltng import (
@@ -71,6 +71,7 @@ from .phot import solar_geometry
 from .phot_data import (
     DEFAULT_OMI_PATH,
     OMITable,
+    build_daily_omi_maps,
     collapse_lufrac_to_albedo_ref,
     interp_omi_o3_column,
     load_omi_table,
@@ -613,6 +614,7 @@ def save_grid_bundle(
     purb: np.ndarray | None = None,
     phot_alb_ref: np.ndarray | None = None,
     phot_alb_scheme: str | None = None,
+    phot_omi_maps: Mapping[str, np.ndarray] | PhotOmiMaps | None = None,
     mech_name: str | None = None,
     crs_meta: Mapping[str, object] | None = None,
     species_names: Sequence[str] | None = None,
@@ -666,6 +668,21 @@ def save_grid_bundle(
     alb_scheme_eff = phot_alb_scheme if phot_alb_scheme is not None else grid.phot_alb_scheme
     if alb_scheme_eff is not None:
         payload["phot_alb_scheme"] = np.asarray(str(alb_scheme_eff))
+    omi_eff = phot_omi_maps if phot_omi_maps is not None else grid.phot_omi_maps
+    if omi_eff is not None:
+        if isinstance(omi_eff, PhotOmiMaps):
+            payload["phot_omi_jdates"] = np.asarray(omi_eff.jdates, dtype=np.int32)
+            payload["phot_omi_t_prev"] = np.asarray(omi_eff.t_prev, dtype=np.float64)
+            payload["phot_omi_t_next"] = np.asarray(omi_eff.t_next, dtype=np.float64)
+            payload["phot_omi_prev_idx"] = np.asarray(omi_eff.prev_idx, dtype=np.int32)
+            payload["phot_omi_next_idx"] = np.asarray(omi_eff.next_idx, dtype=np.int32)
+            payload["phot_omi_maps"] = np.asarray(omi_eff.maps, dtype=np.float64)
+            payload["phot_omi_weights"] = np.asarray(omi_eff.weights, dtype=np.float64)
+            payload["phot_omi_polar"] = np.asarray(omi_eff.polar, dtype=np.float64)
+            payload["phot_omi_meta"] = np.asarray(omi_eff.meta, dtype=np.float64)
+        else:
+            for k, v in omi_eff.items():
+                payload[str(k)] = np.asarray(v)
     if mech_name is not None:
         payload["mech_name"] = np.asarray(str(mech_name))
 
@@ -733,6 +750,19 @@ def load_grid_bundle(path: str | Path) -> tuple[Grid3D, dict[str, object]]:
             if "phot_alb_scheme" in data
             else None
         )
+        phot_omi_maps = None
+        if "phot_omi_jdates" in data and "phot_omi_maps" in data:
+            phot_omi_maps = PhotOmiMaps(
+                jdates=jnp.asarray(data["phot_omi_jdates"], dtype=jnp.int32),
+                t_prev=jnp.asarray(data["phot_omi_t_prev"], dtype=jnp.float64),
+                t_next=jnp.asarray(data["phot_omi_t_next"], dtype=jnp.float64),
+                prev_idx=jnp.asarray(data["phot_omi_prev_idx"], dtype=jnp.int32),
+                next_idx=jnp.asarray(data["phot_omi_next_idx"], dtype=jnp.int32),
+                maps=jnp.asarray(data["phot_omi_maps"], dtype=jnp.float64),
+                weights=jnp.asarray(data["phot_omi_weights"], dtype=jnp.float64),
+                polar=jnp.asarray(data["phot_omi_polar"], dtype=jnp.float64),
+                meta=jnp.asarray(data["phot_omi_meta"], dtype=jnp.float64),
+            )
         grid = Grid3D(
             dx1=jnp.asarray(data["dx1"], dtype=jnp.float64),
             dx2=jnp.asarray(data["dx2"], dtype=jnp.float64),
@@ -742,6 +772,7 @@ def load_grid_bundle(path: str | Path) -> tuple[Grid3D, dict[str, object]]:
             lat=lat,
             lon=lon,
             phot_alb_ref=phot_alb_ref,
+            phot_omi_maps=phot_omi_maps,
             phot_alb_scheme=phot_alb_scheme,
         )
         extras: dict[str, object] = {
@@ -749,6 +780,8 @@ def load_grid_bundle(path: str | Path) -> tuple[Grid3D, dict[str, object]]:
             for k in ("seawater", "lat", "lon", "purb", "phot_alb_ref")
             if k in data
         }
+        if "phot_omi_jdates" in data:
+            extras["phot_omi_jdates"] = np.asarray(data["phot_omi_jdates"], dtype=np.int32)
         extras.update(_unpack_grid_metadata_from_npz(data))
     return grid, extras
 
@@ -777,6 +810,8 @@ def load_grid_metadata(path_or_bundle_dir: str | Path) -> dict[str, object]:
         for k in ("lat", "lon", "seawater", "purb", "phot_alb_ref"):
             if k in data:
                 meta[k] = np.asarray(data[k], dtype=np.float64)
+        if "phot_omi_jdates" in data:
+            meta["phot_omi_jdates"] = np.asarray(data["phot_omi_jdates"], dtype=np.int32)
         meta.update(_unpack_grid_metadata_from_npz(data))
         if "xcell" not in meta:
             meta["xcell"] = (
@@ -4546,6 +4581,17 @@ def preprocess_cmaq_netcdf_case(
             crs_meta = _extract_ioapi_grid_meta(
                 ds_gcro, ds_m3d0, mf_m3d.timestamps, n_steps
             )
+            phot_omi_maps_dict: dict[str, np.ndarray] | None = None
+            if (
+                enable_inline_phot
+                and omi_table is not None
+                and lat is not None
+                and lon is not None
+                and "hour_jdate" in crs_meta
+            ):
+                hj = [int(x) for x in np.asarray(crs_meta["hour_jdate"]).tolist() if int(x) > 0]
+                if hj:
+                    phot_omi_maps_dict = build_daily_omi_maps(omi_table, lat, lon, hj)
             save_grid_bundle(
                 out_dir / "grid.npz",
                 grid,
@@ -4555,6 +4601,7 @@ def preprocess_cmaq_netcdf_case(
                 purb=purb,
                 phot_alb_ref=phot_alb_ref_np,
                 phot_alb_scheme=phot_alb_scheme_str,
+                phot_omi_maps=phot_omi_maps_dict,
                 mech_name=mech_spec.name if mech_spec is not None else None,
                 crs_meta=crs_meta,
                 species_names=mech_species,

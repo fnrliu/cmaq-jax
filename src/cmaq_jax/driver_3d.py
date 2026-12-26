@@ -100,8 +100,10 @@ from .kinetics import KineticsTable
 from .aero_optics import compute_aero_optics_3d
 from .phot import (
     COS85,
+    DENS_CONV as _PHOT_DENS_CONV,
     apply_cfrac_2d_filter,
     compute_cfrac_3d,
+    compute_omi_o3_column_cmaq,
     compute_phot_surface_albedo,
     phot_3d_step,
     solar_geometry,
@@ -265,7 +267,37 @@ def cast_state3d_for_precision(
 
 @partial(
     jax.tree_util.register_dataclass,
-    data_fields=["dx1", "dx2", "x3face", "msfd2", "purb", "lat", "lon", "phot_alb_ref"],
+    data_fields=[
+        "jdates",
+        "t_prev",
+        "t_next",
+        "prev_idx",
+        "next_idx",
+        "maps",
+        "weights",
+        "polar",
+        "meta",
+    ],
+    meta_fields=[],
+)
+@dataclass(frozen=True)
+class PhotOmiMaps:
+    """Precomputed regridded daily OMI ozone map pairs for CMAQ ``o3totcol.f`` timing."""
+
+    jdates: jax.Array
+    t_prev: jax.Array
+    t_next: jax.Array
+    prev_idx: jax.Array
+    next_idx: jax.Array
+    maps: jax.Array
+    weights: jax.Array
+    polar: jax.Array
+    meta: jax.Array
+
+
+@partial(
+    jax.tree_util.register_dataclass,
+    data_fields=["dx1", "dx2", "x3face", "msfd2", "purb", "lat", "lon", "phot_alb_ref", "phot_omi_maps"],
     meta_fields=["phot_alb_scheme"],
 )
 @dataclass(frozen=True)
@@ -297,6 +329,9 @@ class Grid3D:
             `sum_{V: map(V) == L} fac(V) * lufrac[V]`, shape `(20, ny, nx)`
             `[dimensionless]`, used by per-step spectral photolysis surface albedo
             (`phot_surface_albedo`, CMAQ `PHOTOLYSIS_ALBEDO.F`).
+        phot_omi_maps: Optional :class:`PhotOmiMaps` daily regridded OMI total
+            ozone column maps for CMAQ ``o3totcol.f`` timing
+            (`phot_o3_column_timing="cmaq"`).
         phot_alb_scheme: Optional CMAQ land-use scheme name (`"NLCD40"`,
             `"NLCD50"`, `"MODIS"`, `"MODIS20"`, `"USGS24"`, `"UNKNOWN"`) used
             to determine `MAXIMUM_ALBEDO`.
@@ -310,6 +345,7 @@ class Grid3D:
     lat: jax.Array | None = None
     lon: jax.Array | None = None
     phot_alb_ref: jax.Array | None = None
+    phot_omi_maps: PhotOmiMaps | None = None
     phot_alb_scheme: str | None = None
 
 
@@ -2675,6 +2711,7 @@ def _chem_and_aero_block(
     phot_cloud_optics_active: bool = False,
     phot_use_acm_cloud: bool = True,
     phot_aero_optics_active: bool = False,
+    min_strat_o3_frac: float | jax.Array = 0.55,
     return_aod_550: bool = False,
     return_ros3_diagnostics: bool = False,
     track_ros3_clamped_mass: bool | None = None,
@@ -2820,6 +2857,7 @@ def _chem_and_aero_block(
                     acm_rwc_eff = acm_props.acm_qr * mscale
                     acm_gwc_eff = acm_props.acm_qg * mscale
 
+            air_dens_phot = _get_airdens_3d(m_in, dtype=jnp.float64) * _PHOT_DENS_CONV
             rj_out = phot_3d_step(
                 phot_table,
                 optics_table,
@@ -2833,6 +2871,7 @@ def _chem_and_aero_block(
                 pm.rsqd,
                 zsfc=pm.zsfc,
                 total_o3_col=pm.total_o3_col,
+                min_strat_o3_frac=min_strat_o3_frac,
                 albedo=pm.albedo,
                 lwc=lwc_eff,
                 iwc=iwc_eff,
@@ -2852,6 +2891,7 @@ def _chem_and_aero_block(
                 acm_iwc=acm_iwc_eff,
                 acm_rwc=acm_rwc_eff,
                 acm_gwc=acm_gwc_eff,
+                air_dens=air_dens_phot,
                 chunk_y=phot_chunk_y,
                 checkpoint_chunks=phot_checkpoint_chunks,
             )
@@ -3327,6 +3367,7 @@ def step_3d(
     enable_phot_cloud_optics: bool = False,
     phot_use_acm_cloud: bool = True,
     enable_phot_aero_optics: bool = True,
+    min_strat_o3_frac: float | jax.Array = 0.55,
     phot_chunk_y: int | None = None,
     phot_checkpoint_chunks: bool = False,
     aq_table: AqDataTable | None = None,
@@ -3544,6 +3585,7 @@ def step_3d(
             and (aero_map is not None)
             and (state.aero is not None)
         ),
+        min_strat_o3_frac=min_strat_o3_frac,
         return_aod_550=return_aod_550,
         return_ros3_diagnostics=return_ros3_diagnostics,
         track_ros3_clamped_mass=track_ros3_clamped_mass,
@@ -3975,6 +4017,7 @@ def run_3d_trajectory(
     enable_phot_cloud_optics: bool = False,
     phot_use_acm_cloud: bool = True,
     enable_phot_aero_optics: bool = True,
+    min_strat_o3_frac: float | jax.Array = 0.55,
     phot_chunk_y: int | None = None,
     phot_checkpoint_chunks: bool = False,
     aq_table: AqDataTable | None = None,
@@ -4132,6 +4175,7 @@ def run_3d_trajectory(
         enable_phot_cloud_optics=enable_phot_cloud_optics,
         phot_use_acm_cloud=phot_use_acm_cloud,
         enable_phot_aero_optics=enable_phot_aero_optics,
+        min_strat_o3_frac=min_strat_o3_frac,
         phot_chunk_y=phot_chunk_y,
         phot_checkpoint_chunks=phot_checkpoint_chunks,
         aq_table=aq_table,
@@ -4652,6 +4696,132 @@ def resolve_phot_surface_albedo_mode(
     return True, f"lufrac:{scheme}"
 
 
+def resolve_phot_o3_column_timing(
+    setting: str,
+    grid: Grid3D,
+    met: Met3D,
+    *,
+    label: str = "phot_o3_column_timing",
+) -> tuple[Literal["cmaq", "interpolate"], str]:
+    """Resolve ``phot_o3_column_timing`` (``'cmaq'`` | ``'interpolate'`` | ``'auto'``).
+
+    ``'cmaq'`` (default) reproduces CMAQ ``o3totcol.f``'s date-locked daily map
+    selection (updating the map pair only when UTC date changes and linearly
+    extrapolating after ~12 UTC). When daily OMI maps are absent from ``grid.npz``,
+    prints a clear ``WARNING`` and falls back to ``'interpolate'`` (hourly
+    interpolated ``phot_total_o3_col``). ``'interpolate'`` uses the hourly
+    interpolated ``phot_total_o3_col`` (bit-identical to pre-B3).
+    """
+    s = str(setting).strip().lower()
+    if s not in ("cmaq", "interpolate", "auto"):
+        raise ValueError(
+            f"{label} must be 'cmaq', 'interpolate', or 'auto', got {setting!r}."
+        )
+    if s == "interpolate":
+        return "interpolate", "hourly"
+
+    missing: list[str] = []
+    if grid.phot_omi_maps is None:
+        missing.append("grid.phot_omi_maps (daily OMI ozone maps in grid.npz)")
+    if grid.lat is None:
+        missing.append("grid.lat (grid.npz)")
+    if met.solar_jdate is None or met.solar_jtime is None:
+        missing.append("met.solar_jdate/met.solar_jtime (bundle hour_jdate/hour_jtime or sdate/stime)")
+
+    if missing:
+        print(
+            f"WARNING: {label}={s} -> interpolate: bundle lacks {', '.join(missing)} for "
+            "CMAQ o3totcol.f daily-map ozone timing; falling back to hourly-interpolated phot_total_o3_col.",
+            flush=True,
+        )
+        return "interpolate", "hourly_fallback"
+
+    return "cmaq", "grid_omi_maps"
+
+
+def collect_bundle_defaults_in_use(
+    grid: Grid3D,
+    met: Met3D,
+    grid_extras: Mapping[str, object] | None = None,
+    *,
+    kz_per_step_enabled: bool = False,
+    kz_per_step_source: str = "hourly",
+    solar_per_step_enabled: bool = False,
+    phot_surface_albedo_enabled: bool = False,
+    phot_o3_column_timing: str = "interpolate",
+    phot_o3_column_timing_source: str = "hourly",
+    min_strat_o3_source: str = "seasonal",
+    sfc_hono_enabled: bool = False,
+    sfc_hono_requested: bool | str = "auto",
+    online_aero_depv_enabled: bool = False,
+    online_aero_depv_requested: bool = True,
+    abflux_enabled: bool = False,
+    abflux_requested: bool = True,
+    cldproc_enabled: bool = False,
+    cldproc_requested: bool = True,
+    pvo3_enabled: bool = False,
+    pvo3_requested: bool = False,
+) -> dict[str, str]:
+    """Audit physics inputs missing from the bundle and replaced by defaults.
+
+    Returns an ordered mapping ``{missing_input: default_description}`` for
+    printing in the run header and recording in ``run_summary.json``.
+    """
+    defaults: dict[str, str] = {}
+    extras = grid_extras or {}
+
+    if grid.phot_alb_ref is None:
+        defaults["phot_alb_ref (grid.npz)"] = (
+            "fixed default_alb = 0.05 (<= 380.1 nm), 0.10 (> 380.1 nm)"
+        )
+    if grid.phot_omi_maps is None:
+        defaults["phot_omi_maps (grid.npz)"] = (
+            "hourly-interpolated phot_total_o3_col (no CMAQ o3totcol.f daily-map timing)"
+        )
+    if min_strat_o3_source != "seasonal":
+        defaults["vgtop / solar_jdate (grid.npz)"] = "min_strat_o3_frac = 0.55"
+    if met.airdens is None:
+        defaults["airdens (hourly)"] = "ideal-gas moist-air density from (temp, pres, h2o)"
+    if grid.msfd2 is None:
+        defaults["msfd2 (grid.npz)"] = "1.0 (unscaled HDIFF map-scale factor)"
+    if "seawater" not in extras:
+        defaults["seawater (grid.npz)"] = "0.0 (no ocean mask)"
+    if met.bcon is None:
+        defaults["bcon (hourly)"] = "frozen initial-edge Dirichlet lateral BCON"
+
+    if kz_per_step_enabled:
+        if kz_per_step_source == "recovered_hol":
+            defaults["hfx, lh (hourly)"] = "buoyancy flux recovered from hourly HOL for kz_per_step"
+        if grid.purb is None:
+            defaults["purb (grid.npz)"] = "0.0% (no urban KZMIN floor in kz_per_step)"
+        if _resolve_kz_qc(met) is None:
+            defaults["qc (hourly)"] = "0.0 kg/kg (clear-sky buoyancy in kz_per_step)"
+    elif _resolve_kz_ustar(met) is None:
+        defaults["ustar (hourly)"] = "hourly-interpolated Kz (kz_per_step off)"
+
+    if (not solar_per_step_enabled) and (
+        grid.lat is None or grid.lon is None or met.solar_jdate is None or met.solar_jtime is None
+    ):
+        defaults["lat/lon or solar timestamps"] = "hourly-interpolated cos_sza/rsqd (solar_per_step off)"
+
+    if met.beis_met is None:
+        defaults["beis_met (hourly)"] = "hourly precomputed biogenic emissions (no per-step BEIS4)"
+    if met.stage_gas_met is None:
+        defaults["stage_gas_met (hourly)"] = "hourly precomputed gas Vd (no per-step STAGE)"
+    if online_aero_depv_requested and not online_aero_depv_enabled:
+        defaults["stage_aero_met (hourly)"] = "static hourly aero_vd (online STAGE aero Vd off)"
+    if abflux_requested and not abflux_enabled:
+        defaults["stage_bidi_met / abflux_state"] = "abflux NH3 bidirectional exchange off"
+    if cldproc_requested and not cldproc_enabled:
+        defaults["cloud_met (hourly)"] = "CLDPROC/AQCHEM and cloud photolysis optics off"
+    if pvo3_requested and not pvo3_enabled:
+        defaults["pv (hourly)"] = "upper-tropospheric PVO3 scaling off"
+    if (sfc_hono_requested in (True, "auto")) and not sfc_hono_enabled:
+        defaults["purb / lai (sfc_hono)"] = "CTM_SFC_HONO off"
+
+    return defaults
+
+
 def _days_in_year_jax(year_int: jax.Array) -> jax.Array:
     """Return 366 for Gregorian leap years, 365 otherwise (pure JAX, int64)."""
     is_leap = ((year_int % 4) == 0) & (((year_int % 100) != 0) | ((year_int % 400) == 0))
@@ -4799,6 +4969,35 @@ def _apply_online_phot_albedo(
         scheme=scheme,
     )
     return replace(met, phot_met=replace(pm, albedo=albedo))
+
+
+def _apply_online_phot_omi(
+    met: Met3D,
+    grid: Grid3D,
+    year: jax.Array,
+    doy: jax.Array,
+    utc_hr: jax.Array,
+) -> Met3D:
+    """Recompute CMAQ ``o3totcol.f`` total O3 column `[DU]` at step midpoint (`float64`)."""
+    if met.phot_met is None or grid.phot_omi_maps is None or grid.lat is None:
+        return met
+    om = grid.phot_omi_maps
+    o3_col = compute_omi_o3_column_cmaq(
+        om.jdates,
+        om.t_prev,
+        om.t_next,
+        om.prev_idx,
+        om.next_idx,
+        om.maps,
+        om.weights,
+        om.polar,
+        om.meta,
+        grid.lat,
+        year,
+        doy,
+        utc_hr,
+    )
+    return replace(met, phot_met=replace(met.phot_met, total_o3_col=o3_col))
 
 
 def _recovered_heat_flux(met: Met3D) -> jax.Array:
@@ -5228,6 +5427,7 @@ def run_3d_hour(
     enable_phot_cloud_optics: bool = False,
     phot_use_acm_cloud: bool = True,
     enable_phot_aero_optics: bool = True,
+    min_strat_o3_frac: float | jax.Array = 0.55,
     phot_chunk_y: int | None = None,
     phot_checkpoint_chunks: bool = False,
     aq_table: AqDataTable | None = None,
@@ -5257,6 +5457,7 @@ def run_3d_hour(
     kz_per_step: bool = False,
     solar_per_step: bool = False,
     phot_surface_albedo: bool = False,
+    phot_o3_column_timing: Literal["cmaq", "interpolate"] = "interpolate",
 ) -> HourlyStepOutput:
     """Stream one hour (`n_steps` sync steps of `dt_sec`) without stacking history in VRAM.
 
@@ -5425,6 +5626,7 @@ def run_3d_hour(
         enable_phot_cloud_optics=enable_phot_cloud_optics,
         phot_use_acm_cloud=phot_use_acm_cloud,
         enable_phot_aero_optics=enable_phot_aero_optics,
+        min_strat_o3_frac=min_strat_o3_frac,
         phot_chunk_y=phot_chunk_y,
         phot_checkpoint_chunks=phot_checkpoint_chunks,
         aq_table=aq_table,
@@ -5524,7 +5726,13 @@ def run_3d_hour(
 
     use_solar_per_step = bool(solar_per_step)
     use_phot_surface_albedo = bool(phot_surface_albedo)
-    need_solar_clock = use_solar_per_step or use_phot_surface_albedo
+    omi_timing_str = str(phot_o3_column_timing).strip().lower()
+    if omi_timing_str not in ("cmaq", "interpolate"):
+        raise ValueError(
+            f"phot_o3_column_timing must be 'cmaq' or 'interpolate', got {phot_o3_column_timing!r}."
+        )
+    use_phot_omi_cmaq = omi_timing_str == "cmaq"
+    need_solar_clock = use_solar_per_step or use_phot_surface_albedo or use_phot_omi_cmaq
     solar_year0: jax.Array | None = None
     solar_doy0: jax.Array | None = None
     solar_utc_hr0: jax.Array | None = None
@@ -5533,6 +5741,25 @@ def run_3d_hour(
         resolve_solar_per_step_mode(True, grid, met_start, label="solar_per_step")
     if use_phot_surface_albedo:
         resolve_phot_surface_albedo_mode(True, grid, met_start, label="phot_surface_albedo")
+    if use_phot_omi_cmaq:
+        if grid.phot_omi_maps is None or grid.lat is None:
+            raise ValueError(
+                "phot_o3_column_timing='cmaq' requires grid.phot_omi_maps and grid.lat in grid.npz."
+            )
+        if met_start.solar_jdate is None or met_start.solar_jtime is None:
+            raise ValueError(
+                "phot_o3_column_timing='cmaq' requires met.solar_jdate and met.solar_jtime."
+            )
+        if not isinstance(met_start.solar_jdate, jax.core.Tracer) and not isinstance(
+            grid.phot_omi_maps.jdates, jax.core.Tracer
+        ):
+            jd_start = int(np.asarray(met_start.solar_jdate).item())
+            avail_jdates = {int(x) for x in np.asarray(grid.phot_omi_maps.jdates).tolist()}
+            if jd_start not in avail_jdates:
+                raise ValueError(
+                    f"phot_o3_column_timing='cmaq': date {jd_start} not found in "
+                    f"grid.phot_omi_maps.jdates ({sorted(avail_jdates)})."
+                )
     if need_solar_clock:
         assert met_start.solar_jdate is not None and met_start.solar_jtime is not None
         jd_i = jnp.asarray(met_start.solar_jdate, dtype=jnp.int64)
@@ -5588,6 +5815,8 @@ def run_3d_hour(
                 met_k = _apply_online_phot_albedo(
                     met_k, grid, optics_table, yr_k, doy_k, utc_k
                 )
+            if use_phot_omi_cmaq:
+                met_k = _apply_online_phot_omi(met_k, grid, yr_k, doy_k, utc_k)
         if met_k.beis_met is not None:
             met_k = _add_online_beis4(met_k, grid)
         if met_k.stage_gas_met is not None:
@@ -6097,6 +6326,7 @@ _CHECKPOINT_META_LEGACY_DEFAULTS: dict[str, Any] = {
     "isorropia_p13": "exact",
     "solar_per_step": False,
     "phot_surface_albedo": False,
+    "phot_o3_column_timing": "interpolate",
 }
 
 

@@ -496,6 +496,8 @@ def test_spatial_receptor_adjoint_and_objective_hours(tmp_path: Path) -> None:
                 kz_per_step=bool(adj_res["kz_per_step"]),
                 solar_per_step=bool(adj_res["solar_per_step"]),
                 phot_surface_albedo=bool(adj_res["phot_surface_albedo"]),
+                phot_o3_column_timing=str(adj_res["phot_o3_column_timing"]),
+                min_strat_o3_frac=float(adj_res["min_strat_o3_frac_init"]),
             )
             h2 = run_3d_hour(
                 model.rtab, model.ktab, h1.state_end, m2, loader.grid, met_end=m3,
@@ -506,6 +508,8 @@ def test_spatial_receptor_adjoint_and_objective_hours(tmp_path: Path) -> None:
                 kz_per_step=bool(adj_res["kz_per_step"]),
                 solar_per_step=bool(adj_res["solar_per_step"]),
                 phot_surface_albedo=bool(adj_res["phot_surface_albedo"]),
+                phot_o3_column_timing=str(adj_res["phot_o3_column_timing"]),
+                min_strat_o3_frac=float(adj_res["min_strat_o3_frac_init"]),
             )
             return float(h2.aconc[0, 0, 1, o3_idx] * 1.0e3)
 

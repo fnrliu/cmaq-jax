@@ -1,32 +1,39 @@
 #!/usr/bin/env python3
-"""Add collapsed photolysis surface albedo weights to an existing CMAQ-JAX bundle.
+"""Add collapsed photolysis surface albedo weights AND daily OMI ozone maps to an existing bundle.
 
-Reads gridded land-use fractions from a CMAQ ``LUFRAC_CRO`` (or ``GRIDCRO2D``)
-NetCDF file, collapses them to the 20 MODIS reference albedo categories from
-``PHOT_OPTICS.dat`` (``sum_V FAC_ALBREF(V) * LUFRAC(V)``), and writes:
+Reads:
+  - Gridded land-use fractions from a CMAQ ``LUFRAC_CRO`` (or ``GRIDCRO2D``)
+    NetCDF file, collapsing them to the 20 MODIS reference albedo categories
+    from ``PHOT_OPTICS.dat`` (``sum_V FAC_ALBREF(V) * LUFRAC(V)``).
+  - Bundled (or custom) CMAQ OMI total ozone column table, regridding the
+    daily 00 UTC bounding map pairs for every UTC date in the bundle so
+    ``phot_o3_column_timing: cmaq`` reproduces CMAQ ``o3totcol.f`` without
+    interpolating across midnight.
 
+Writes beside the originals (NEVER overwriting or modifying originals):
   1. A new grid archive beside ``<bundle_dir>/grid.npz`` (default:
      ``<bundle_dir>/grid_with_albedo.npz``) containing all original keys plus
-     ``phot_alb_ref`` ``(20, ny, nx)`` ``float64`` and ``phot_alb_scheme``.
+     ``phot_alb_ref``, ``phot_alb_scheme``, and ``phot_omi_*``.
   2. A new manifest beside ``<bundle_dir>/BUNDLE_MANIFEST.txt`` (default:
      ``<bundle_dir>/BUNDLE_MANIFEST_with_albedo.txt``) when the original
      manifest exists.
 
-The original ``grid.npz`` and ``BUNDLE_MANIFEST.txt`` are NEVER overwritten or
-modified. Hourly ``hour_*.npz`` files are untouched.
+Hourly ``hour_*.npz`` files are untouched.
 
 Usage (YAML-only)::
 
-    python tools/add_phot_albedo_to_bundle.py --config patch_albedo.yaml
+    python tools/add_phot_albedo_to_bundle.py --config patch_phot.yaml
 
 YAML keys::
 
     bundle_dir: /path/to/bundle_12se1_48h_v3
     lufrac_cro: /path/to/LUFRAC_CRO_220701.nc
-    grid_out_name: grid_with_albedo.npz           # optional, must differ from grid.npz
-    manifest_out_name: BUNDLE_MANIFEST_with_albedo.txt  # optional
-    scheme: null                                  # optional override (NLCD40|NLCD50|MODIS|USGS24)
-    gridcro2d: null                               # optional GRIDCRO2D for DLUSE/LWMASK metadata
+    grid_out_name: grid_with_albedo.npz                # optional, must differ from grid.npz
+    manifest_out_name: BUNDLE_MANIFEST_with_albedo.txt # optional
+    scheme: null                                       # optional override (NLCD40|NLCD50|MODIS|USGS24)
+    gridcro2d: null                                    # optional GRIDCRO2D for DLUSE/LWMASK metadata
+    omi_path: null                                     # optional OMI .dat/.dat.gz override
+    add_omi_maps: true                                 # optional (default true)
 """
 
 from __future__ import annotations
@@ -41,7 +48,13 @@ import numpy as np
 
 from cmaq_jax.config import load_config_file
 from cmaq_jax.io_cmaq import _read_lufrac_from_ds, _read_nc_var
-from cmaq_jax.phot_data import collapse_lufrac_to_albedo_ref, load_optics_data
+from cmaq_jax.phot_data import (
+    DEFAULT_OMI_PATH,
+    build_daily_omi_maps,
+    collapse_lufrac_to_albedo_ref,
+    load_omi_table,
+    load_optics_data,
+)
 
 
 def _update_manifest_text(
@@ -51,25 +64,30 @@ def _update_manifest_text(
     grid_out_name: str,
     scheme: str,
     shape: tuple[int, int, int],
+    omi_jdates: list[int] | None = None,
+    omi_n_maps: int = 0,
+    omi_source: str | None = None,
 ) -> str:
-    """Insert/update photolysis surface albedo lines in a copy of BUNDLE_MANIFEST.txt."""
+    """Insert/update photolysis albedo & OMI map lines in a copy of BUNDLE_MANIFEST.txt."""
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     lines = orig_text.splitlines()
     out_lines: list[str] = []
     updated_phot = False
+    n_omi = len(omi_jdates) if omi_jdates else 0
     for line in lines:
         if line.strip().startswith("Inline photolysis") and "phot_alb_scheme=" not in line:
+            extra = f", phot_alb_scheme={scheme}, phot_omi_dates={n_omi}"
             if line.rstrip().endswith(")"):
-                line = line.rstrip()[:-1] + f", phot_alb_scheme={scheme})"
+                line = line.rstrip()[:-1] + extra + ")"
             else:
-                line = f"{line} (phot_alb_scheme={scheme})"
+                line = f"{line} ({extra.lstrip(', ')})"
             updated_phot = True
         out_lines.append(line)
 
     out_lines.extend(
         [
             "",
-            "[Photolysis Surface Albedo Patch]",
+            "[Photolysis Albedo & Daily OMI Maps Patch]",
             f"  Patched UTC          : {now_utc}",
             f"  Grid file            : {grid_out_name} (original grid.npz untouched)",
             f"  LUFRAC_CRO source    : {lufrac_path}",
@@ -77,9 +95,49 @@ def _update_manifest_text(
             f"  phot_alb_ref shape   : {shape} (float64)",
         ]
     )
+    if omi_jdates:
+        out_lines.extend(
+            [
+                f"  OMI source           : {omi_source}",
+                f"  phot_omi_jdates      : {omi_jdates} ({omi_n_maps} unique daily 2D maps, float64)",
+            ]
+        )
     if not updated_phot:
-        out_lines.append(f"  Inline photolysis    : phot_alb_scheme={scheme}")
+        out_lines.append(
+            f"  Inline photolysis    : phot_alb_scheme={scheme}, phot_omi_dates={n_omi}"
+        )
     return "\n".join(out_lines) + "\n"
+
+
+def _infer_bundle_jdates(payload: dict[str, np.ndarray], bdir: Path) -> list[int]:
+    """Collect all unique YYYYDDD dates covered by the bundle."""
+    if "hour_jdate" in payload:
+        jdates = sorted({int(x) for x in np.asarray(payload["hour_jdate"]).tolist() if int(x) > 0})
+        if jdates:
+            return jdates
+    if "sdate" in payload and int(np.asarray(payload["sdate"]).item()) > 0:
+        from cmaq_jax.beis4 import epoch_sec_to_ioapi, ioapi_to_epoch_sec
+
+        sdate = int(np.asarray(payload["sdate"]).item())
+        stime = int(np.asarray(payload["stime"]).item()) if "stime" in payload else 0
+        n_hours = int(np.asarray(payload["n_hours"]).item()) if "n_hours" in payload else 1
+        t0 = ioapi_to_epoch_sec(sdate, stime)
+        jdates = sorted({epoch_sec_to_ioapi(t0 + h * 3600)[0] for h in range(n_hours + 1)})
+        if jdates:
+            return jdates
+    # Fallback: scan hourly/*.npz for solar_jdate
+    hourly_dir = bdir / "hourly"
+    if hourly_dir.is_dir():
+        found: set[int] = set()
+        for hp in sorted(hourly_dir.glob("hour_*.npz")):
+            with np.load(hp) as d:
+                if "solar_jdate" in d:
+                    v = int(np.asarray(d["solar_jdate"]).item())
+                    if v > 0:
+                        found.add(v)
+        if found:
+            return sorted(found)
+    return []
 
 
 def add_phot_albedo_to_bundle(
@@ -90,8 +148,10 @@ def add_phot_albedo_to_bundle(
     manifest_out_name: str = "BUNDLE_MANIFEST_with_albedo.txt",
     scheme: str | None = None,
     gridcro2d: str | Path | None = None,
+    omi_path: str | Path | None = None,
+    add_omi_maps: bool = True,
 ) -> dict[str, object]:
-    """Write a new ``grid.npz`` + manifest beside the originals with ``phot_alb_ref``.
+    """Write a new ``grid.npz`` + manifest beside the originals with ``phot_alb_ref`` and ``phot_omi_*``.
 
     Refuses to overwrite ``grid.npz`` or ``BUNDLE_MANIFEST.txt``.
     """
@@ -169,6 +229,25 @@ def add_phot_albedo_to_bundle(
     payload["phot_alb_ref"] = np.asarray(phot_alb_ref, dtype=np.float64)
     payload["phot_alb_scheme"] = np.asarray(str(resolved_scheme))
 
+    omi_jdates_out: list[int] | None = None
+    omi_n_maps = 0
+    omi_src_str: str | None = None
+    if add_omi_maps and "lat" in payload and "lon" in payload:
+        bundle_jdates = _infer_bundle_jdates(payload, bdir)
+        if bundle_jdates:
+            eff_omi_path = Path(omi_path) if omi_path is not None else DEFAULT_OMI_PATH
+            omi_table = load_omi_table(eff_omi_path)
+            omi_dict = build_daily_omi_maps(
+                omi_table,
+                np.asarray(payload["lat"], dtype=np.float64),
+                np.asarray(payload["lon"], dtype=np.float64),
+                bundle_jdates,
+            )
+            payload.update(omi_dict)
+            omi_jdates_out = [int(x) for x in omi_dict["phot_omi_jdates"].tolist()]
+            omi_n_maps = int(omi_dict["phot_omi_maps"].shape[0])
+            omi_src_str = str(eff_omi_path)
+
     # Atomic write beside original grid.npz (never touching original)
     tmp_grid = out_grid.with_name(out_grid.name + ".tmp.npz")
     np.savez(tmp_grid, **payload)
@@ -182,6 +261,9 @@ def add_phot_albedo_to_bundle(
             grid_out_name=grid_out_name,
             scheme=resolved_scheme,
             shape=tuple(int(s) for s in phot_alb_ref.shape),
+            omi_jdates=omi_jdates_out,
+            omi_n_maps=omi_n_maps,
+            omi_source=omi_src_str,
         )
         tmp_manifest = out_manifest.with_name(out_manifest.name + ".tmp")
         tmp_manifest.write_text(updated_text, encoding="utf-8")
@@ -196,18 +278,23 @@ def add_phot_albedo_to_bundle(
         "shape": list(phot_alb_ref.shape),
         "sum_min": float(np.min(np.sum(phot_alb_ref, axis=0))),
         "sum_max": float(np.max(np.sum(phot_alb_ref, axis=0))),
+        "omi_jdates": omi_jdates_out,
+        "omi_n_maps": omi_n_maps,
     }
 
 
 def main(argv: Sequence[str] | None = None) -> dict[str, object]:
     p = argparse.ArgumentParser(
-        description="Add collapsed photolysis surface albedo weights to an existing bundle (YAML-only)."
+        description=(
+            "Add collapsed photolysis surface albedo weights and daily OMI ozone maps "
+            "to an existing bundle (YAML-only)."
+        )
     )
     p.add_argument(
         "--config",
         type=Path,
         required=True,
-        help="YAML/JSON config with bundle_dir, lufrac_cro, and optional grid_out_name/manifest_out_name/scheme/gridcro2d.",
+        help="YAML/JSON config with bundle_dir, lufrac_cro, and optional overrides.",
     )
     args = p.parse_args(argv)
     cfg = load_config_file(args.config)
@@ -218,6 +305,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         "manifest_out_name",
         "scheme",
         "gridcro2d",
+        "omi_path",
+        "add_omi_maps",
     }
     unknown = sorted(set(cfg.keys()) - allowed)
     if unknown:
@@ -232,10 +321,13 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         manifest_out_name=str(cfg.get("manifest_out_name", "BUNDLE_MANIFEST_with_albedo.txt")),
         scheme=cfg.get("scheme"),
         gridcro2d=cfg.get("gridcro2d"),
+        omi_path=cfg.get("omi_path"),
+        add_omi_maps=bool(cfg.get("add_omi_maps", True)),
     )
     print(
         f"Wrote {res['out_grid']} (scheme={res['scheme']}, shape={res['shape']}, "
-        f"weight_sum=[{res['sum_min']:.4f}, {res['sum_max']:.4f}])",
+        f"weight_sum=[{res['sum_min']:.4f}, {res['sum_max']:.4f}], "
+        f"omi_jdates={res['omi_jdates']}, omi_maps={res['omi_n_maps']})",
         flush=True,
     )
     if res["out_manifest"]:

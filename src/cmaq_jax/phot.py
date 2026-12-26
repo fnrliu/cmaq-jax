@@ -82,7 +82,8 @@ STDATMPA = 101325.0  # Standard atmosphere [Pa]
 # [molec cm^-3] / ([atm] / [K])
 AIR_DENS_FACTOR = 1.0e6 * COEF1
 
-# Photolysis constants from PHOT_MOD.F and CLOUD_OPTICS.F
+# Photolysis constants from PHOT_MOD.F, phot.F, and CLOUD_OPTICS.F
+DENS_CONV = (1.0e3 * AVO / MWAIR) * 1.0e-6  # [kg m^-3] -> [molec cm^-3] (phot.F L159)
 R_G = 100.0 * RDGAS / GRAV  # Dry-air scale height factor [cm K^-1]
 DU_TO_CONC = 2.6879e16  # [molec cm^-2 DU^-1]
 CONC_TO_DU = 1.0 / DU_TO_CONC
@@ -446,6 +447,112 @@ def compute_phot_surface_albedo(
         max_alb = jnp.asarray(max_albedo, dtype=jnp.float64)
 
     return jnp.minimum(max_alb, albedo_land + albedo_water + albedo_seaice)
+
+
+def compute_omi_o3_column_cmaq(
+    jdates: jax.Array,
+    t_prev: jax.Array,
+    t_next: jax.Array,
+    prev_idx: jax.Array,
+    next_idx: jax.Array,
+    maps: jax.Array,
+    weights: jax.Array,
+    polar: jax.Array,
+    meta: jax.Array,
+    lat: jax.Array,
+    year: jax.Array | float,
+    doy: jax.Array | float,
+    utc_hr: jax.Array | float,
+) -> jax.Array:
+    """Evaluate total O3 column `[DU]` at a sync-step midpoint matching CMAQ `o3totcol.f` timing.
+
+    CMAQ's `o3totcol.f` updates its bounding pair of daily OMI maps only when
+    `jdate` changes (`if (jdate_prev .ne. jdate)`), holding the 00 UTC pair
+    `(yesterday, today)` for the entire UTC day and linearly extrapolating
+    (`x1 > 1`) after ~12 UTC. Uses precomputed regridded 2D maps stored in
+    `grid.npz` (so midnight transitions switch cleanly without interpolating
+    across dates and mid-day restarts match runs starting at 00 UTC).
+
+    Preserves `o3totcol.f`'s exact missing-data weighting (`oz <= 0`), polar-cap
+    blending (`lat >= max_lat` / `lat <= min_lat`), `300 DU` all-missing fallback,
+    and `[100, 800] DU` clamping, with smooth finite derivatives in `utc_hr`.
+    """
+    yr_f = jnp.asarray(year, dtype=jnp.float64)
+    doy_f = jnp.asarray(doy, dtype=jnp.float64)
+    utc_f = jnp.asarray(utc_hr, dtype=jnp.float64)
+
+    yr_i = jnp.round(jax.lax.stop_gradient(yr_f)).astype(jnp.int64)
+    doy_i = jnp.round(jax.lax.stop_gradient(doy_f)).astype(jnp.int64)
+    jdate_k = (yr_i * 1000 + doy_i).astype(jnp.int32)
+
+    # Select precomputed pair for this UTC date (validated non-traced in run_3d_hour)
+    matches = jnp.asarray(jdates, dtype=jnp.int32) == jdate_k
+    d_idx = jnp.argmax(matches)
+
+    is_leap = ((yr_i % 4) == 0) & (((yr_i % 100) != 0) | ((yr_i % 400) == 0))
+    yr2day = jnp.where(is_leap, 1.0 / 366.0, 1.0 / 365.0)
+    tdate = yr_f + (doy_f + utc_f / 24.0) * yr2day
+
+    meta_arr = jnp.asarray(meta, dtype=jnp.float64)
+    min_lat, max_lat, strdate, enddate = meta_arr[0], meta_arr[1], meta_arr[2], meta_arr[3]
+
+    # Exact o3totcol.f date-range wrapping
+    t_frac_yr = tdate - jnp.floor(jax.lax.stop_gradient(tdate))
+    t_end_wrap = jnp.floor(enddate) + t_frac_yr
+    t_end_wrap = jnp.where(t_end_wrap > enddate, t_end_wrap - 1.0, t_end_wrap)
+    t_str_wrap = jnp.floor(strdate) + t_frac_yr
+    t_str_wrap = jnp.where(t_str_wrap < strdate, t_str_wrap + 1.0, t_str_wrap)
+    t_gap_wrap = jnp.where(tdate <= 1995.738, tdate - 1.0, tdate + 1.0)
+    in_gap = (tdate >= 1994.899) & (tdate <= 1996.557)
+    tdate_temp = jnp.where(
+        tdate >= enddate,
+        t_end_wrap,
+        jnp.where(tdate <= strdate, t_str_wrap, jnp.where(in_gap, t_gap_wrap, tdate)),
+    )
+
+    tp = jnp.asarray(t_prev, dtype=jnp.float64)[d_idx]
+    tn = jnp.asarray(t_next, dtype=jnp.float64)[d_idx]
+    x1 = (tdate_temp - tp) / jnp.maximum(tn - tp, 1.0e-30)
+
+    ip = jnp.asarray(prev_idx, dtype=jnp.int32)[d_idx]
+    in_ = jnp.asarray(next_idx, dtype=jnp.int32)[d_idx]
+    maps_arr = jnp.asarray(maps, dtype=jnp.float64)
+    w_arr = jnp.asarray(weights, dtype=jnp.float64)
+
+    oz_num = (1.0 - x1) * maps_arr[ip] + x1 * maps_arr[in_]
+    total = (1.0 - x1) * w_arr[ip] + x1 * w_arr[in_]
+
+    pol = jnp.asarray(polar, dtype=jnp.float64)[d_idx]
+    np_oz = (1.0 - x1) * pol[0] + x1 * pol[1]
+    np_has = pol[2] > 0.5
+    sp_oz = (1.0 - x1) * pol[3] + x1 * pol[4]
+    sp_has = pol[5] > 0.5
+
+    lat_arr = jnp.asarray(lat, dtype=jnp.float64)
+    tot_pos = total > 0.0
+    tot_safe = jnp.where(tot_pos, total, 1.0)
+    oz_mid = oz_num / tot_safe
+
+    f_np = (lat_arr - max_lat) * 0.1
+    oz_np = jnp.where(
+        np_has,
+        jnp.where(tot_pos, f_np * (np_oz / tot_safe) + (1.0 - f_np) * oz_mid, 300.0),
+        oz_num,
+    )
+    f_sp = (lat_arr - min_lat) * 0.1
+    oz_sp = jnp.where(
+        sp_has,
+        jnp.where(tot_pos, f_sp * (sp_oz / tot_safe) + (1.0 - f_sp) * oz_mid, 300.0),
+        oz_num,
+    )
+    oz_std = jnp.where(tot_pos, oz_mid, 300.0)
+
+    ozone = jnp.where(
+        lat_arr >= max_lat,
+        oz_np,
+        jnp.where(lat_arr <= min_lat, oz_sp, oz_std),
+    )
+    return jnp.clip(ozone, 100.0, 800.0)
 
 
 def _rquantum_acetone(
@@ -1495,7 +1602,7 @@ def compute_column_optics(
     *,
     zsfc: jax.Array | float = 0.0,
     total_o3_col: jax.Array | float = 300.0,
-    min_strat_o3_frac: float = 0.55,
+    min_strat_o3_frac: float | jax.Array = 0.55,
     lwc: jax.Array | None = None,
     iwc: jax.Array | None = None,
     rwc: jax.Array | None = None,
@@ -1881,7 +1988,7 @@ def _phot_column_single_pass(
     *,
     zsfc: jax.Array | float = 0.0,
     total_o3_col: jax.Array | float = 300.0,
-    min_strat_o3_frac: float = 0.55,
+    min_strat_o3_frac: float | jax.Array = 0.55,
     lwc: jax.Array | None = None,
     iwc: jax.Array | None = None,
     rwc: jax.Array | None = None,
@@ -2006,7 +2113,7 @@ def phot_column(
     *,
     zsfc: jax.Array | float = 0.0,
     total_o3_col: jax.Array | float = 300.0,
-    min_strat_o3_frac: float = 0.55,
+    min_strat_o3_frac: float | jax.Array = 0.55,
     albedo: jax.Array | None = None,
     lwc: jax.Array | None = None,
     iwc: jax.Array | None = None,
@@ -2272,7 +2379,7 @@ def phot_3d_step(
     *,
     zsfc: jax.Array | float = 0.0,
     total_o3_col: jax.Array | float = 300.0,
-    min_strat_o3_frac: float = 0.55,
+    min_strat_o3_frac: float | jax.Array = 0.55,
     albedo: jax.Array | None = None,
     lwc: jax.Array | None = None,
     iwc: jax.Array | None = None,

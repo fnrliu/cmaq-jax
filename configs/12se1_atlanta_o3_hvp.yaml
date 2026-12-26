@@ -36,6 +36,7 @@ run:
     kz_per_step: auto                # Recompute Kz every sync step (CMAQ GET_MET -> EDDYX)
     solar_per_step: auto             # auto (default: per-step phot solar_geometry + cloud czangle) | true | false
     phot_surface_albedo: auto        # auto (default: per-step CMAQ spectral surface albedo from grid.npz) | true | false
+    phot_o3_column_timing: cmaq      # cmaq (default: o3totcol.f daily-map timing) | interpolate
     pvo3: false                      # CTM_PVO3=N, as in the EPA run scripts (true = PV O3 scaling, if the bundle has PV)
 
   # Receptor, control, and tangent direction specification

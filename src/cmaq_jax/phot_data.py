@@ -22,9 +22,10 @@ Units follow CMAQ's inline photolysis conventions (`CSQY_DATA.F`, `PHOT_MOD.F`):
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 import gzip
 from pathlib import Path
+from typing import Sequence
 
 import jax
 import jax.numpy as jnp
@@ -41,6 +42,8 @@ DEFAULT_OMI_PATH = (
     if _DEFAULT_OMI_RAW.is_file()
     else resolve_cmaq_file("phot/inline/omi_cmaq_2005through2024_27x27.dat.gz")
 )
+DEFAULT_SEAS_STRAT_O3_PATH = resolve_cmaq_file("phot/inline/seas_strat_o3_min.npz")
+_SEAS_STRAT_MBAR_PER_PA: float = 9.86923267e-3  # Exact SEAS_STRAT_O3_MIN.F L2458 (1000 / STDATMPA)
 
 # CMAQ CSQY_DATA.F density/pressure adjustment codes (0..19)
 ADJ_NONE = 0
@@ -1264,3 +1267,273 @@ def interp_omi_o3_column(
         out[k] = min(800.0, max(100.0, ok))
 
     return out.reshape(out_shape)
+
+
+def _omi_wrap_tdate(tdate: float, strdate: float, enddate: float) -> float:
+    """Wrap decimal-year date into OMI table coverage matching `o3totcol.f` L195-248."""
+    tdate_temp = tdate
+    if tdate >= enddate:
+        tdate_temp = float(int(enddate)) + (tdate - float(int(tdate)))
+        if tdate_temp > enddate:
+            tdate_temp -= 1.0
+    elif tdate <= strdate:
+        tdate_temp = float(int(strdate)) + (tdate - float(int(tdate)))
+        if tdate_temp < strdate:
+            tdate_temp += 1.0
+    elif 1994.899 <= tdate <= 1996.557:
+        tdate_temp = tdate - 1.0 if tdate <= 1995.738 else tdate + 1.0
+    return tdate_temp
+
+
+def _regrid_omi_slice_2d(
+    oz_slice: np.ndarray,
+    omi_lats: np.ndarray,
+    omi_lons: np.ndarray,
+    lat: np.ndarray,
+    lon: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Spatially regrid a single OMI `(nlat, nlon)` slice onto `(ny, nx)` preserving missing-data weights.
+
+    Returns `(oz_num, oz_den)` of shape `(ny, nx)` (`float64`) such that for any
+    time weight `x1`, CMAQ `o3totcol.f` lines 372-441 equal:
+        `ozone_num = (1 - x1) * oz_num_prev + x1 * oz_num_next`
+        `total     = (1 - x1) * oz_den_prev + x1 * oz_den_next`
+    """
+    lat_arr, lon_arr = np.broadcast_arrays(
+        np.asarray(lat, dtype=np.float64),
+        np.asarray(lon, dtype=np.float64),
+    )
+    out_shape = lat_arr.shape
+    lat_flat = lat_arr.ravel()
+    lon_flat = np.where(lon_arr.ravel() > 180.0, lon_arr.ravel() - 360.0, lon_arr.ravel())
+
+    nlat, nlon = oz_slice.shape
+    latm = np.clip(lat_flat, float(np.min(omi_lats)), float(np.max(omi_lats)))
+    # omi_lats is descending (North -> South); negate for ascending searchsorted
+    ilat = np.searchsorted(-omi_lats, -latm, side="right") - 1
+    ilat = np.clip(ilat, 0, nlat - 2)
+    x2 = (latm - omi_lats[ilat + 1]) / (omi_lats[ilat] - omi_lats[ilat + 1])
+
+    lon_clamped = np.clip(lon_flat, float(omi_lons[0]), float(omi_lons[-1]))
+    ilon = np.searchsorted(omi_lons, lon_clamped, side="right") - 1
+    ilon = np.clip(ilon, 0, nlon - 2)
+    x3 = (lon_clamped - omi_lons[ilon]) / (omi_lons[ilon + 1] - omi_lons[ilon])
+
+    corners = (
+        (oz_slice[ilat, ilon + 1], x2 * x3),
+        (oz_slice[ilat, ilon], x2 * (1.0 - x3)),
+        (oz_slice[ilat + 1, ilon + 1], (1.0 - x2) * x3),
+        (oz_slice[ilat + 1, ilon], (1.0 - x2) * (1.0 - x3)),
+    )
+    oz_num = np.zeros_like(lat_flat)
+    oz_den = np.zeros_like(lat_flat)
+    for val, w in corners:
+        valid = val > 0.0
+        oz_num += np.where(valid, w * val, 0.0)
+        oz_den += np.where(valid, w, 0.0)
+
+    return oz_num.reshape(out_shape), oz_den.reshape(out_shape)
+
+
+def build_daily_omi_maps(
+    omi: OMITable,
+    lat: np.ndarray,
+    lon: np.ndarray,
+    jdates: Sequence[int],
+) -> dict[str, np.ndarray]:
+    """Precompute regridded daily OMI ozone map pairs for CMAQ `o3totcol.f` timing.
+
+    For each unique UTC date `jdate` (`YYYYDDD`), selects the OMI map pair
+    `(it, it + 1)` that CMAQ's `o3totcol.f` picks at 00:00 UTC of that date
+    (matching a CMAQ run starting at 00 UTC and remaining invariant across
+    mid-day restarts). Stores deduplicated regridded 2D `(oz_num, oz_den)` maps,
+    decimal-year timestamps, and polar-cap means for serialization into `grid.npz`.
+
+    Args:
+        omi: Parsed :class:`OMITable` from :func:`load_omi_table`.
+        lat: Cell-center latitude `(ny, nx)` `[deg N]`.
+        lon: Cell-center longitude `(ny, nx)` `[deg E]`.
+        jdates: Sequence of IOAPI Julian dates (`YYYYDDD`) covered by the bundle.
+
+    Returns:
+        Dictionary of NumPy arrays keyed as `phot_omi_*` ready for `grid.npz`.
+    """
+    unique_dates = sorted({int(jd) for jd in jdates if int(jd) > 0})
+    if not unique_dates:
+        raise ValueError("build_daily_omi_maps requires at least one valid YYYYDDD date.")
+
+    strdate = float(omi.times[0])
+    enddate = float(omi.times[-1])
+    min_lat = float(np.min(omi.lats))
+    max_lat = float(np.max(omi.lats))
+
+    n_dates = len(unique_dates)
+    t_prev = np.zeros((n_dates,), dtype=np.float64)
+    t_next = np.zeros((n_dates,), dtype=np.float64)
+    prev_omi_idx = np.zeros((n_dates,), dtype=np.int32)
+    next_omi_idx = np.zeros((n_dates,), dtype=np.int32)
+    polar = np.zeros((n_dates, 6), dtype=np.float64)
+
+    for di, jd in enumerate(unique_dates):
+        jyear = jd // 1000
+        jday = jd - jyear * 1000
+        # 00:00:00 UTC of this date (identical bracket to 00:02:30 UTC first midpoint
+        # because OMI daily maps are dated near 12 UTC).
+        tdate_00 = float(jyear) + float(jday) * _yr2day(jyear)
+        tdate_temp = _omi_wrap_tdate(tdate_00, strdate, enddate)
+        it = int(np.searchsorted(omi.times, tdate_temp, side="right") - 1)
+        it = max(0, min(it, len(omi.times) - 2))
+        t_prev[di] = float(omi.times[it])
+        t_next[di] = float(omi.times[it + 1])
+        prev_omi_idx[di] = it
+        next_omi_idx[di] = it + 1
+
+        oz1 = omi.ozone[it]
+        oz2 = omi.ozone[it + 1]
+        np_valid = (oz1[0, :] > 0.0) & (oz2[0, :] > 0.0)
+        if int(np.sum(np_valid)) > 0:
+            polar[di, 0] = float(np.mean(oz1[0, np_valid]))
+            polar[di, 1] = float(np.mean(oz2[0, np_valid]))
+            polar[di, 2] = 1.0
+        sp_valid = (oz1[-1, :] > 0.0) & (oz2[-1, :] > 0.0)
+        if int(np.sum(sp_valid)) > 0:
+            polar[di, 3] = float(np.mean(oz1[-1, sp_valid]))
+            polar[di, 4] = float(np.mean(oz2[-1, sp_valid]))
+            polar[di, 5] = 1.0
+
+    # Deduplicate unique OMI time slices across all dates
+    unique_slices = sorted(set(prev_omi_idx.tolist()) | set(next_omi_idx.tolist()))
+    slice_to_pos = {s: idx for idx, s in enumerate(unique_slices)}
+    prev_pos = np.asarray([slice_to_pos[int(s)] for s in prev_omi_idx], dtype=np.int32)
+    next_pos = np.asarray([slice_to_pos[int(s)] for s in next_omi_idx], dtype=np.int32)
+
+    lat_arr = np.asarray(lat, dtype=np.float64)
+    lon_arr = np.asarray(lon, dtype=np.float64)
+    ny, nx = lat_arr.shape
+    maps = np.zeros((len(unique_slices), ny, nx), dtype=np.float64)
+    weights = np.zeros((len(unique_slices), ny, nx), dtype=np.float64)
+    for pos, omi_i in enumerate(unique_slices):
+        m_num, m_den = _regrid_omi_slice_2d(
+            omi.ozone[omi_i], omi.lats, omi.lons, lat_arr, lon_arr
+        )
+        maps[pos] = m_num
+        weights[pos] = m_den
+
+    return {
+        "phot_omi_jdates": np.asarray(unique_dates, dtype=np.int32),
+        "phot_omi_t_prev": t_prev,
+        "phot_omi_t_next": t_next,
+        "phot_omi_prev_idx": prev_pos,
+        "phot_omi_next_idx": next_pos,
+        "phot_omi_maps": maps,
+        "phot_omi_weights": weights,
+        "phot_omi_polar": polar,
+        "phot_omi_meta": np.asarray([min_lat, max_lat, strdate, enddate], dtype=np.float64),
+    }
+
+
+@lru_cache(maxsize=2)
+def _load_seas_strat_o3_arrays(
+    path: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    with np.load(path) as data:
+        return (
+            np.asarray(data["lev_profile"], dtype=np.float64),
+            np.asarray(data["time_profile"], dtype=np.float64),
+            np.asarray(data["frac_o3_column"], dtype=np.float64),
+        )
+
+
+def seasonal_strat_o3_min(
+    jdate: int,
+    vgtop_pa: float,
+    *,
+    table_path: str | Path = DEFAULT_SEAS_STRAT_O3_PATH,
+) -> float:
+    """Compute CMAQ `MIN_STRATO3_FRAC` (`SEAS_STRAT_O3_MIN.F: SEASONAL_STRAT_O3`).
+
+    Exact port of CMAQ v6.0 `SEAS_STRAT_O3_MIN.F` (McPeters & Labow 2012
+    climatology), including the Fortran conversion constant
+    `MBAR_PER_PA = 9.86923267e-3` (`1000 / STDATMPA`) used for `PTOP`.
+
+    Args:
+        jdate: Julian date in `YYYYDDD` format (e.g., `2022182` for July 1, 2022).
+        vgtop_pa: Model top pressure `VGTOP` `[Pa]` (e.g., `5000.0` for 12SE1).
+        table_path: Path to bundled `seas_strat_o3_min.npz` climatology table.
+
+    Returns:
+        Minimum acceptable stratospheric O3 column fraction (`MONTH_STRAT_03_FRAC`),
+        scalar `float` (e.g., `0.439109` for `jdate=2022182`, `vgtop_pa=5000.0`).
+    """
+    lev_profile, time_profile, frac_o3_column = _load_seas_strat_o3_arrays(str(Path(table_path)))
+    nlev = len(lev_profile)
+    ntime = len(time_profile)
+
+    jd = int(jdate)
+    day = jd % 1000
+    year = jd // 1000
+    is_leap = ((year % 4) == 0 and (year % 100) != 0) or ((year % 400) == 0)
+    time_frac = float(day) / (366.0 if is_leap else 365.0)
+
+    if time_frac < float(time_profile[0]):
+        it_lo = ntime - 1
+        it_hi = 0
+        t_lo = float(time_profile[ntime - 1]) - 1.0
+        t_hi = float(time_profile[0])
+    elif time_frac > float(time_profile[ntime - 1]):
+        it_lo = ntime - 1
+        it_hi = 0
+        t_lo = float(time_profile[ntime - 1])
+        t_hi = float(time_profile[0]) + 1.0
+    else:
+        it_lo = 0
+        it_hi = 1
+        t_lo = float(time_profile[0])
+        t_hi = float(time_profile[1])
+        for i in range(ntime - 1):
+            if float(time_profile[i]) <= time_frac <= float(time_profile[i + 1]):
+                it_lo = i
+                it_hi = i + 1
+                t_lo = float(time_profile[i])
+                t_hi = float(time_profile[i + 1])
+                break
+
+    freq = 1.0 / (t_hi - t_lo)
+    dt_hi = t_hi - time_frac
+    dt_lo = time_frac - t_lo
+
+    ptop = _SEAS_STRAT_MBAR_PER_PA * float(vgtop_pa)
+    if ptop > float(lev_profile[0]):
+        ilev = -1
+    elif ptop <= float(lev_profile[nlev - 1]):
+        ilev = nlev - 1
+    else:
+        ilev = nlev - 1
+        for k in range(nlev - 1):
+            if ptop <= float(lev_profile[k]) and ptop > float(lev_profile[k + 1]):
+                ilev = k
+                break
+
+    if ilev < 0 or ilev >= nlev - 1:
+        k_eff = max(ilev, 0)
+        xcross = freq * (
+            dt_hi * frac_o3_column[:, k_eff, it_lo]
+            + dt_lo * frac_o3_column[:, k_eff, it_hi]
+        )
+    else:
+        k_lo = ilev
+        k_hi = ilev + 1
+        dl_hi = float(lev_profile[k_hi]) - ptop
+        dl_lo = ptop - float(lev_profile[k_lo])
+        norm = freq / (float(lev_profile[k_hi]) - float(lev_profile[k_lo]))
+        q_lo = dl_hi * (
+            dt_hi * frac_o3_column[:, k_lo, it_lo]
+            + dt_lo * frac_o3_column[:, k_lo, it_hi]
+        )
+        q_hi = dl_lo * (
+            dt_hi * frac_o3_column[:, k_hi, it_lo]
+            + dt_lo * frac_o3_column[:, k_hi, it_hi]
+        )
+        xcross = norm * (q_lo + q_hi)
+
+    return float(np.min(xcross))

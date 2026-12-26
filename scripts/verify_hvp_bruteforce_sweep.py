@@ -52,7 +52,9 @@ from cmaq_jax.driver_3d import (
     _atomic_write_json,
     _normalize_state3d,
     cast_state3d_for_precision,
+    collect_bundle_defaults_in_use,
     resolve_kz_per_step_mode,
+    resolve_phot_o3_column_timing,
     resolve_phot_surface_albedo_mode,
     resolve_solar_per_step_mode,
     run_3d_hour,
@@ -61,7 +63,7 @@ from cmaq_jax.aero_data import check_aero_icbc
 from cmaq_jax.io_cmaq import HourlyBundleLoader, load_bundle_mech_name, load_init_state_bundle, load_init_state_metadata
 from cmaq_jax.isorropia import isorropia_compat_from_config
 from cmaq_jax.mechanisms import DEFAULT_MECHANISM, get_mechanism_spec, normalize_mechanism_name
-from cmaq_jax.phot_data import load_csqy_data, load_optics_data
+from cmaq_jax.phot_data import load_csqy_data, load_optics_data, seasonal_strat_o3_min
 from cmaq_jax.solvers.ros3 import ROS3Config
 from run_12se1_gpu import (
     _build_receptor_mask,
@@ -155,6 +157,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Compute CMAQ spectral surface albedo every sync step ('auto', 'true', or 'false'; "
             "default: 'auto' enables when grid.phot_alb_ref is present, else warns and uses fixed default_alb)."
+        ),
+    )
+    p.add_argument(
+        "--phot-o3-column-timing",
+        type=str,
+        choices=("cmaq", "interpolate", "auto"),
+        default="cmaq",
+        help=(
+            "Total ozone column map timing for inline photolysis ('cmaq' default, 'interpolate', or 'auto')."
         ),
     )
     p.add_argument(
@@ -346,6 +357,51 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
     phot_surface_albedo_enabled, phot_surface_albedo_source = resolve_phot_surface_albedo_mode(
         args.phot_surface_albedo, grid, met_peek, label="phot_surface_albedo"
     )
+    phot_o3_timing_mode, phot_o3_timing_source = resolve_phot_o3_column_timing(
+        args.phot_o3_column_timing, grid, met_peek, label="phot_o3_column_timing"
+    )
+    vgtop_pa = loader.static_extras.get("vgtop")
+    _strat_o3_cache: dict[int, jax.Array] = {}
+    if vgtop_pa is not None and met_peek.solar_jdate is not None and int(np.asarray(met_peek.solar_jdate).item()) > 0:
+        min_strat_o3_source = f"seasonal(VGTOP={float(vgtop_pa):.0f}Pa)"
+    else:
+        min_strat_o3_source = "default_0.55"
+
+    def _min_strat_o3_for_met(m: Met3D) -> jax.Array:
+        if vgtop_pa is None or m.solar_jdate is None:
+            return jnp.asarray(0.55, dtype=jnp.float64)
+        jd = int(np.asarray(m.solar_jdate).item())
+        if jd <= 0:
+            return jnp.asarray(0.55, dtype=jnp.float64)
+        if jd not in _strat_o3_cache:
+            _strat_o3_cache[jd] = jnp.asarray(
+                seasonal_strat_o3_min(jd, float(vgtop_pa)), dtype=jnp.float64
+            )
+        return _strat_o3_cache[jd]
+
+    min_strat_o3_init = float(np.asarray(_min_strat_o3_for_met(met_peek)).item())
+    defaults_in_use = collect_bundle_defaults_in_use(
+        grid,
+        met_peek,
+        loader.static_extras,
+        kz_per_step_enabled=kz_per_step_enabled,
+        kz_per_step_source=kz_per_step_source,
+        solar_per_step_enabled=solar_per_step_enabled,
+        phot_surface_albedo_enabled=phot_surface_albedo_enabled,
+        phot_o3_column_timing=phot_o3_timing_mode,
+        phot_o3_column_timing_source=phot_o3_timing_source,
+        min_strat_o3_source="seasonal" if min_strat_o3_source.startswith("seasonal") else "default",
+        sfc_hono_enabled=sfc_hono_enabled,
+        sfc_hono_requested=bool(args.enable_sfc_hono),
+        online_aero_depv_enabled=online_aero_depv_enabled,
+        online_aero_depv_requested=True,
+        abflux_enabled=abflux_enabled,
+        abflux_requested=True,
+        cldproc_enabled=cldproc_enabled,
+        cldproc_requested=True,
+        pvo3_enabled=pvo3_enabled,
+        pvo3_requested=(not args.disable_pvo3),
+    )
 
     if (not abflux_enabled) and state0.abflux_state is not None:
         state0 = dataclasses.replace(state0, abflux_state=None)
@@ -426,6 +482,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         met_s: Met3D,
         met_e: Met3D,
         scale_vec: jax.Array,
+        min_strat_o3_frac: jax.Array,
     ) -> tuple[State3D, jax.Array, jax.Array, jax.Array, jax.Array]:
         ms_s = _scale_met_emissions(
             met_s,
@@ -494,6 +551,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             kz_per_step=kz_per_step_enabled,
             solar_per_step=solar_per_step_enabled,
             phot_surface_albedo=phot_surface_albedo_enabled,
+            phot_o3_column_timing=phot_o3_timing_mode,
+            min_strat_o3_frac=min_strat_o3_frac,
         )
         o3_obj = _compute_objective(
             hr_out,
@@ -526,13 +585,21 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         f"Device    : {dev} (precision={args.precision}, aqchem_smooth_ph={args.aqchem_smooth_ph}, "
         f"sfc_hono={sfc_hono_enabled}, kz_per_step={kz_per_step_enabled}[{kz_per_step_source}], "
         f"solar_per_step={solar_per_step_enabled}[{solar_per_step_source}], "
-        f"phot_surface_albedo={phot_surface_albedo_enabled}[{phot_surface_albedo_source}])",
+        f"phot_surface_albedo={phot_surface_albedo_enabled}[{phot_surface_albedo_source}], "
+        f"phot_o3_column_timing={phot_o3_timing_mode}[{phot_o3_timing_source}], "
+        f"min_strat_o3_frac={min_strat_o3_init:.6f}[{min_strat_o3_source}])",
         flush=True,
     )
     print(f"Window    : hours {args.start_hour}..{args.start_hour + n_hours - 1} ({n_hours}h), obj_hours={active_obj_hours[0]}..{active_obj_hours[-1]}", flush=True)
     print(f"Receptor  : {receptor_meta}", flush=True)
     print(f"Scenarios : {len(scenarios)} total -> {[s[0] for s in scenarios]}", flush=True)
     print(f"Hardware  : {format_auto_chunk_summary(chunk_profile)}", flush=True)
+    if defaults_in_use:
+        print("Defaults in use (missing bundle inputs replaced by defaults):", flush=True)
+        for def_k, def_v in defaults_in_use.items():
+            print(f"  - {def_k}: {def_v}", flush=True)
+    else:
+        print("Defaults in use: (none)", flush=True)
 
     results: list[dict[str, object]] = []
     sfc_o3_maps: dict[str, np.ndarray] = {}
@@ -549,7 +616,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         t_sc = time.perf_counter()
         for offset in range(n_hours):
             st, o3_val, sfc_map, unfin_h, nsteps_h = _step_scaled_hour(
-                st, met_hours[offset], met_hours[offset + 1], scale_vec
+                st,
+                met_hours[offset],
+                met_hours[offset + 1],
+                scale_vec,
+                _min_strat_o3_for_met(met_hours[offset]),
             )
             ros3_unfinished += int(jax.device_get(unfin_h))
             ros3_max_steps_used = max(ros3_max_steps_used, int(jax.device_get(nsteps_h)))
@@ -619,6 +690,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
                 "solar_per_step_source": solar_per_step_source,
                 "phot_surface_albedo": bool(phot_surface_albedo_enabled),
                 "phot_surface_albedo_source": phot_surface_albedo_source,
+                "phot_o3_column_timing": str(phot_o3_timing_mode),
+                "phot_o3_column_timing_source": phot_o3_timing_source,
+                "min_strat_o3_frac_init": min_strat_o3_init,
+                "min_strat_o3_source": min_strat_o3_source,
+                "defaults_in_use": defaults_in_use,
                 "hadv_cfl": float(args.hadv_cfl),
                 "enable_pvo3": bool(pvo3_enabled),
                 "chunks": {

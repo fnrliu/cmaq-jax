@@ -30,6 +30,7 @@ from cmaq_jax.driver_3d import (
     Grid3D,
     Met3D,
     PhotMet3D,
+    PhotOmiMaps,
     State3D,
     _cloud_czangle_cosz,
     run_3d_hour,
@@ -43,7 +44,13 @@ from cmaq_jax.io_cmaq import (
 from cmaq_jax.isorropia import IsorropiaCompat, _cmaq_p13_prealloc
 from cmaq_jax.mechanisms import get_mechanism_spec
 from cmaq_jax.phot import solar_geometry
-from cmaq_jax.phot_data import load_csqy_data, load_optics_data
+from cmaq_jax.phot_data import (
+    build_daily_omi_maps,
+    load_csqy_data,
+    load_omi_table,
+    load_optics_data,
+    seasonal_strat_o3_min,
+)
 from cmaq_jax.solvers.ros3 import ROS3Config
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -76,15 +83,30 @@ def _make_coupled_grid() -> Grid3D:
     alb_ref[12, 1, :2] = 0.50 * 1.133 # urban
     alb_ref[16, 1, :2] = 0.50         # water
     alb_ref[16, 1, 2] = 1.0           # pure ocean water
+    lat_np = np.array([[33.5, 34.0, 34.5], [35.0, 35.5, 36.0]], dtype=np.float64)
+    lon_np = np.array([[-85.0, -84.0, -83.0], [-85.0, -84.0, -83.0]], dtype=np.float64)
+    omi_dict = build_daily_omi_maps(load_omi_table(), lat_np, lon_np, [2022182, 2022183])
+    phot_omi = PhotOmiMaps(
+        jdates=jnp.asarray(omi_dict["phot_omi_jdates"], dtype=jnp.int32),
+        t_prev=jnp.asarray(omi_dict["phot_omi_t_prev"], dtype=jnp.float64),
+        t_next=jnp.asarray(omi_dict["phot_omi_t_next"], dtype=jnp.float64),
+        prev_idx=jnp.asarray(omi_dict["phot_omi_prev_idx"], dtype=jnp.int32),
+        next_idx=jnp.asarray(omi_dict["phot_omi_next_idx"], dtype=jnp.int32),
+        maps=jnp.asarray(omi_dict["phot_omi_maps"], dtype=jnp.float64),
+        weights=jnp.asarray(omi_dict["phot_omi_weights"], dtype=jnp.float64),
+        polar=jnp.asarray(omi_dict["phot_omi_polar"], dtype=jnp.float64),
+        meta=jnp.asarray(omi_dict["phot_omi_meta"], dtype=jnp.float64),
+    )
     return Grid3D(
         dx1=jnp.asarray(12000.0, dtype=jnp.float64),
         dx2=jnp.asarray(12000.0, dtype=jnp.float64),
         x3face=jnp.linspace(1.0, 0.0, 5, dtype=jnp.float64),
         purb=jnp.full((2, 3), 30.0, dtype=jnp.float64),
-        lat=jnp.array([[33.5, 34.0, 34.5], [35.0, 35.5, 36.0]], dtype=jnp.float64),
-        lon=jnp.array([[-85.0, -84.0, -83.0], [-85.0, -84.0, -83.0]], dtype=jnp.float64),
+        lat=jnp.asarray(lat_np, dtype=jnp.float64),
+        lon=jnp.asarray(lon_np, dtype=jnp.float64),
         phot_alb_ref=jnp.asarray(alb_ref, dtype=jnp.float64),
         phot_alb_scheme="NLCD40",
+        phot_omi_maps=phot_omi,
     )
 
 
@@ -328,6 +350,8 @@ def test_coupled_chem_aero_p13_kz_solar_grad_and_hvp_vs_fd(coupled_tables) -> No
         kz_per_step=True,
         solar_per_step=True,
         phot_surface_albedo=True,
+        phot_o3_column_timing="cmaq",
+        min_strat_o3_frac=jnp.asarray(seasonal_strat_o3_min(2022182, 5000.0), dtype=jnp.float64),
         return_ros3_diagnostics=True,
     )
 
@@ -374,7 +398,7 @@ def test_coupled_chem_aero_p13_kz_solar_grad_and_hvp_vs_fd(coupled_tables) -> No
     assert np.isfinite(float(jvp_ad))
     assert np.all(np.isfinite(hvp_ad)), hvp_ad
 
-    eps = 1.0e-4
+    eps = 1.0e-5
     g_fd = np.zeros(2, dtype=np.float64)
     for j in range(2):
         du = jnp.zeros(2, dtype=jnp.float64).at[j].set(eps)
@@ -415,6 +439,7 @@ def test_restart_equivalence_across_00utc_all_four_on(coupled_tables, tmp_path: 
             "stime": 230000,
             "tstep": 10000,
             "n_hours": 3,
+            "vgtop": 5000.0,
             "hour_jdate": np.array([t[0] for t in timestamps], dtype=np.int32),
             "hour_jtime": np.array([t[1] for t in timestamps], dtype=np.int32),
         },
@@ -456,6 +481,7 @@ run:
     kz_per_step: true
     solar_per_step: true
     phot_surface_albedo: true
+    phot_o3_column_timing: cmaq
     isorropia_reverse_bugfix: false
   advanced:
     chem_solver: ebi
@@ -488,9 +514,12 @@ run:
         s_2h["kz_per_step"] is True
         and s_2h["solar_per_step"] is True
         and s_2h["phot_surface_albedo"] is True
+        and s_2h["phot_o3_column_timing"] == "cmaq"
         and s_2h["isorropia_p13"] == "cmaq"
     )
-    assert s_p1["kz_per_step"] is True and s_p2["solar_per_step"] is True and s_p2["phot_surface_albedo"] is True
+    assert "phot_alb_ref (grid.npz)" not in s_2h.get("defaults_in_use", {})
+    assert "phot_omi_maps (grid.npz)" not in s_2h.get("defaults_in_use", {})
+    assert s_p1["kz_per_step"] is True and s_p2["solar_per_step"] is True and s_p2["phot_surface_albedo"] is True and s_p2["phot_o3_column_timing"] == "cmaq"
 
     # Compare hour-1 ACONC/AELMO and hour-2 final restart state bit-for-bit across 00 UTC.
     for fname in ("aconc_aelmo_hour_0001.npz", "restart_hour_0002.npz"):
