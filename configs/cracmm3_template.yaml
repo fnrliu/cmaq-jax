@@ -72,6 +72,7 @@ run:
     online_aero_depv: true
     abflux: true
     sfc_hono: true                   # CTM_SFC_HONO=Y, as in the EPA CRACMM3 run script (needs LAI in the bundle)
+    kz_per_step: auto                # Recompute Kz, MOLI/HOL, KZMIN, LPBL, CONVCT every sync step (CMAQ GET_MET -> EDDYX)
     isorropia_reverse_bugfix: false   # true = fix CMAQ v6.0's coarse-mode ISORROPIA reverse bug; false reproduces CMAQ
 
   advanced:
@@ -107,6 +108,7 @@ verify:
   start_hour: 16
   hours: 2
   sfc_hono: true                   # CTM_SFC_HONO=Y, as in the EPA CRACMM3 run script
+  kz_per_step: auto
   objective: o3_pm25
   ctrl_species: ["NO", "NO2", "SO2", "NH3"]
   fd_eps: 1.0e-4

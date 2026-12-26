@@ -85,6 +85,7 @@ from .eddyx import (
     MWAIR as _EDDY_MWAIR,
     MWWAT as _EDDY_MWWAT,
     compute_thetav,
+    compute_vdiff_met_from_mcip,
 )
 from .grav_setl import grav_setl_3d_step
 from .hadv import HadvBcon, hadv_coupled_step
@@ -594,6 +595,10 @@ class StageAeroDepMet2D:
         "lai",
         "beis_met",
         "stage_gas_met",
+        "ustar",
+        "hfx",
+        "lh",
+        "qc",
     ],
     meta_fields=[],
 )
@@ -669,6 +674,14 @@ class Met3D:
         stage_gas_met: Optional :class:`StageGasMet2D` hourly STAGE inputs; when present
             the driver recomputes gas/NR `vd` and the stomatal HCHO bidi flux every sync
             step at the step midpoint (CMAQ `GET_DEPV`).
+        ustar: Optional 2D surface friction velocity (`METCRO2D: USTAR`), shape
+            `(ny, nx)` `[m s^-1]`, used for per-step `Kz` (`kz_per_step`).
+        hfx: Optional 2D surface sensible heat flux (`METCRO2D: HFX`), shape
+            `(ny, nx)` `[W m^-2]`, used with `lh` for exact CMAQ per-step `Kz`.
+        lh: Optional 2D surface latent heat flux (`METCRO2D: LH`/`QFX`), shape
+            `(ny, nx)` `[W m^-2]`, used with `hfx` for exact CMAQ per-step `Kz`.
+        qc: Optional 3D cloud liquid water mixing ratio (`METCRO3D: QC`), shape
+            `(nz, ny, nx)` `[kg kg^-1]`, used by per-step `Kz` when `cloud_met` is absent.
     """
 
     rhoj: jax.Array
@@ -708,6 +721,10 @@ class Met3D:
     lai: jax.Array | None = None
     beis_met: BeisMet2D | None = None
     stage_gas_met: StageGasMet2D | None = None
+    ustar: jax.Array | None = None
+    hfx: jax.Array | None = None
+    lh: jax.Array | None = None
+    qc: jax.Array | None = None
 
 
 def _get_airdens_3d(met: Met3D, *, dtype: Any = jnp.float64) -> jax.Array:
@@ -3952,6 +3969,12 @@ def run_3d_trajectory(
     differentiation (`jax.grad`) rematerializes internal transport, ROS3, and
     AERO states per sync step instead of retaining all intermediate activations.
 
+    Note on ``Kz``:
+        ``run_3d_trajectory`` (and ``step_3d``) take pre-built per-step ``Met3D``
+        slices and use the ``met.kz``, ``met.hol``, ``met.lcbl``, and ``met.convct``
+        they are given. For hourly-interpolated runs that recompute ``Kz`` at every
+        sync-step midpoint, use :func:`run_3d_hour` with ``kz_per_step=True``.
+
     Args:
         rtab: Compiled `RateTable` for the chemical mechanism.
         ktab: Compiled `KineticsTable` for the chemical mechanism.
@@ -4401,10 +4424,190 @@ def scale_met_biog_emissions(
     return replace(met, beis_met=replace(bm, biog_scale=bs))
 
 
+def _resolve_kz_ustar(met: Met3D) -> jax.Array | None:
+    """Return 2D surface friction velocity ``USTAR`` ``(ny, nx)`` ``[m s^-1]`` if present."""
+    if met.ustar is not None:
+        return met.ustar
+    if met.stage_gas_met is not None:
+        return met.stage_gas_met.ustar
+    if met.stage_aero_met is not None:
+        return met.stage_aero_met.ustar
+    if met.beis_met is not None:
+        return met.beis_met.ustar
+    return None
+
+
+def _resolve_kz_qc(met: Met3D) -> jax.Array | None:
+    """Return optional 3D cloud liquid water ``QC`` ``(nz, ny, nx)`` ``[kg kg^-1]`` if present."""
+    if met.qc is not None:
+        return met.qc
+    if met.cloud_met is not None:
+        return met.cloud_met.qc
+    return None
+
+
+def resolve_kz_per_step_mode(
+    setting: bool | str,
+    met: Met3D,
+    *,
+    label: str = "kz_per_step",
+) -> tuple[bool, str]:
+    """Resolve ``kz_per_step`` (``'auto'`` | ``True`` | ``False``) against a bundle sample.
+
+    Returns ``(enabled, source)`` where ``source`` is ``"hfx_lh"``,
+    ``"recovered_hol"``, or ``"hourly"``. Explicit ``True`` raises
+    ``ValueError`` when required inputs are missing; only ``"auto"`` falls back
+    to hourly ``Kz`` with one printed note.
+    """
+    if isinstance(setting, str):
+        s = setting.strip().lower()
+        if s == "auto":
+            mode: bool | Literal["auto"] = "auto"
+        elif s == "true":
+            mode = True
+        elif s == "false":
+            mode = False
+        else:
+            raise ValueError(f"{label} must be true, false, or 'auto', got {setting!r}.")
+    else:
+        mode = bool(setting)
+
+    if mode is False:
+        return False, "hourly"
+
+    has_hfx = met.hfx is not None
+    has_lh = met.lh is not None
+    if has_hfx != has_lh:
+        raise ValueError(
+            f"{label} requires both hfx and lh when either is provided, got "
+            f"hfx={'present' if has_hfx else 'None'}, lh={'present' if has_lh else 'None'}."
+        )
+
+    ustar = _resolve_kz_ustar(met)
+    if ustar is None:
+        if mode is True:
+            raise ValueError(
+                f"{label}=True requires USTAR in the hourly met bundle "
+                "(met.ustar, stage_gas_met.ustar, stage_aero_met.ustar, or beis_met.ustar), "
+                "but none was found. Re-preprocess the bundle or set kz_per_step: false."
+            )
+        print(
+            f"NOTE: {label}=auto -> off: bundle lacks USTAR for per-step Kz; "
+            "keeping hourly-interpolated Kz.",
+            flush=True,
+        )
+        return False, "hourly"
+
+    source = "hfx_lh" if (has_hfx and has_lh) else "recovered_hol"
+    return True, source
+
+
+def _recovered_heat_flux(met: Met3D) -> jax.Array:
+    """Recover combined buoyancy-flux proxy ``(hol/pbl) * thetav1 * ustar^3 * airdens1``.
+
+    Linear in surface ``HFX`` and ``LH`` so linearly interpolating it between
+    bounding hours and inverting at the step midpoint recovers midpoint ``MOLI``
+    for bundles (such as v3) that omit raw ``HFX`` and ``LH``.
+    """
+    ustar_raw = _resolve_kz_ustar(met)
+    if ustar_raw is None:
+        raise ValueError("kz_per_step requires USTAR in Met3D, but none was found.")
+    ta1 = jnp.asarray(met.temp, dtype=jnp.float64)[0]
+    pres1_pa = jnp.asarray(met.pres, dtype=jnp.float64)[0] * _CLD_STDATMPA
+    qv1 = jnp.asarray(met.h2o, dtype=jnp.float64)[0] * (1.0e-6 * _EDDY_MWWAT / _EDDY_MWAIR)
+    tv1 = compute_thetav(ta1, pres1_pa, qv1)
+    dens1 = _get_airdens_3d(met, dtype=jnp.float64)[0]
+    us = jnp.maximum(jnp.asarray(ustar_raw, dtype=jnp.float64), 1.0e-6)
+    pbl = jnp.asarray(met.pbl, dtype=jnp.float64)
+    hol = jnp.asarray(met.hol, dtype=jnp.float64)
+    pbl_pos = pbl > 1.0e-12
+    pbl_safe = jnp.where(pbl_pos, pbl, 1.0)
+    moli = jnp.where(pbl_pos, hol / pbl_safe, 0.0)
+    return moli * tv1 * (us ** 3) * dens1
+
+
+def _apply_online_kz(
+    met: Met3D,
+    grid: Grid3D,
+    *,
+    flux_mid: jax.Array | None = None,
+    out_dtype: Any = jnp.float64,
+) -> Met3D:
+    """Recompute ``kz``, ``hol``, ``lcbl``, and ``convct`` at the sync-step midpoint.
+
+    Matches CMAQ ``GET_MET`` (``ASX_DATA_MOD.F``) -> ``EDDYX`` (``eddyx.F``).
+    Always computes turbulence parameters in ``float64`` (even under
+    ``precision="mixed"``), then casts ``kz`` and ``hol`` to ``out_dtype``.
+    """
+    ustar_raw = _resolve_kz_ustar(met)
+    if ustar_raw is None:
+        raise ValueError("kz_per_step requires USTAR in Met3D, but none was found.")
+
+    ta = jnp.asarray(met.temp, dtype=jnp.float64)
+    pres_pa = jnp.asarray(met.pres, dtype=jnp.float64) * _CLD_STDATMPA
+    qv = jnp.asarray(met.h2o, dtype=jnp.float64) * (1.0e-6 * _EDDY_MWWAT / _EDDY_MWAIR)
+    dens = _get_airdens_3d(met, dtype=jnp.float64)
+    zf = jnp.asarray(met.zf, dtype=jnp.float64)
+    zh = jnp.asarray(met.zh, dtype=jnp.float64)
+    pbl = jnp.asarray(met.pbl, dtype=jnp.float64)
+    ustar = jnp.asarray(ustar_raw, dtype=jnp.float64)
+    u = jnp.asarray(met.u, dtype=jnp.float64)
+    v = jnp.asarray(met.v, dtype=jnp.float64)
+    qc_raw = _resolve_kz_qc(met)
+    qc = jnp.asarray(qc_raw, dtype=jnp.float64) if qc_raw is not None else None
+    purb = jnp.asarray(grid.purb, dtype=jnp.float64) if grid.purb is not None else None
+
+    if (met.hfx is None) != (met.lh is None):
+        raise ValueError("kz_per_step requires both met.hfx and met.lh when either is provided.")
+
+    if met.hfx is not None and met.lh is not None:
+        hfx = jnp.asarray(met.hfx, dtype=jnp.float64)
+        lh = jnp.asarray(met.lh, dtype=jnp.float64)
+        moli_override = None
+    else:
+        if flux_mid is None:
+            flux_mid = _recovered_heat_flux(met)
+        tv1 = compute_thetav(ta[0], pres_pa[0], qv[0])
+        us = jnp.maximum(ustar, 1.0e-6)
+        denom = jnp.maximum(tv1 * (us ** 3) * dens[0], 1.0e-30)
+        moli_override = jnp.asarray(flux_mid, dtype=jnp.float64) / denom
+        hfx = jnp.zeros_like(pbl, dtype=jnp.float64)
+        lh = jnp.zeros_like(pbl, dtype=jnp.float64)
+
+    eddy = compute_vdiff_met_from_mcip(
+        u=u,
+        v=v,
+        zf=zf,
+        zh=zh,
+        ta=ta,
+        pres_pa=pres_pa,
+        qv=qv,
+        dens=dens,
+        pbl=pbl,
+        ustar=ustar,
+        hfx=hfx,
+        lh=lh,
+        qc=qc,
+        purb=purb,
+        moli_override=moli_override,
+        minkz=True,
+        cstaguv=True,
+    )
+    return replace(
+        met,
+        kz=jnp.asarray(eddy.kz, dtype=out_dtype),
+        hol=jnp.asarray(eddy.hol, dtype=out_dtype),
+        lcbl=eddy.lcbl,
+        convct=eddy.convct,
+    )
+
+
 def _interp_met_3d(
     met_start: Met3D,
     met_end: Met3D | None,
     weight: jax.Array,
+    *,
+    recompute_pbl_flags: bool = True,
 ) -> Met3D:
     """Interpolate two bounding hourly `Met3D` PyTrees at fractional `weight in [0, 1]`.
 
@@ -4450,43 +4653,44 @@ def _interp_met_3d(
 
     met_interp = jax.tree_util.tree_map(_interp_leaf, ms_aligned, me_aligned)
 
-    # Match CMAQ ASX_DATA_MOD.F L1147-1174 (GET_MET): recompute LPBL (lcbl) and
-    # CONVCT from the interpolated step-midpoint PBL, ZF, THETAV, and HOL instead
-    # of nearest-hour selection. Switching lcbl to met_end at w >= 0.5 while pbl
-    # is linearly interpolated can leave pbl < zf[lcbl - 2], making ACM2's
-    # mdwn[lcbl - 1] = mbar * (pbl - zf[lcbl - 2]) / dzh negative (anti-mixing).
-    nz_interp = met_interp.zf.shape[0]
-    above_pbl = met_interp.pbl[None, :, :] < met_interp.zf
-    any_above = jnp.any(above_pbl, axis=0)
-    first_idx_0 = jnp.argmax(above_pbl, axis=0)
-    max_lcbl = max(nz_interp - 1, 1)
-    lcbl_interp = jnp.clip(
-        jnp.where(any_above, first_idx_0 + 1, max_lcbl),
-        1,
-        max_lcbl,
-    ).astype(jnp.int32)
-    if nz_interp > 3:
-        qv_01 = met_interp.h2o[:2] * (1.0e-6 * _EDDY_MWWAT / _EDDY_MWAIR)
-        tv_01 = compute_thetav(
-            met_interp.temp[:2],
-            met_interp.pres[:2] * _CLD_STDATMPA,
-            qv_01,
-        )
-        convct_interp = (
-            ((tv_01[0] - tv_01[1]) > _EDDY_CONVCT_EPS)
-            & (met_interp.hol < -0.02)
-            & (lcbl_interp > 3)
-        )
-    elif nz_interp >= 2:
-        convct_interp = (
-            met_interp.convct
-            & (met_interp.hol < -0.02)
-            & (lcbl_interp >= 2)
-            & (met_interp.pbl > met_interp.zf[0])
-        )
-    else:
-        convct_interp = jnp.zeros_like(met_interp.convct, dtype=jnp.bool_)
-    met_interp = replace(met_interp, lcbl=lcbl_interp, convct=convct_interp)
+    if recompute_pbl_flags:
+        # Match CMAQ ASX_DATA_MOD.F L1147-1174 (GET_MET): recompute LPBL (lcbl) and
+        # CONVCT from the interpolated step-midpoint PBL, ZF, THETAV, and HOL instead
+        # of nearest-hour selection. Switching lcbl to met_end at w >= 0.5 while pbl
+        # is linearly interpolated can leave pbl < zf[lcbl - 2], making ACM2's
+        # mdwn[lcbl - 1] = mbar * (pbl - zf[lcbl - 2]) / dzh negative (anti-mixing).
+        nz_interp = met_interp.zf.shape[0]
+        above_pbl = met_interp.pbl[None, :, :] < met_interp.zf
+        any_above = jnp.any(above_pbl, axis=0)
+        first_idx_0 = jnp.argmax(above_pbl, axis=0)
+        max_lcbl = max(nz_interp - 1, 1)
+        lcbl_interp = jnp.clip(
+            jnp.where(any_above, first_idx_0 + 1, max_lcbl),
+            1,
+            max_lcbl,
+        ).astype(jnp.int32)
+        if nz_interp > 3:
+            qv_01 = met_interp.h2o[:2] * (1.0e-6 * _EDDY_MWWAT / _EDDY_MWAIR)
+            tv_01 = compute_thetav(
+                met_interp.temp[:2],
+                met_interp.pres[:2] * _CLD_STDATMPA,
+                qv_01,
+            )
+            convct_interp = (
+                ((tv_01[0] - tv_01[1]) > _EDDY_CONVCT_EPS)
+                & (met_interp.hol < -0.02)
+                & (lcbl_interp > 3)
+            )
+        elif nz_interp >= 2:
+            convct_interp = (
+                met_interp.convct
+                & (met_interp.hol < -0.02)
+                & (lcbl_interp >= 2)
+                & (met_interp.pbl > met_interp.zf[0])
+            )
+        else:
+            convct_interp = jnp.zeros_like(met_interp.convct, dtype=jnp.bool_)
+        met_interp = replace(met_interp, lcbl=lcbl_interp, convct=convct_interp)
 
     # Match CMAQ rescld.F L469 / convcld_acm.F L921: MCIP accumulated precipitation
     # (RN, RC) is NOT linearly interpolated — hold constant at end-of-hour met_end.
@@ -4745,6 +4949,7 @@ def run_3d_hour(
     return_sanity_diagnostics: bool = False,
     chem_sort: ChemSortMode = "none",
     no_idx: int | None = None,
+    kz_per_step: bool = False,
 ) -> HourlyStepOutput:
     """Stream one hour (`n_steps` sync steps of `dt_sec`) without stacking history in VRAM.
 
@@ -4994,11 +5199,39 @@ def run_3d_hour(
         else None
     )
 
+    use_kz_per_step = bool(kz_per_step)
+    kz_flux_start: jax.Array | None = None
+    kz_flux_end: jax.Array | None = None
+    if use_kz_per_step:
+        resolve_kz_per_step_mode(True, met_start, label="kz_per_step")
+        if met_end is not None:
+            resolve_kz_per_step_mode(True, met_end, label="kz_per_step")
+        use_hfx_lh = (
+            met_start.hfx is not None
+            and met_start.lh is not None
+            and (met_end is None or (met_end.hfx is not None and met_end.lh is not None))
+        )
+        if not use_hfx_lh:
+            kz_flux_start = _recovered_heat_flux(met_start)
+            kz_flux_end = _recovered_heat_flux(met_end) if met_end is not None else kz_flux_start
+
     @jax.checkpoint
     def _scan_step(carry, w_in):
         w_k, ws_k, we_k = w_in
         st_cur, c_sum, nr_sum, a_sum, r_diag, s_diag, aod_sum, counts = carry
-        met_k = _interp_met_3d(met_start, met_end, w_k)
+        met_k = _interp_met_3d(
+            met_start,
+            met_end,
+            w_k,
+            recompute_pbl_flags=(not use_kz_per_step),
+        )
+        if use_kz_per_step:
+            flux_k = (
+                None
+                if kz_flux_start is None
+                else ((1.0 - w_k) * kz_flux_start + w_k * kz_flux_end)
+            )
+            met_k = _apply_online_kz(met_k, grid, flux_mid=flux_k, out_dtype=state_dtype)
         if met_k.beis_met is not None:
             met_k = _add_online_beis4(met_k, grid)
         if met_k.stage_gas_met is not None:
@@ -5498,6 +5731,11 @@ def _load_pytree_with_extras_npz(
     return jax.tree_util.tree_unflatten(treedef, loaded_leaves), extras
 
 
+_CHECKPOINT_META_LEGACY_DEFAULTS: dict[str, Any] = {
+    "kz_per_step": False,
+}
+
+
 def _validate_checkpoint_meta(
     meta_path: Path,
     expected_meta: Mapping[str, Any] | None,
@@ -5542,7 +5780,13 @@ def _validate_checkpoint_meta(
             if key == "n_hours" or key in ignored:
                 continue
             if key not in existing:
-                if require_all_expected:
+                if key in _CHECKPOINT_META_LEGACY_DEFAULTS:
+                    legacy_val = _CHECKPOINT_META_LEGACY_DEFAULTS[key]
+                    if legacy_val != cur_val:
+                        mismatches.append(
+                            f"{key}: checkpoint={legacy_val!r} (absent; legacy hourly default) != current={cur_val!r}"
+                        )
+                elif require_all_expected:
                     mismatches.append(f"{key}: missing in checkpoint (current={cur_val!r})")
             elif existing[key] != cur_val:
                 mismatches.append(f"{key}: checkpoint={existing[key]!r} != current={cur_val!r}")

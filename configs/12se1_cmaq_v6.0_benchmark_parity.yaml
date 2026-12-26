@@ -94,6 +94,7 @@ run:
     online_aero_depv: true           # Online STAGE Emerson (2020) aerosol Vd
     abflux: true                     # CTM_ABFLUX=Y (if present in bundle)
     sfc_hono: true                   # CTM_SFC_HONO=Y (coupled surface 2 NO2 -> HONO + HNO3)
+    kz_per_step: auto                # Recompute Kz, MOLI/HOL, KZMIN, LPBL, CONVCT every sync step (CMAQ GET_MET -> EDDYX)
     isorropia_reverse_bugfix: false   # true = fix CMAQ v6.0's coarse-mode ISORROPIA reverse bug; false reproduces CMAQ
     aero_icbc_check: true            # CMAQ CHECK_AERO_ICBC (AERO_DATA.F) on IC at new start and BC each sync step
     bc_aero_m2wet: false             # BC_AERO_M2WET=F (dry boundary-condition M2)
@@ -169,6 +170,7 @@ verify:
   start_hour: 16
   hours: 2
   sfc_hono: true
+  kz_per_step: auto
   isorropia_reverse_bugfix: false   # true = fix CMAQ v6.0's coarse-mode ISORROPIA reverse bug; false reproduces CMAQ
   objective: o3_pm25                 # o3 | pm25 | o3_pm25
   ctrl_species: ["NO", "NO2", "SO2", "NH3"]

@@ -69,6 +69,7 @@ from cmaq_jax.driver_3d import (
     _save_ros3_diag_npz_atomic,
     _save_state3d_npz_atomic,
     cast_state3d_for_precision,
+    resolve_kz_per_step_mode,
     run_3d_hour,
     run_hourly_adjoint,
     run_hourly_hvp,
@@ -1240,6 +1241,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--kz-per-step",
+        type=parse_bool_or_auto,
+        default="auto",
+        help=(
+            "Recompute vertical eddy diffusivity (Kz), MOLI/HOL, KZMIN, LPBL, and CONVCT at every "
+            "sync-step midpoint from time-interpolated met (CMAQ GET_MET -> EDDYX). "
+            "'auto' (default) turns it on whenever the bundle provides USTAR (with HFX/LH or HOL) "
+            "and prints one note otherwise; true requires those inputs; false uses hourly-interpolated Kz."
+        ),
+    )
+    p.add_argument(
         "--objective",
         type=str,
         choices=("o3_pm25", "o3", "pm25", "species", "ddep", "wdep"),
@@ -1763,6 +1775,9 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             raise ValueError(
                 "--enable-sfc-hono requires LAI in hourly met bundles (met.lai or stage_aero_met.lai)."
             )
+    kz_per_step_enabled, kz_per_step_source = resolve_kz_per_step_mode(
+        args.kz_per_step, met_peek, label="kz_per_step"
+    )
     if (not abflux_enabled) and state0.abflux_state is not None:
         state0 = dataclasses.replace(state0, abflux_state=None)
     if cldproc_enabled:
@@ -1846,6 +1861,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "enable_cldproc": bool(cldproc_enabled),
         "enable_pvo3": bool(pvo3_enabled),
         "enable_sfc_hono": bool(sfc_hono_enabled),
+        "kz_per_step": bool(kz_per_step_enabled),
         "isorropia_reverse_bugfix": bool(args.isorropia_reverse_bugfix),
         "isorropia_sulfate_poor": str(args.isorropia_sulfate_poor),
         "aero_icbc_check": bool(args.aero_icbc_check),
@@ -1879,10 +1895,19 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
 
     def _strip_disabled_met(m: Met3D, *, hour_idx: int | None = None) -> Met3D:
         if (not cldproc_enabled) and (not phot_cloud_optics_enabled) and m.cloud_met is not None:
+            if kz_per_step_enabled and m.qc is None:
+                m = dataclasses.replace(m, qc=m.cloud_met.qc)
             m = dataclasses.replace(m, cloud_met=None)
         if (not online_aero_depv_enabled) and m.stage_aero_met is not None:
             if sfc_hono_enabled and m.lai is None:
                 m = dataclasses.replace(m, lai=m.stage_aero_met.lai)
+            if (
+                kz_per_step_enabled
+                and m.ustar is None
+                and m.stage_gas_met is None
+                and m.beis_met is None
+            ):
+                m = dataclasses.replace(m, ustar=m.stage_aero_met.ustar)
             m = dataclasses.replace(m, stage_aero_met=None)
         if (not abflux_enabled) and m.stage_bidi_met is not None:
             m = dataclasses.replace(m, stage_bidi_met=None)
@@ -1974,6 +1999,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                 args.mode == "forward"
                 and bool(getattr(getattr(args, "sanity", None), "enabled", True))
             ),
+            kz_per_step=kz_per_step_enabled,
         )
 
     init_state_source = (
@@ -2006,7 +2032,9 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         f"phot_cld={phot_cloud_optics_enabled}[acm={phot_use_acm_cloud}], "
         f"phot_aero={phot_aero_optics_enabled}, "
         f"online_aero_depv={online_aero_depv_enabled}, abflux={abflux_enabled}, "
-        f"pvo3={pvo3_enabled}, sfc_hono={sfc_hono_enabled}, isorropia_reverse_bugfix={args.isorropia_reverse_bugfix}, "
+        f"pvo3={pvo3_enabled}, sfc_hono={sfc_hono_enabled}, "
+        f"kz_per_step={kz_per_step_enabled}[{kz_per_step_source}], "
+        f"isorropia_reverse_bugfix={args.isorropia_reverse_bugfix}, "
         f"isorropia_sulfate_poor={args.isorropia_sulfate_poor}, "
         f"aqchem_smooth_ph={aqchem_smooth_ph}, volinorg_stop_grad_coarse_rev={volinorg_stop_grad_coarse_rev})",
         flush=True,
@@ -2068,6 +2096,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "abflux_enabled": abflux_enabled,
         "pvo3_enabled": pvo3_enabled,
         "sfc_hono_enabled": sfc_hono_enabled,
+        "kz_per_step": bool(kz_per_step_enabled),
+        "kz_per_step_source": kz_per_step_source,
         "isorropia_reverse_bugfix": bool(args.isorropia_reverse_bugfix),
         "isorropia_sulfate_poor": str(args.isorropia_sulfate_poor),
         "aero_icbc_check": bool(args.aero_icbc_check),

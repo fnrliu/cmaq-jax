@@ -1733,6 +1733,14 @@ def save_hourly_met_bundle(
         payload["pvo3_gc"] = np.asarray(met.pvo3_gc, dtype=np.float64)
     if met.lai is not None:
         payload["lai"] = np.asarray(met.lai, dtype=dtype)
+    if met.ustar is not None:
+        payload["ustar"] = np.asarray(met.ustar, dtype=dtype)
+    if met.hfx is not None:
+        payload["hfx"] = np.asarray(met.hfx, dtype=dtype)
+    if met.lh is not None:
+        payload["lh"] = np.asarray(met.lh, dtype=dtype)
+    if met.qc is not None and met.cloud_met is None:
+        payload["qc"] = np.asarray(met.qc, dtype=dtype)
 
     if compress:
         np.savez_compressed(out_path, **payload)
@@ -1881,6 +1889,10 @@ def load_hourly_met_bundle(
             lai=jnp.asarray(data["lai"], dtype=jnp.float64) if "lai" in data else None,
             beis_met=_unpack_beis_met_payload(data),
             stage_gas_met=_unpack_stage_gas_met_payload(data),
+            ustar=jnp.asarray(data["ustar"], dtype=jnp.float64) if "ustar" in data else None,
+            hfx=jnp.asarray(data["hfx"], dtype=jnp.float64) if "hfx" in data else None,
+            lh=jnp.asarray(data["lh"], dtype=jnp.float64) if "lh" in data else None,
+            qc=jnp.asarray(data["qc"], dtype=jnp.float64) if "qc" in data else None,
         )
 
 
@@ -6099,6 +6111,14 @@ def preprocess_cmaq_netcdf_case(
                             dtype=jnp.float64,
                         )
                         if "LAI" in mf_m2d.variables
+                        else None
+                    ),
+                    ustar=jnp.asarray(ustar, dtype=jnp.float64),
+                    hfx=jnp.asarray(hfx, dtype=jnp.float64),
+                    lh=jnp.asarray(lh, dtype=jnp.float64),
+                    qc=(
+                        jnp.asarray(qc, dtype=jnp.float64)
+                        if (qc is not None and cloud_met is None)
                         else None
                     ),
                 )

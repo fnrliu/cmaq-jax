@@ -52,6 +52,7 @@ from cmaq_jax.driver_3d import (
     _atomic_write_json,
     _normalize_state3d,
     cast_state3d_for_precision,
+    resolve_kz_per_step_mode,
     run_3d_hour,
 )
 from cmaq_jax.aero_data import check_aero_icbc
@@ -126,6 +127,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Enable CTM_SFC_HONO surface heterogeneous HONO (default: True, matching benchmark & HVP config).",
+    )
+    p.add_argument(
+        "--kz-per-step",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Recompute Kz, MOLI/HOL, KZMIN, LPBL, and CONVCT every sync step from time-interpolated met "
+            "(default: True, matching benchmark & HVP config). Pass --no-kz-per-step for legacy hourly Kz."
+        ),
     )
     p.add_argument(
         "--aqchem-smooth-ph",
@@ -295,6 +305,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         and (met_peek.pvo3_gc is not None)
     )
     sfc_hono_enabled = bool(args.enable_sfc_hono)
+    kz_per_step_enabled, kz_per_step_source = resolve_kz_per_step_mode(
+        bool(args.kz_per_step), met_peek, label="kz_per_step"
+    )
 
     if (not abflux_enabled) and state0.abflux_state is not None:
         state0 = dataclasses.replace(state0, abflux_state=None)
@@ -304,10 +317,19 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
 
     def _strip_disabled_met(m: Met3D) -> Met3D:
         if (not cldproc_enabled) and (not phot_cloud_optics_enabled) and m.cloud_met is not None:
+            if kz_per_step_enabled and m.qc is None:
+                m = dataclasses.replace(m, qc=m.cloud_met.qc)
             m = dataclasses.replace(m, cloud_met=None)
         if (not online_aero_depv_enabled) and m.stage_aero_met is not None:
             if sfc_hono_enabled and m.lai is None:
                 m = dataclasses.replace(m, lai=m.stage_aero_met.lai)
+            if (
+                kz_per_step_enabled
+                and m.ustar is None
+                and m.stage_gas_met is None
+                and m.beis_met is None
+            ):
+                m = dataclasses.replace(m, ustar=m.stage_aero_met.ustar)
             m = dataclasses.replace(m, stage_aero_met=None)
         if (not abflux_enabled) and m.stage_bidi_met is not None:
             m = dataclasses.replace(m, stage_bidi_met=None)
@@ -430,6 +452,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             precision=args.precision,
             return_ros3_diagnostics=True,
             aero_icbc_check=args.aero_icbc_check,
+            kz_per_step=kz_per_step_enabled,
         )
         o3_obj = _compute_objective(
             hr_out,
@@ -458,7 +481,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
 
     dev = jax.devices()[0]
     print("=== CMAQ-JAX Brute-Force Forward Sweep (HVP Curvature Validation) ===", flush=True)
-    print(f"Device    : {dev} (precision={args.precision}, aqchem_smooth_ph={args.aqchem_smooth_ph}, sfc_hono={sfc_hono_enabled})", flush=True)
+    print(
+        f"Device    : {dev} (precision={args.precision}, aqchem_smooth_ph={args.aqchem_smooth_ph}, "
+        f"sfc_hono={sfc_hono_enabled}, kz_per_step={kz_per_step_enabled}[{kz_per_step_source}])",
+        flush=True,
+    )
     print(f"Window    : hours {args.start_hour}..{args.start_hour + n_hours - 1} ({n_hours}h), obj_hours={active_obj_hours[0]}..{active_obj_hours[-1]}", flush=True)
     print(f"Receptor  : {receptor_meta}", flush=True)
     print(f"Scenarios : {len(scenarios)} total -> {[s[0] for s in scenarios]}", flush=True)
@@ -542,6 +569,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
                 "isorropia_reverse_bugfix": bool(args.isorropia_reverse_bugfix),
                 "isorropia_sulfate_poor": str(args.isorropia_sulfate_poor),
                 "enable_sfc_hono": bool(sfc_hono_enabled),
+                "kz_per_step": bool(kz_per_step_enabled),
+                "kz_per_step_source": kz_per_step_source,
                 "hadv_cfl": float(args.hadv_cfl),
                 "enable_pvo3": bool(pvo3_enabled),
                 "chunks": {

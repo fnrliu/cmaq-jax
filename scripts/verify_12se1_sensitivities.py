@@ -59,6 +59,7 @@ from cmaq_jax.driver_3d import (
     Met3D,
     State3D,
     _normalize_state3d,
+    resolve_kz_per_step_mode,
     run_3d_hour,
     run_hourly_adjoint,
     run_hourly_hvp,
@@ -297,6 +298,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "true requires those inputs; false turns it off (CMAQ's code default)."
         ),
     )
+    p.add_argument(
+        "--kz-per-step",
+        type=parse_bool_or_auto,
+        default="auto",
+        help=(
+            "Recompute vertical eddy diffusivity (Kz), MOLI/HOL, KZMIN, LPBL, and CONVCT at every "
+            "sync-step midpoint from time-interpolated met (CMAQ GET_MET -> EDDYX). "
+            "'auto' (default) turns it on whenever the bundle provides USTAR (with HFX/LH or HOL) "
+            "and prints one note otherwise; true requires those inputs; false uses hourly-interpolated Kz."
+        ),
+    )
     p.add_argument("--objective", type=str, choices=("o3_pm25", "o3", "pm25", "species"), default="o3_pm25")
     p.add_argument(
         "--objective-species",
@@ -492,6 +504,9 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             raise ValueError(
                 "--enable-sfc-hono requires LAI in hourly met bundles (met.lai or stage_aero_met.lai)."
             )
+    kz_per_step_enabled, kz_per_step_source = resolve_kz_per_step_mode(
+        args.kz_per_step, met_peek, label="kz_per_step"
+    )
     if (not abflux_enabled) and state0.abflux_state is not None:
         state0 = dataclasses.replace(state0, abflux_state=None)
     if cldproc_enabled:
@@ -538,17 +553,35 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         me = loader.load_hour(h + 1) if (h + 1) < n_avail else ms
         if (not cldproc_enabled) and (not phot_cloud_optics_enabled):
             if ms.cloud_met is not None:
+                if kz_per_step_enabled and ms.qc is None:
+                    ms = dataclasses.replace(ms, qc=ms.cloud_met.qc)
                 ms = dataclasses.replace(ms, cloud_met=None)
             if me.cloud_met is not None:
+                if kz_per_step_enabled and me.qc is None:
+                    me = dataclasses.replace(me, qc=me.cloud_met.qc)
                 me = dataclasses.replace(me, cloud_met=None)
         if not online_aero_depv_enabled:
             if ms.stage_aero_met is not None:
                 if sfc_hono_enabled and ms.lai is None:
                     ms = dataclasses.replace(ms, lai=ms.stage_aero_met.lai)
+                if (
+                    kz_per_step_enabled
+                    and ms.ustar is None
+                    and ms.stage_gas_met is None
+                    and ms.beis_met is None
+                ):
+                    ms = dataclasses.replace(ms, ustar=ms.stage_aero_met.ustar)
                 ms = dataclasses.replace(ms, stage_aero_met=None)
             if me.stage_aero_met is not None:
                 if sfc_hono_enabled and me.lai is None:
                     me = dataclasses.replace(me, lai=me.stage_aero_met.lai)
+                if (
+                    kz_per_step_enabled
+                    and me.ustar is None
+                    and me.stage_gas_met is None
+                    and me.beis_met is None
+                ):
+                    me = dataclasses.replace(me, ustar=me.stage_aero_met.ustar)
                 me = dataclasses.replace(me, stage_aero_met=None)
         if not abflux_enabled:
             if ms.stage_bidi_met is not None:
@@ -617,6 +650,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                 cld_conv_batch_size=args.cld_conv_batch_size,
                 aqchem_max_substeps=args.aqchem_max_substeps,
                 aqchem_smooth_ph=smooth_ph,
+                kz_per_step=kz_per_step_enabled,
             )
         return _hour_step_ctrl
 
@@ -694,6 +728,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         f"cldproc={cldproc_enabled}, phot_cld={phot_cloud_optics_enabled}[acm={phot_use_acm_cloud}], "
         f"online_aero_depv={online_aero_depv_enabled}, abflux={abflux_enabled}, "
         f"pvo3={pvo3_enabled}, sfc_hono={sfc_hono_enabled}, "
+        f"kz_per_step={kz_per_step_enabled}[{kz_per_step_source}], "
         f"volinorg_stop_grad_coarse_rev={volinorg_stop_grad_coarse_rev}",
         flush=True,
     )
@@ -972,6 +1007,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "abflux_enabled": abflux_enabled,
         "pvo3_enabled": pvo3_enabled,
         "sfc_hono_enabled": sfc_hono_enabled,
+        "kz_per_step": bool(kz_per_step_enabled),
+        "kz_per_step_source": kz_per_step_source,
         "isorropia_reverse_bugfix": bool(args.isorropia_reverse_bugfix),
         "isorropia_sulfate_poor": str(args.isorropia_sulfate_poor),
         "volinorg_stop_grad_coarse_rev": bool(volinorg_stop_grad_coarse_rev),

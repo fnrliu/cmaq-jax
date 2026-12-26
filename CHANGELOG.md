@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Closer to CMAQ v6.0
+
+- Vertical eddy diffusivity (`Kz`), `MOLI`/`HOL`, `KZMIN`, `LPBL`, and `CONVCT` are now computed at every sync-step midpoint from time-interpolated meteorology (matching CMAQ `GET_MET -> EDDYX`), controlled by the YAML key `kz_per_step` (default `auto`: on whenever `USTAR` is available; `false` restores hourly-interpolated `Kz`). New bundles store `USTAR`, `HFX`, and `LH` for exact `ASX_DATA_MOD.F` stability; existing v3 bundles work without rebuilding by interpolating the virtual heat flux recovered from stored hourly `HOL`.
+
 ## v1.1.0 (2026-12-26)
 
 ### Faster forward runs
