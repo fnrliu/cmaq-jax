@@ -493,6 +493,9 @@ def test_spatial_receptor_adjoint_and_objective_hours(tmp_path: Path) -> None:
                 chem_chunk_size=9, vdiff_n_substeps=2, hadv_n_substeps=1, hdiff_n_substeps=1,
                 enable_aero=False, phot_table=phot_table, optics_table=optics_table,
                 o3_idx=o3_idx, no2_idx=no2_idx, enable_inline_phot=True, phot_chunk_y=1,
+                kz_per_step=bool(adj_res["kz_per_step"]),
+                solar_per_step=bool(adj_res["solar_per_step"]),
+                phot_surface_albedo=bool(adj_res["phot_surface_albedo"]),
             )
             h2 = run_3d_hour(
                 model.rtab, model.ktab, h1.state_end, m2, loader.grid, met_end=m3,
@@ -500,6 +503,9 @@ def test_spatial_receptor_adjoint_and_objective_hours(tmp_path: Path) -> None:
                 chem_chunk_size=9, vdiff_n_substeps=2, hadv_n_substeps=1, hdiff_n_substeps=1,
                 enable_aero=False, phot_table=phot_table, optics_table=optics_table,
                 o3_idx=o3_idx, no2_idx=no2_idx, enable_inline_phot=True, phot_chunk_y=1,
+                kz_per_step=bool(adj_res["kz_per_step"]),
+                solar_per_step=bool(adj_res["solar_per_step"]),
+                phot_surface_albedo=bool(adj_res["phot_surface_albedo"]),
             )
             return float(h2.aconc[0, 0, 1, o3_idx] * 1.0e3)
 
