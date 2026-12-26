@@ -6,7 +6,7 @@ authors:
   - family-names: Liu
     given-names: Jiachen
     affiliation: Independent Researcher
-version: 1.1.0
+version: 1.1.1
 date-released: "2026-12-26"
 license: MIT
 repository-code: "https://github.com/fnrliu/cmaq-jax"

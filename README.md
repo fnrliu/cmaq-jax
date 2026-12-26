@@ -119,7 +119,7 @@ If you use CMAQ-JAX in your research, please cite this software using [`CITATION
 @software{liu2026cmaqjax,
   author       = {Liu, Jiachen},
   title        = {{CMAQ-JAX}: Differentiable 3D GPU-Native Atmospheric Chemical Transport Model in JAX},
-  version      = {1.1.0},
+  version      = {1.1.1},
   year         = {2026},
   url          = {https://github.com/fnrliu/cmaq-jax},
   license      = {MIT}

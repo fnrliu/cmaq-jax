@@ -1,10 +1,23 @@
 # Changelog
 
-## Unreleased
+## v1.1.1
+
+Concentrations change slightly from v1.1.0 because of the physics parity updates below (including photolysis dry-air density, which is always on).
 
 ### Closer to CMAQ v6.0
 
-- Vertical eddy diffusivity (`Kz`), `MOLI`/`HOL`, `KZMIN`, `LPBL`, and `CONVCT` are now computed at every sync-step midpoint from time-interpolated meteorology (matching CMAQ `GET_MET -> EDDYX`), controlled by the YAML key `kz_per_step` (default `auto`: on whenever `USTAR` is available; `false` restores hourly-interpolated `Kz`). New bundles store `USTAR`, `HFX`, and `LH` for exact `ASX_DATA_MOD.F` stability; existing v3 bundles work without rebuilding by interpolating the virtual heat flux recovered from stored hourly `HOL`.
+- **Per-step vertical mixing (`kz_per_step`):** Vertical eddy diffusivity (`Kz`), `MOLI`/`HOL`, `KZMIN`, `LPBL`, and `CONVCT` are now computed in `float64` at every sync-step midpoint from time-interpolated meteorology (matching CMAQ `GET_MET -> EDDYX`), controlled by `kz_per_step` (default `auto`: on whenever `USTAR` is available; `true` requires those inputs; `false` restores hourly-interpolated `Kz`). New bundles store `USTAR`, `HFX`, and `LH` for exact `ASX_DATA_MOD.F` stability; existing v3 bundles work without rebuilding by interpolating the virtual heat flux recovered from stored hourly `HOL`.
+- **ISORROPIA II crustal-rich subcase P13 (`isorropia_p13`):** Added CMAQ v6.0 `CALCP13`/`FUNCP13` parity for sulfate-poor crustal-rich cells (`(Ca+K+Mg)/SO4 > 2`), now the default (`isorropia_p13: cmaq`); `isorropia_p13: exact` remains available for simultaneous equilibrium.
+- **Per-step solar zenith angle (`solar_per_step`):** Photolysis (`solar_geometry` / `GETZEN2`, `lsunlight`, and Earth–Sun distance `rsqd`) and cloud chemistry (`ASX_DATA_MOD -> czangle`) now evaluate solar geometry at every sync-step midpoint instead of interpolating hourly `cos_sza`, controlled by `solar_per_step` (default `auto`: on when grid `lat`/`lon` and `solar_jdate` are present; `true` requires them; `false` restores hourly-interpolated `cos_sza`).
+- **Per-step photolysis spectral surface albedo (`phot_surface_albedo`):** Ported CMAQ `PHOTOLYSIS_ALBEDO.F` (`INITIALIZE_ALBEDO` / `GET_ALBEDO` with zenith, seasonal, snow, and sea-ice adjustments, `0.8` zenith floor, `MAXIMUM_ALBEDO` cap, and `PHOT_OPTICS.dat` class maps for `NLCD40`, `NLCD50`, `MODIS`, and `USGS24`). New preprocessing stores collapsed land-use reference weights (`phot_alb_ref`, `phot_alb_scheme`) in `grid.npz`; `tools/add_phot_albedo_to_bundle.py` adds them (along with daily OMI maps) to an existing v3 bundle non-destructively (`grid_with_albedo.npz`). Controlled by `phot_surface_albedo` (default `auto`: falls back to the fixed albedo with a `WARNING` if missing; `true` requires `phot_alb_ref`; `false` keeps the fixed albedo).
+- **OMI ozone column timing (`phot_o3_column_timing`):** Added CMAQ `o3totcol.f` daily-map timing (`phot_o3_column_timing: cmaq`, default) alongside time-interpolated maps (`interpolate`, which selects bracketing maps at each time). Like `isorropia_p13`, `cmaq` reproduces a CMAQ quirk for parity: `o3totcol.f` updates its map pair only on UTC date changes and extrapolates linearly (`x1 > 1`) after ~12 UTC. Preprocessed `grid.npz` (or `tools/add_phot_albedo_to_bundle.py`) stores the regridded 00 UTC daily map pairs so midnight transitions switch cleanly and mid-day restarts stay invariant; missing maps fall back to hourly-interpolated `phot_total_o3_col` with a `WARNING`.
+- **Seasonal minimum stratospheric O3 fraction (`SEAS_STRAT_O3_MIN.F`):** Ported `SEASONAL_STRAT_O3` (including CMAQ's `MBAR_PER_PA = 9.86923267e-3` factor for `VGTOP`), replacing the hardcoded `0.55` constant in `phot_3d_step` and computing `MIN_STRATO3_FRAC` once per UTC date outside the jitted step.
+- **Photolysis dry-air density (`phot.F`):** `_run_phot` now passes `_get_airdens_3d(m_in) * DENS_CONV` (`DENS * DENS_CONV`, matching CMAQ `BLKDENS`) to `phot_3d_step` instead of computing moist ideal-gas density from `P` and `T` (~2.6% higher at the surface). This is always active and slightly increases photolysis rates with density-dependent quantum yields (e.g., acetone, `ALD2`, `MGLY`, `ACRO`, `FORM`, and `O3 -> O1D`).
+
+### Diagnostics & Guardrails
+
+- **Defaults-in-use report:** Run headers and `run_summary.json` (`defaults_in_use`) now list every missing bundle physics input that was replaced by a default or fallback, along with the value used.
+- **Checkpoint compatibility checks:** Reusing forward checkpoints saved with a different `kz_per_step`, `isorropia_p13`, `solar_per_step`, `phot_surface_albedo`, or `phot_o3_column_timing` setting is now refused (older checkpoints without those keys count as their v1.1.0 behavior).
 
 ## v1.1.0 (2026-12-26)
 

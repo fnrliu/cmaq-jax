@@ -41,7 +41,7 @@ Simulation & Sensitivity Outputs
 ### Why `.npz` Bundles?
 1. **Clean CPU/GPU split:** Heavy I/O API NetCDF parsing, `DESID` emission stream mapping, `PT3D` Briggs plume rise, `HRNO` soil NO, `SSEMIS`, `MGEMIS` marine DMS, `LTNG`, and `WBDUST` run once on a CPU node; GPU nodes only stream NumPy arrays (about `230 MB/hour` for the v3 `12SE1` bundle: `11.3 GB` over 49 hourly files) with background prefetching.
 2. **Differentiable control exposure:** Preprocessed hourly emissions (`emis`, `nr_emis`, `aero_emis`) enter `driver_3d.py` as clean JAX arrays, enabling exact 1st- and 2nd-order sensitivities w.r.t. domain-wide or 2D spatially resolved emissions.
-3. **Online feedbacks kept live on GPU:** Inline photolysis (`PHOT` + `PHOT_CLD` + aerosol optics), per-step vertical eddy diffusivity `Kz` (`GET_MET -> EDDYX`), `BEIS4` BVOCs and `STAGE` gas `Vd` every sync step (as CMAQ's `GET_BEIS`/`GET_DEPV`), `STAGE` Emerson (2020) aerosol `Vd`, `ABFLUX` EPIC `NH3` bidirectional soil-canopy exchange, `CLDPROC`/`AQCHEM`, `HETCHEM`, `ROS3`, and `AERO7` all run **online** inside the differentiable GPU step.
+3. **Online feedbacks kept live on GPU:** Inline photolysis (`PHOT` + `PHOT_CLD` + aerosol optics + per-step solar geometry, spectral surface albedo, OMI daily-map timing, seasonal `MIN_STRATO3_FRAC`, and dry-air density), per-step vertical eddy diffusivity `Kz` (`GET_MET -> EDDYX`), `BEIS4` BVOCs and `STAGE` gas `Vd` every sync step (as CMAQ's `GET_BEIS`/`GET_DEPV`), `STAGE` Emerson (2020) aerosol `Vd`, `ABFLUX` EPIC `NH3` bidirectional soil-canopy exchange, `CLDPROC`/`AQCHEM`, `HETCHEM`, `ROS3`, and `AERO7` all run **online** inside the differentiable GPU step.
 
 ---
 
@@ -68,16 +68,18 @@ A bundle built by the current preprocessor is the v3 bundle; check its `BUNDLE_M
 
 ```text
 bundle_12se1_48h/
-├── grid.npz                # dx1, dx2 [m], x3face (nz+1,), msfd2 (ny+1, nx+1)
+├── grid.npz                # dx1, dx2 [m], x3face (nz+1,), msfd2, lat/lon, purb, phot_alb_ref/scheme, phot_omi_* daily maps
 ├── init_state.npz          # Initial State3D (conc, aero mass/num/srf, nr_conc, abflux_state)
 ├── resolved_config.json    # Exact preprocessing options recorded automatically
-├── BUNDLE_MANIFEST.txt     # Human-readable summary of inputs and physics (e.g. MGEMIS, per-step BEIS4/STAGE)
+├── BUNDLE_MANIFEST.txt     # Human-readable summary of inputs and physics (e.g. MGEMIS, per-step BEIS4/STAGE, phot albedo/OMI)
 ├── beis_soilout.npz        # Soil NO restart state (when soil NO is enabled)
 └── hourly/
-    ├── hour_0000.npz       # Met3D arrays for hour 0 (winds, rhoj, T, P, emis, vd, phot_met, cloud_met, ...)
+    ├── hour_0000.npz       # Met3D arrays for hour 0 (winds, rhoj, T, P, emis, vd, phot_met, cloud_met, ustar/hfx/lh, ...)
     ├── hour_0001.npz
     └── ...                 # N+1 frames for an N-hour run (hour N provides met_end interpolation)
 ```
+
+> **Patching an existing v3 bundle without rebuilding hourly files:** Existing v3 bundles lack `phot_alb_ref` (land-use albedo weights) and `phot_omi_*` (daily OMI ozone maps) in `grid.npz`. Run `python tools/add_phot_albedo_to_bundle.py <config.yaml>` (pointing to the v3 bundle and `LUFRAC_CRO`) to write `grid_with_albedo.npz` and `BUNDLE_MANIFEST_with_albedo.txt` beside the untouched originals, then use that updated `grid.npz` (e.g., via a symlinked bundle directory or local copy).
 
 ---
 
@@ -126,7 +128,7 @@ Three helper scripts keep ordinary command-line flags:
 | `scripts/view_npz.py` | Quick inspection and plots of bundles and outputs. | `python scripts/view_npz.py ./outputs/fwd_48h --species O3 --hour 18 --out o3_h18.png` |
 | `scripts/verify_hvp_bruteforce_sweep.py` | Brute-force forward emission sweep that checks HVP curvature. | See section 2 of [SENSITIVITY_ATLANTA.md](SENSITIVITY_ATLANTA.md). |
 
-`export_netcdf.py` and `view_npz.py` only post-process existing outputs, so their flags never overlap with model options. `verify_hvp_bruteforce_sweep.py` is different: it **runs the model**, with its physics and solver settings given as flags. Keep those flags consistent by hand with the HVP config being checked (`precision`, `rtol`/`atol`/`ros3_max_steps`, `isorropia_reverse_bugfix`, `sfc_hono`, `kz_per_step`, `aqchem_smooth_ph`, receptor and objective window). Moving it to YAML is planned.
+`export_netcdf.py` and `view_npz.py` only post-process existing outputs, so their flags never overlap with model options. `verify_hvp_bruteforce_sweep.py` is different: it **runs the model**, with its physics and solver settings given as flags. Keep those flags consistent by hand with the HVP config being checked (`precision`, `rtol`/`atol`/`ros3_max_steps`, `isorropia_reverse_bugfix`, `isorropia_p13`, `sfc_hono`, `kz_per_step`, `solar_per_step`, `phot_surface_albedo`, `phot_o3_column_timing`, `aqchem_smooth_ph`, receptor and objective window). Moving it to YAML is planned.
 
 ### Execution Modes (`run.mode`)
 
@@ -260,6 +262,9 @@ See annotated templates in [`configs/12se1_cmaq_v6.0_benchmark_parity.yaml`](../
 | `isorropia_p13` | ISORROPIA II forward `CALCP13` | `"cmaq"` | `"cmaq"` reproduces CMAQ v6.0's `CALCP13` in crustal-rich subcase P13 (sulfate-poor, `(Ca+K+Mg)/SO4 > 2`), holding the chloride and nitrate of its pre-allocated Na, Ca, K and Mg salts as non-volatile; `"exact"` solves the exact simultaneous gas-aerosol equilibrium there. |
 | `sfc_hono` | `CTM_SFC_HONO` | `auto` | Coupled surface heterogeneous `2 NO2 -> HONO + HNO3` reaction in `VDIFF`. `auto` turns it on, as in the EPA run scripts, whenever the bundle has `PURB` and `LAI` (every MCIP-derived bundle does) and prints a note otherwise; `true` requires those inputs; `false` turns it off (CMAQ's code default). |
 | `kz_per_step` | `GET_MET` -> `EDDYX` timing | `auto` | Recompute `MOLI`, `HOL`, `KZMIN`, `LPBL`, `CONVCT`, and `Kz` at every sync-step midpoint from time-interpolated met (in `float64`, then cast to the transport dtype). Uses `HFX` and `LH` when stored in the bundle, or recovers their combined buoyancy flux from hourly `HOL` on existing v3 bundles. `auto` turns it on whenever `USTAR` is present and prints one note otherwise; `true` requires those inputs; `false` uses hourly-interpolated `Kz`. |
+| `solar_per_step` | `GETZEN2` (phot) & `CZANGLE` (cloud) | `auto` | Evaluate solar zenith angle at every sync-step midpoint for inline photolysis (`solar_geometry`, `lsunlight`, Earth–Sun distance `rsqd`) and cloud chemistry (`ASX_DATA_MOD -> czangle`), instead of interpolating hourly `cos_sza`. `auto` turns it on whenever `grid.lat`/`lon` and `solar_jdate` are present; `true` requires them; `false` uses hourly-interpolated `cos_sza`. |
+| `phot_surface_albedo` | `PHOTOLYSIS_ALBEDO.F` (`GET_ALBEDO`) | `auto` | Compute per-step spectral surface albedo from collapsed land-use reference weights (`grid.phot_alb_ref`, `grid.phot_alb_scheme`) with CMAQ's zenith, seasonal, snow, and sea-ice corrections (`NLCD40`, `NLCD50`, `MODIS`, `USGS24`). `auto` uses it when `phot_alb_ref` is in `grid.npz` and falls back to CMAQ's fixed albedo (`0.05`/`0.10`) with a `WARNING` otherwise; `true` requires `phot_alb_ref`; `false` uses the fixed albedo. |
+| `phot_o3_column_timing` | `o3totcol.f` daily-map timing | `"cmaq"` | `"cmaq"` reproduces CMAQ's `o3totcol.f` quirk for parity (like `isorropia_p13`): selects the 00 UTC `(yesterday, today)` OMI map pair per UTC date from `grid.phot_omi_maps` and extrapolates linearly (`x1 > 1`) after ~12 UTC without interpolating across midnight (staying invariant across mid-day restarts). `"interpolate"` uses the hourly-interpolated `phot_total_o3_col` (bracketing maps chosen at every time—physically sensible). If `grid.phot_omi_maps` is missing, `"cmaq"` falls back to `"interpolate"` with a `WARNING`. |
 | `chem_solver` | `EBI` vs. `ROS3` | `"ros3"` | Gas-phase chemistry solver: `"ros3"` (default, mechanism-agnostic, differentiable) or `"ebi"` (CMAQ v6.0 EBI for `cb6r5_ae7_aq`, forward-only for EPA parity). |
 | `chem_sort` | (none) | `"none"` | Which cells share a chemistry chunk, for speed only. `"step_count"` is recommended for forward runs, and the provided forward configs set it. `"none"` keeps grid order; `"no_conc"` sorts by `NO`; `"step_count"` sorts by the solver count of the previous sync step (3x3 neighborhood maximum first; `NO` on the first step of each hour). Results return in grid order. |
 | `rtol`, `atol`, `ros3_dt_min`, `ros3_max_steps` | `ROS3` tolerances & step budget | `1e-3`, `1e-7`, `1e-15`, `128` | Stiff gas solver tolerances (`atol` in ppm, `ros3_dt_min` in minutes) and step budget per sync step. Check `ros3_unfinished_cells_total` in `run_summary.json` before lowering `ros3_max_steps`. |
@@ -316,7 +321,7 @@ Every stage automatically writes `<output_dir>/resolved_config.json` alongside i
 | :--- | :--- |
 | `aconc_aelmo_hour_XXXX.npz` | Hourly-averaged fields (`float32`):<br>• `gas_aconc`: `(nz, ny, nx, 155)` **`[ppmV]`** (multiply by `1000` for `ppbV`) — layer `0` is surface; names in `gas_species`<br>• `nr_aconc`: `(nz, ny, nx, 11)` **`[ppmV]`** (`NH3`, semivolatile OA vapors); names in `nr_species`<br>• `aelmo_PM25_TOT`, `aelmo_PM25_SO4`, `aelmo_PM25_NO3`, `aelmo_PM25_NH4`, `aelmo_PM25_OM`, `aelmo_PM25_EC`, `aelmo_PM25_NA`, `aelmo_PM25_CL`, `aelmo_PM25_SOIL`, `aelmo_PM10_TOT`: `(nz, ny, nx)` **`[ug m^-3]`**<br>• `ddep`: `(ny, nx, 155)` gas dry deposition `[ppmV·m]` (or `[kg ha^-1]` if `dd_conv` used); `nr_ddep`: `(ny, nx, 11)`; `aero_ddep_mass`: `(ny, nx, 56, 3)` `[ug m^-2]`<br>• `wdep`: `(ny, nx, 155)` **`[kg ha^-1]`**; `nr_wdep`: `(ny, nx, 11)` `[kg ha^-1]`; `aero_wdep_mass`: `(ny, nx, 56, 3)` `[kg ha^-1]`; `hp_wdep`: `(ny, nx)` `[mm mol L^-1]`<br>• `nh3_bidi_emis`, `nh3_bidi_emis_ag`, `nh3_bidi_emis_bio`: `(ny, nx)` bidirectional `NH3` emission components (when `ABFLUX` is active) |
 | `restart_hour_XXXX.npz` | Full `float64` instantaneous 3D prognostic `State3D` checkpoint (gas `conc`, `nr_conc`, `aero` mass/num/srf, cumulative `ddep`/`wdep`, `xy_first`, `abflux_state`) for exact bit-clean restarts or 3D `CGRID` evaluation. |
-| `run_summary.json` | Device name, grid shape, active physics flags, cold compile time, per-hour wall times, `ROS3` step-exhaustion diagnostics (`ros3_unfinished_cells_total`, `ros3_max_shortfall_s`, `ros3_max_steps_used`, per-species clamped mass when tracked), peak GPU VRAM `[GB]` with its measurement source (`vram_source`), and provenance (`git_sha`, `git_dirty`, `rtol`, `atol`, `ros3_dt_min`, `ros3_max_steps`). In `adjoint`/`hvp`, per-hour forward ROS3 diagnostics are also written as `fwd_ros3_diag_hXXXX.npz` next to the forward checkpoints. |
+| `run_summary.json` | Device name, grid shape, active physics flags, `defaults_in_use` (every missing bundle physics input replaced by a default and the value used; also printed in the run header), cold compile time, per-hour wall times, `ROS3` step-exhaustion diagnostics (`ros3_unfinished_cells_total`, `ros3_max_shortfall_s`, `ros3_max_steps_used`, per-species clamped mass when tracked), peak GPU VRAM `[GB]` with its measurement source (`vram_source`), and provenance (`git_sha`, `git_dirty`, `rtol`, `atol`, `ros3_dt_min`, `ros3_max_steps`). In `adjoint`/`hvp`, per-hour forward ROS3 diagnostics are also written as `fwd_ros3_diag_hXXXX.npz` next to the forward checkpoints. |
 
 ### Sensitivity Modes (`adjoint`, `ddm`, `hddm`, `hvp`)
 
