@@ -53,6 +53,7 @@ from cmaq_jax.driver_3d import (
     _normalize_state3d,
     cast_state3d_for_precision,
     resolve_kz_per_step_mode,
+    resolve_phot_surface_albedo_mode,
     resolve_solar_per_step_mode,
     run_3d_hour,
 )
@@ -145,6 +146,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Recompute photolysis solar geometry and cloud cosz every sync step "
             "(default: True, matching benchmark & HVP config). Pass --no-solar-per-step for legacy hourly cos_sza."
+        ),
+    )
+    p.add_argument(
+        "--phot-surface-albedo",
+        type=str,
+        default="auto",
+        help=(
+            "Compute CMAQ spectral surface albedo every sync step ('auto', 'true', or 'false'; "
+            "default: 'auto' enables when grid.phot_alb_ref is present, else warns and uses fixed default_alb)."
         ),
     )
     p.add_argument(
@@ -333,6 +343,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
     solar_per_step_enabled, solar_per_step_source = resolve_solar_per_step_mode(
         bool(args.solar_per_step), grid, met_peek, label="solar_per_step"
     )
+    phot_surface_albedo_enabled, phot_surface_albedo_source = resolve_phot_surface_albedo_mode(
+        args.phot_surface_albedo, grid, met_peek, label="phot_surface_albedo"
+    )
 
     if (not abflux_enabled) and state0.abflux_state is not None:
         state0 = dataclasses.replace(state0, abflux_state=None)
@@ -480,6 +493,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             aero_icbc_check=args.aero_icbc_check,
             kz_per_step=kz_per_step_enabled,
             solar_per_step=solar_per_step_enabled,
+            phot_surface_albedo=phot_surface_albedo_enabled,
         )
         o3_obj = _compute_objective(
             hr_out,
@@ -511,7 +525,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
     print(
         f"Device    : {dev} (precision={args.precision}, aqchem_smooth_ph={args.aqchem_smooth_ph}, "
         f"sfc_hono={sfc_hono_enabled}, kz_per_step={kz_per_step_enabled}[{kz_per_step_source}], "
-        f"solar_per_step={solar_per_step_enabled}[{solar_per_step_source}])",
+        f"solar_per_step={solar_per_step_enabled}[{solar_per_step_source}], "
+        f"phot_surface_albedo={phot_surface_albedo_enabled}[{phot_surface_albedo_source}])",
         flush=True,
     )
     print(f"Window    : hours {args.start_hour}..{args.start_hour + n_hours - 1} ({n_hours}h), obj_hours={active_obj_hours[0]}..{active_obj_hours[-1]}", flush=True)
@@ -602,6 +617,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
                 "kz_per_step_source": kz_per_step_source,
                 "solar_per_step": bool(solar_per_step_enabled),
                 "solar_per_step_source": solar_per_step_source,
+                "phot_surface_albedo": bool(phot_surface_albedo_enabled),
+                "phot_surface_albedo_source": phot_surface_albedo_source,
                 "hadv_cfl": float(args.hadv_cfl),
                 "enable_pvo3": bool(pvo3_enabled),
                 "chunks": {

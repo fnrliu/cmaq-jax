@@ -61,6 +61,7 @@ from .phot_data import (
     ADJ_NONE,
     OpticsTable,
     PhotTable,
+    compute_scheme_max_albedo,
 )
 from .rates import COEF1
 from cmaq_jax.profiling import op_scope
@@ -315,6 +316,136 @@ def solar_geometry(
     sin_sza = jnp.sqrt(1.0 - cos_clamped * cos_clamped)
     lsunlight = cos_sza > cos_sza_min
     return cos_sza, sin_sza, rsqd, lsunlight
+
+
+def compute_phot_surface_albedo(
+    optics: OpticsTable,
+    alb_ref_weights: jax.Array,
+    cos_sza: jax.Array,
+    lat: jax.Array,
+    lon: jax.Array,
+    year: jax.Array | float,
+    doy: jax.Array | float,
+    utc_hr: jax.Array | float,
+    snocov: jax.Array | float = 0.0,
+    seaice: jax.Array | float = 0.0,
+    *,
+    water_frac: jax.Array | None = None,
+    scheme: str = "NLCD40",
+    max_albedo: jax.Array | None = None,
+) -> jax.Array:
+    """Compute CMAQ spectral direct surface albedo (`PHOTOLYSIS_ALBEDO.F: GET_ALBEDO`).
+
+    Exact differentiable port of CMAQ v6.0 `SURFACE_ALBEDO` with zenith-angle
+    correction (including the `0.8` floor and `cos_sza <= 0` nighttime branch),
+    hemispheric seasonal modulation (11-day lag, `sqrt(|SEA_MODULATE|)` guarded
+    at `0` for finite AD), snow-cover amplification for land and sea ice (not
+    open water), sea-ice coverage over `WATER_FRACTION`, and `MAXIMUM_ALBEDO`
+    clamping.
+
+    Note: `DIFFUSE_ALBEDO` computed in `PHOTOLYSIS_ALBEDO.F` is never read in
+    CMAQ `phot.F` (which passes only `SURFACE_ALBEDO` to `NEW_OPTICS`).
+
+    Args:
+        optics: Parsed :class:`OpticsTable` from :func:`load_optics_data`.
+        alb_ref_weights: Collapsed MODIS reference weights `(n_landuse_ref, *spatial)`
+            produced by :func:`cmaq_jax.phot_data.collapse_lufrac_to_albedo_ref`,
+            where `alb_ref_weights[L - 1] = sum_{V: map(V) == L} fac(V) * lufrac[V]`.
+        cos_sza: Cosine of solar zenith angle, shape `(*spatial)` `[dimensionless]`.
+        lat: Geographic latitude (North positive), shape `(*spatial)` `[deg]`.
+        lon: Geographic longitude (East positive), shape `(*spatial)` `[deg]`.
+        year: Calendar year (e.g. `2022.0`), shape `()` `[yr]`.
+        doy: 1-based Julian day of year (`1..366`), shape `()` `[day]`.
+        utc_hr: Decimal UTC hour in `[0, 24)`, shape `()` `[h]`.
+        snocov: Fractional snow cover in `[0, 1]`, broadcastable to `(*spatial)`.
+        seaice: Fractional sea-ice cover of water in `[0, 1]` (`METCRO2D: SEAICE`),
+            broadcastable to `(*spatial)`.
+        water_frac: Optional cell total water fraction (`WATER_FRACTION`, shape
+            `(*spatial)`) used for `SFACTOR_SEAICE = SEAICE * WATER_FRACTION`.
+            Defaults to `alb_ref_weights[optics.index_ocean_ref]` (exact for
+            `NLCD40`, `MODIS`, `MODIS20`, `USGS24`, and `UNKNOWN`).
+        scheme: Land-use scheme name used to compute `MAXIMUM_ALBEDO` when
+            `max_albedo` is `None` (default `"NLCD40"`).
+        max_albedo: Optional precomputed `MAXIMUM_ALBEDO`, shape `(n_wl,)`.
+
+    Returns:
+        Direct spectral surface albedo `SURFACE_ALBEDO`, shape `(*spatial, n_wl)`
+        `[dimensionless]` in `float64`.
+    """
+    w_ref = jnp.asarray(alb_ref_weights, dtype=jnp.float64)
+    cos_arr = jnp.asarray(cos_sza, dtype=jnp.float64)
+    lat_arr = jnp.asarray(lat, dtype=jnp.float64)
+    lon_arr = jnp.asarray(lon, dtype=jnp.float64)
+    snocov_arr = jnp.broadcast_to(jnp.asarray(snocov, dtype=jnp.float64), cos_arr.shape)
+    seaice_arr = jnp.broadcast_to(jnp.asarray(seaice, dtype=jnp.float64), cos_arr.shape)
+
+    spatial_ndim = cos_arr.ndim
+    ref_bcast = (slice(None),) + (None,) * spatial_ndim
+
+    # Annual cycle frequency (PHOTOLYSIS_ALBEDO.F L173-177)
+    yr_i = jnp.round(jax.lax.stop_gradient(jnp.asarray(year, dtype=jnp.float64))).astype(jnp.int64)
+    jyfreq = jnp.where(
+        (yr_i % 4) == 0,
+        2.0 * CMAQ_PI / 366.0,
+        2.0 * CMAQ_PI / 365.0,
+    )
+
+    # Seasonal modulation with 11-day lag and Southern Hemisphere pi shift (L691-702)
+    currhr_lst = jnp.asarray(utc_hr, dtype=jnp.float64) + lon_arr / 15.0
+    phase = jyfreq * (jnp.asarray(doy, dtype=jnp.float64) + currhr_lst / 24.0 + 11.0)
+    phase = jnp.where(lat_arr >= 0.0, phase, phase + CMAQ_PI)
+    sea_mod = jnp.cos(phase)
+
+    # AD-safe sqrt(|sea_mod|) at sea_mod == 0 (equinox crossing)
+    abs_sea = jnp.abs(sea_mod)
+    sea_pos = abs_sea > 1.0e-30
+    sqrt_sea = jnp.where(sea_pos, jnp.sqrt(jnp.where(sea_pos, abs_sea, 1.0)), 0.0)
+    mscale = jnp.where(sea_mod >= 0.0, 0.5 * (1.0 + sqrt_sea), 0.5 * (1.0 - sqrt_sea))
+
+    # Seasonal factor for land classes (L707-715: water and sea ice have no seasonal factor)
+    sc = optics.season_coeff[ref_bcast]
+    sfactor_ref = 1.0 / (1.0 + mscale[None, ...] * (sc - 1.0))
+
+    # Zenith angle factor with 0.8 floor and cos_sza <= 0 nighttime branch (L718-739)
+    cos_pos = jnp.maximum(cos_arr, 0.0)
+    zc = optics.zenith_coeff[ref_bcast]
+    zfactor_raw = jnp.maximum(0.8, (1.0 + zc) / (1.0 + 2.0 * cos_pos[None, ...] * zc))
+
+    snow_free = jnp.maximum(1.0 - snocov_arr, 0.0)
+    ice_free = jnp.maximum(1.0 - seaice_arr, 0.0)
+
+    i_ocean = optics.index_ocean_ref
+    i_ice = optics.index_sea_ice
+
+    # Land contribution: all reference classes except ocean water (L771-776)
+    zfactor_land = zfactor_raw * sfactor_ref
+    land_snow_scale = snow_free[None, ...] + snocov_arr[None, ...] * optics.snow_coeff[ref_bcast]
+    land_mask = (jnp.arange(optics.n_landuse_ref) != i_ocean)[ref_bcast]
+    land_eff_w = jnp.where(land_mask, zfactor_land * land_snow_scale * w_ref, 0.0)
+    albedo_land = jnp.einsum("r...,rw->...w", land_eff_w, optics.landuse_albedo_ref)
+
+    # Open water contribution: ice-free fraction, no snow or seasonal factor (L746-749, L777-781)
+    albedo_water = (
+        (zfactor_raw[i_ocean] * ice_free * w_ref[i_ocean])[..., None]
+        * optics.landuse_albedo_ref[i_ocean]
+    )
+
+    # Sea-ice contribution: SEAICE * WATER_FRACTION with snow and zenith factor (L751, L761-763, L783)
+    wf = w_ref[i_ocean] if water_frac is None else jnp.broadcast_to(
+        jnp.asarray(water_frac, dtype=jnp.float64), cos_arr.shape
+    )
+    seaice_snow_scale = snow_free + snocov_arr * optics.snow_coeff[i_ice]
+    albedo_seaice = (
+        (zfactor_raw[i_ice] * seaice_arr * wf * seaice_snow_scale)[..., None]
+        * optics.landuse_albedo_ref[i_ice]
+    )
+
+    if max_albedo is None:
+        max_alb = jnp.asarray(compute_scheme_max_albedo(optics, scheme), dtype=jnp.float64)
+    else:
+        max_alb = jnp.asarray(max_albedo, dtype=jnp.float64)
+
+    return jnp.minimum(max_alb, albedo_land + albedo_water + albedo_seaice)
 
 
 def _rquantum_acetone(

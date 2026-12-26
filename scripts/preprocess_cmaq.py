@@ -1028,7 +1028,8 @@ def _write_bundle_manifest(
         f"  Dry deposition       : scheme={physics['depv_scheme']}, "
         f"online_aero_depv={physics['online_aero_depv']}, "
         f"abflux={physics['abflux']} (bidi_fert_nh3={physics['bidi_fert_nh3']})",
-        f"  Inline photolysis    : True (on_disk_rj={summary['has_rj_on_disk']}, PhotMet3D={summary['has_phot_met']})",
+        f"  Inline photolysis    : True (on_disk_rj={summary['has_rj_on_disk']}, PhotMet3D={summary['has_phot_met']}, "
+        f"phot_alb_scheme={grid_meta.get('phot_alb_scheme', 'none')})",
         f"  Clouds (CLDPROC)     : {summary['has_cloud_met']}",
         f"  Biogenics (BEIS4)    : {physics['beis4']} (soil_no={physics['soil_no']})",
         f"  Per-step BEIS4/STAGE : beis4_per_step={physics.get('beis4_per_step', False)}, "

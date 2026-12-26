@@ -343,6 +343,17 @@ class PhotTable:
         "n_diameter_ice",
         "n_landuse_ref",
         "landuse_names",
+        "index_grassland_ref",
+        "index_ocean_ref",
+        "index_sea_ice",
+        "albmap_nlcd50",
+        "albfac_nlcd50",
+        "albmap_usgs24",
+        "albfac_usgs24",
+        "albmap_modis",
+        "albfac_modis",
+        "albmap_nlcd40",
+        "albfac_nlcd40",
     ],
 )
 @dataclass(frozen=True)
@@ -357,6 +368,18 @@ class OpticsTable:
         n_diameter_ice: Number of ice particle effective diameter bins (`46`).
         n_landuse_ref: Number of MODIS reference land-use albedo categories (`20`).
         landuse_names: MODIS reference land-use category names.
+        index_grassland_ref: 0-based MODIS reference index for generic grassland (`9`).
+        index_ocean_ref: 0-based MODIS reference index for open ocean water (`16`).
+        index_sea_ice: 0-based MODIS reference index for sea ice (`19`).
+        albmap_nlcd50: 1-based MODIS reference indices for NLCD50 (50 classes).
+        albfac_nlcd50: Albedo scaling factors for NLCD50 (50 classes).
+        albmap_usgs24: 1-based MODIS reference indices for USGS24 (24 classes).
+        albfac_usgs24: Albedo scaling factors for USGS24 (24 classes).
+        albmap_modis: 1-based MODIS reference indices for MODIS-NOAH (33 classes;
+            unassigned classes 21..30 carry `-1`).
+        albfac_modis: Albedo scaling factors for MODIS-NOAH (33 classes).
+        albmap_nlcd40: 1-based MODIS reference indices for NLCD40 (40 classes).
+        albfac_nlcd40: Albedo scaling factors for NLCD40 (40 classes).
         wl_start: Bin start wavelengths, shape `(n_wl,)` `[nm]`.
         wl_eff: Bin effective wavelengths, shape `(n_wl,)` `[nm]`.
         wl_end: Bin end wavelengths, shape `(n_wl,)` `[nm]`.
@@ -415,6 +438,18 @@ class OpticsTable:
     snow_coeff: jax.Array
     landuse_albedo_ref: jax.Array
     default_alb: jax.Array
+
+    index_grassland_ref: int = 9
+    index_ocean_ref: int = 16
+    index_sea_ice: int = 19
+    albmap_nlcd50: tuple[int, ...] = ()
+    albfac_nlcd50: tuple[float, ...] = ()
+    albmap_usgs24: tuple[int, ...] = ()
+    albfac_usgs24: tuple[float, ...] = ()
+    albmap_modis: tuple[int, ...] = ()
+    albfac_modis: tuple[float, ...] = ()
+    albmap_nlcd40: tuple[int, ...] = ()
+    albfac_nlcd40: tuple[float, ...] = ()
 
 
 def _parse_kv_int(line: str, expected_key: str) -> int:
@@ -780,6 +815,9 @@ def load_optics_data(path: str | Path = DEFAULT_OPTICS_PATH) -> OpticsTable:
 
     # 5. MODIS reference surface albedo table
     n_landuse_ref = _parse_kv_int(advance_to("NUMB_LANDUSE_MODIS"), "NUMB_LANDUSE_MODIS")
+    index_grassland_ref = _parse_kv_int(advance_to("INDEX_GRASSLAND"), "INDEX_GRASSLAND") - 1
+    index_ocean_ref = _parse_kv_int(advance_to("INDEX_OCEAN_WATER"), "INDEX_OCEAN_WATER") - 1
+    index_sea_ice = _parse_kv_int(advance_to("INDEX_SEA_ICE"), "INDEX_SEA_ICE") - 1
     advance_to("LANDUSE_CATEGORY")
 
     landuse_names: list[str] = []
@@ -802,6 +840,23 @@ def load_optics_data(path: str | Path = DEFAULT_OPTICS_PATH) -> OpticsTable:
         # Fixed format in CMAQ CSQY_DATA.F: A30,1X,40(1PE13.6,2X)
         nums = _split_csv_or_ws(line[31:])
         landuse_albedo_ref[il, :] = [float(x) for x in nums[:n_wl]]
+
+    # 6. Land-use scheme -> MODIS reference albedo class maps (INDEX_ALBREF, FAC_ALBREF)
+    def _parse_scheme_map(count_key: str) -> tuple[tuple[int, ...], tuple[float, ...]]:
+        n_cls = _parse_kv_int(advance_to(count_key), count_key)
+        advance_to("INDEX_ALBREF")
+        idxs: list[int] = []
+        facs: list[float] = []
+        for _ in range(n_cls):
+            toks = next_line().split()
+            idxs.append(int(toks[-2]))
+            facs.append(float(toks[-1]))
+        return tuple(idxs), tuple(facs)
+
+    albmap_nlcd50, albfac_nlcd50 = _parse_scheme_map("NUMB_NLCD_MODIS")
+    albmap_usgs24, albfac_usgs24 = _parse_scheme_map("NUMB_USGS")
+    albmap_modis, albfac_modis = _parse_scheme_map("NUMB_MODIS_NOAH")
+    albmap_nlcd40, albfac_nlcd40 = _parse_scheme_map("NUMB_NLCD40_MODIS")
 
     # CMAQ default albedo fallback (CSQY_DATA.F lines 1389-1395)
     default_alb = np.where(wl_eff <= 380.1, 0.05, 0.10)
@@ -837,7 +892,178 @@ def load_optics_data(path: str | Path = DEFAULT_OPTICS_PATH) -> OpticsTable:
         snow_coeff=jnp.asarray(snow_coeff, dtype=jnp.float64),
         landuse_albedo_ref=jnp.asarray(landuse_albedo_ref, dtype=jnp.float64),
         default_alb=jnp.asarray(default_alb, dtype=jnp.float64),
+        index_grassland_ref=index_grassland_ref,
+        index_ocean_ref=index_ocean_ref,
+        index_sea_ice=index_sea_ice,
+        albmap_nlcd50=albmap_nlcd50,
+        albfac_nlcd50=albfac_nlcd50,
+        albmap_usgs24=albmap_usgs24,
+        albfac_usgs24=albfac_usgs24,
+        albmap_modis=albmap_modis,
+        albfac_modis=albfac_modis,
+        albmap_nlcd40=albmap_nlcd40,
+        albfac_nlcd40=albfac_nlcd40,
     )
+
+
+def get_albedo_scheme_map(
+    optics: OpticsTable,
+    scheme: str,
+) -> tuple[tuple[int, ...], tuple[float, ...]]:
+    """Return `(albmap_1based, albfac)` from `PHOT_OPTICS.dat` for a land-use scheme.
+
+    Matches CMAQ `PHOTOLYSIS_ALBEDO.F` (`INITIALIZE_ALBEDO` L237-257) for
+    `NLCD40`, `NLCD50`, `MODIS`, `MODIS20`, `USGS24`, and `UNKNOWN`.
+    """
+    key = str(scheme).strip().upper()
+    if key == "NLCD40":
+        return optics.albmap_nlcd40, optics.albfac_nlcd40
+    if key in ("NLCD50", "NLCD-MODIS"):
+        return optics.albmap_nlcd50, optics.albfac_nlcd50
+    if key == "USGS24":
+        return optics.albmap_usgs24, optics.albfac_usgs24
+    if key == "MODIS":
+        return optics.albmap_modis, optics.albfac_modis
+    if key == "MODIS20":
+        return optics.albmap_modis[:20], optics.albfac_modis[:20]
+    if key == "UNKNOWN":
+        return (
+            (optics.index_grassland_ref + 1, optics.index_ocean_ref + 1),
+            (1.0, 1.0),
+        )
+    raise ValueError(
+        f"Unsupported photolysis albedo land-use scheme {scheme!r}; "
+        "expected one of 'NLCD40', 'NLCD50', 'MODIS', 'MODIS20', 'USGS24', 'UNKNOWN'."
+    )
+
+
+def compute_scheme_max_albedo(
+    optics: OpticsTable,
+    scheme: str = "NLCD40",
+) -> np.ndarray:
+    """Compute CMAQ `MAXIMUM_ALBEDO(n_wl)` for a land-use scheme (`PHOTOLYSIS_ALBEDO.F` L488-493)."""
+    albmap, albfac = get_albedo_scheme_map(optics, scheme)
+    ref_alb = np.asarray(optics.landuse_albedo_ref, dtype=np.float64)
+    max_alb = np.zeros((optics.n_wl,), dtype=np.float64)
+    for ref_idx_1based, fac in zip(albmap, albfac):
+        if ref_idx_1based < 1 or fac <= 0.0:
+            continue
+        max_alb = np.maximum(max_alb, float(fac) * ref_alb[ref_idx_1based - 1])
+    return max_alb
+
+
+def detect_lufrac_scheme(
+    n_lu: int,
+    *,
+    filedesc: str = "",
+    dluse_desc: str = "",
+) -> str:
+    """Detect CMAQ land-use scheme matching `centralized_io_module.F` L832-855 and `PHOTOLYSIS_ALBEDO.F`."""
+    desc = f"{dluse_desc} {filedesc}".upper()
+    scheme = "UNKNOWN"
+    if "USGS24" in desc:
+        scheme = "USGS24"
+    elif "NLCD40" in desc:
+        scheme = "NLCD40"
+    elif "NLCD50" in desc or "NLCD-MODIS" in desc:
+        scheme = "NLCD50"
+    elif "MODIS" in desc:
+        scheme = "MODIS"
+
+    n_lu_i = int(n_lu)
+    if scheme == "UNKNOWN":
+        if n_lu_i == 40:
+            return "NLCD40"
+        if n_lu_i == 50:
+            return "NLCD50"
+        if n_lu_i == 24:
+            return "USGS24"
+        if n_lu_i == 33:
+            return "MODIS"
+        if n_lu_i == 20:
+            return "MODIS20"
+        return "UNKNOWN"
+
+    if scheme == "MODIS" and n_lu_i == 20:
+        return "MODIS20"
+    expected = {"NLCD40": 40, "NLCD50": 50, "USGS24": 24, "MODIS": 33}[scheme]
+    if n_lu_i != expected:
+        raise ValueError(
+            f"Land-use scheme {scheme!r} expects {expected} LUFRAC classes, got {n_lu_i}."
+        )
+    return scheme
+
+
+def collapse_lufrac_to_albedo_ref(
+    lufrac: np.ndarray,
+    optics: OpticsTable,
+    *,
+    scheme: str | None = None,
+    filedesc: str = "",
+    dluse_desc: str = "",
+    lwmask: np.ndarray | None = None,
+    lufrac_axis: int = -1,
+) -> tuple[np.ndarray, str]:
+    """Collapse gridded `LUFRAC` into MODIS reference weights `(20, ny, nx)`.
+
+    Computes `phot_alb_ref[L - 1] = sum_{V: INDEX_ALBREF(V) == L} FAC_ALBREF(V) * LUFRAC[V]`
+    for each 1-based MODIS reference class `L = 1..20` (`PHOT_OPTICS.dat` /
+    `PHOTOLYSIS_ALBEDO.F` `INITIALIZE_ALBEDO`). Unassigned classes (`INDEX_ALBREF < 1`,
+    such as MODIS classes 21..30) are skipped.
+
+    Args:
+        lufrac: Gridded fractional land use, default shape `(ny, nx, n_lu)`
+            matching :func:`cmaq_jax.io_cmaq._read_lufrac_from_ds` (or pass
+            `lufrac_axis=0` for `(n_lu, ny, nx)`).
+        optics: Parsed :class:`OpticsTable` from :func:`load_optics_data`.
+        scheme: Optional explicit scheme name (`NLCD40`, `NLCD50`, `MODIS`,
+            `MODIS20`, `USGS24`, `UNKNOWN`). Auto-detected if `None`.
+        filedesc: Optional IOAPI `FILEDESC` attribute string for auto-detection.
+        dluse_desc: Optional IOAPI `DLUSE` `var_desc` string for auto-detection.
+        lwmask: Optional `(ny, nx)` land-water mask used only when `scheme == "UNKNOWN"`.
+        lufrac_axis: Axis holding land-use classes in `lufrac` (default `-1`,
+            i.e., `(ny, nx, n_lu)`).
+
+    Returns:
+        Tuple `(phot_alb_ref, scheme_name)` where `phot_alb_ref` has shape
+        `(optics.n_landuse_ref, ny, nx)` (`float64`).
+    """
+    lu_raw = np.asarray(lufrac, dtype=np.float64)
+    if lu_raw.ndim != 3:
+        raise ValueError(f"Expected 3D lufrac array, got shape {lu_raw.shape}.")
+    lu = np.moveaxis(lu_raw, int(lufrac_axis), 0)
+    n_lu, ny, nx = lu.shape
+    resolved_scheme = (
+        detect_lufrac_scheme(n_lu, filedesc=filedesc, dluse_desc=dluse_desc)
+        if scheme is None
+        else str(scheme).strip().upper()
+    )
+    if resolved_scheme == "MODIS" and n_lu == 20:
+        resolved_scheme = "MODIS20"
+
+    weights = np.zeros((optics.n_landuse_ref, ny, nx), dtype=np.float64)
+    if resolved_scheme == "UNKNOWN":
+        if lwmask is None:
+            raise ValueError(
+                "collapse_lufrac_to_albedo_ref requires lwmask when land-use scheme is 'UNKNOWN'."
+            )
+        lw = np.asarray(lwmask, dtype=np.float64)
+        is_water = lw < 0.5
+        weights[optics.index_ocean_ref] = np.where(is_water, 1.0, 0.0)
+        weights[optics.index_grassland_ref] = np.where(is_water, 0.0, 1.0)
+        return weights, "UNKNOWN"
+
+    albmap, albfac = get_albedo_scheme_map(optics, resolved_scheme)
+    if len(albmap) != n_lu:
+        raise ValueError(
+            f"Scheme {resolved_scheme!r} has {len(albmap)} classes in PHOT_OPTICS.dat, "
+            f"but lufrac has {n_lu}."
+        )
+    for v, (ref_idx_1based, fac) in enumerate(zip(albmap, albfac)):
+        if ref_idx_1based < 1 or fac == 0.0:
+            continue
+        weights[ref_idx_1based - 1] += float(fac) * lu[v]
+    return weights, resolved_scheme
 
 
 @dataclass(frozen=True)

@@ -70,6 +70,7 @@ from cmaq_jax.driver_3d import (
     _save_state3d_npz_atomic,
     cast_state3d_for_precision,
     resolve_kz_per_step_mode,
+    resolve_phot_surface_albedo_mode,
     resolve_solar_per_step_mode,
     run_3d_hour,
     run_hourly_adjoint,
@@ -1276,6 +1277,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--phot-surface-albedo",
+        type=parse_bool_or_auto,
+        default="auto",
+        help=(
+            "Compute CMAQ spectral surface albedo every sync step from collapsed LUFRAC weights in grid.npz "
+            "(PHOTOLYSIS_ALBEDO.F: zenith, seasonal, snow, sea-ice, and MAXIMUM_ALBEDO terms). "
+            "'auto' (default) turns it on when grid.phot_alb_ref is present and falls back to fixed "
+            "default_alb (0.05/0.10) with a WARNING otherwise; true requires phot_alb_ref; false uses fixed default_alb."
+        ),
+    )
+    p.add_argument(
         "--objective",
         type=str,
         choices=("o3_pm25", "o3", "pm25", "species", "ddep", "wdep"),
@@ -1805,6 +1817,9 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
     solar_per_step_enabled, solar_per_step_source = resolve_solar_per_step_mode(
         args.solar_per_step, grid, met_peek, label="solar_per_step"
     )
+    phot_surface_albedo_enabled, phot_surface_albedo_source = resolve_phot_surface_albedo_mode(
+        args.phot_surface_albedo, grid, met_peek, label="phot_surface_albedo"
+    )
     if (not abflux_enabled) and state0.abflux_state is not None:
         state0 = dataclasses.replace(state0, abflux_state=None)
     if cldproc_enabled:
@@ -1891,6 +1906,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "enable_sfc_hono": bool(sfc_hono_enabled),
         "kz_per_step": bool(kz_per_step_enabled),
         "solar_per_step": bool(solar_per_step_enabled),
+        "phot_surface_albedo": bool(phot_surface_albedo_enabled),
         "isorropia_reverse_bugfix": bool(args.isorropia_reverse_bugfix),
         "isorropia_sulfate_poor": str(args.isorropia_sulfate_poor),
         "isorropia_p13": str(args.isorropia_p13),
@@ -2031,6 +2047,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             ),
             kz_per_step=kz_per_step_enabled,
             solar_per_step=solar_per_step_enabled,
+            phot_surface_albedo=phot_surface_albedo_enabled,
         )
 
     init_state_source = (
@@ -2066,6 +2083,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         f"pvo3={pvo3_enabled}, sfc_hono={sfc_hono_enabled}, "
         f"kz_per_step={kz_per_step_enabled}[{kz_per_step_source}], "
         f"solar_per_step={solar_per_step_enabled}[{solar_per_step_source}], "
+        f"phot_surface_albedo={phot_surface_albedo_enabled}[{phot_surface_albedo_source}], "
         f"isorropia_reverse_bugfix={args.isorropia_reverse_bugfix}, "
         f"isorropia_sulfate_poor={args.isorropia_sulfate_poor}, "
         f"isorropia_p13={args.isorropia_p13}, "
@@ -2133,6 +2151,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "kz_per_step_source": kz_per_step_source,
         "solar_per_step": bool(solar_per_step_enabled),
         "solar_per_step_source": solar_per_step_source,
+        "phot_surface_albedo": bool(phot_surface_albedo_enabled),
+        "phot_surface_albedo_source": phot_surface_albedo_source,
         "isorropia_reverse_bugfix": bool(args.isorropia_reverse_bugfix),
         "isorropia_sulfate_poor": str(args.isorropia_sulfate_poor),
         "isorropia_p13": str(args.isorropia_p13),

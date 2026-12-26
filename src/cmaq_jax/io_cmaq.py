@@ -68,7 +68,14 @@ from .m3dry import (
 )
 from .mgemis import CMAQ_MIN_OCEAN_FRAC, compute_mgemis_dms
 from .phot import solar_geometry
-from .phot_data import DEFAULT_OMI_PATH, OMITable, interp_omi_o3_column, load_omi_table
+from .phot_data import (
+    DEFAULT_OMI_PATH,
+    OMITable,
+    collapse_lufrac_to_albedo_ref,
+    interp_omi_o3_column,
+    load_omi_table,
+    load_optics_data,
+)
 from .pt3d import compute_pt3d_lfrac_batch, map_stacks_to_grid
 from .pvo3 import pvo3_season_factor
 from .ssemis import add_seaspray_to_aero_emis, compute_ssemis
@@ -496,7 +503,7 @@ _GRID_META_FLOAT_KEYS: tuple[str, ...] = (
     "ycell",
     "vgtop",
 )
-_GRID_META_STR_KEYS: tuple[str, ...] = ("gdnam", "mech_name")
+_GRID_META_STR_KEYS: tuple[str, ...] = ("gdnam", "mech_name", "phot_alb_scheme")
 _GRID_META_INT_ARR_KEYS: tuple[str, ...] = ("hour_jdate", "hour_jtime")
 _GRID_META_STR_ARR_KEYS: tuple[str, ...] = ("species_names", "nr_names", "aero_species_names")
 
@@ -604,6 +611,8 @@ def save_grid_bundle(
     lat: np.ndarray | None = None,
     lon: np.ndarray | None = None,
     purb: np.ndarray | None = None,
+    phot_alb_ref: np.ndarray | None = None,
+    phot_alb_scheme: str | None = None,
     mech_name: str | None = None,
     crs_meta: Mapping[str, object] | None = None,
     species_names: Sequence[str] | None = None,
@@ -651,6 +660,12 @@ def save_grid_bundle(
     purb_eff = purb if purb is not None else grid.purb
     if purb_eff is not None:
         payload["purb"] = np.asarray(purb_eff, dtype=np.float32)
+    alb_ref_eff = phot_alb_ref if phot_alb_ref is not None else grid.phot_alb_ref
+    if alb_ref_eff is not None:
+        payload["phot_alb_ref"] = np.asarray(alb_ref_eff, dtype=np.float64)
+    alb_scheme_eff = phot_alb_scheme if phot_alb_scheme is not None else grid.phot_alb_scheme
+    if alb_scheme_eff is not None:
+        payload["phot_alb_scheme"] = np.asarray(str(alb_scheme_eff))
     if mech_name is not None:
         payload["mech_name"] = np.asarray(str(mech_name))
 
@@ -708,6 +723,16 @@ def load_grid_bundle(path: str | Path) -> tuple[Grid3D, dict[str, object]]:
         purb = jnp.asarray(data["purb"], dtype=jnp.float64) if "purb" in data else None
         lat = jnp.asarray(data["lat"], dtype=jnp.float64) if "lat" in data else None
         lon = jnp.asarray(data["lon"], dtype=jnp.float64) if "lon" in data else None
+        phot_alb_ref = (
+            jnp.asarray(data["phot_alb_ref"], dtype=jnp.float64)
+            if "phot_alb_ref" in data
+            else None
+        )
+        phot_alb_scheme = (
+            str(np.asarray(data["phot_alb_scheme"]).item())
+            if "phot_alb_scheme" in data
+            else None
+        )
         grid = Grid3D(
             dx1=jnp.asarray(data["dx1"], dtype=jnp.float64),
             dx2=jnp.asarray(data["dx2"], dtype=jnp.float64),
@@ -716,10 +741,12 @@ def load_grid_bundle(path: str | Path) -> tuple[Grid3D, dict[str, object]]:
             purb=purb,
             lat=lat,
             lon=lon,
+            phot_alb_ref=phot_alb_ref,
+            phot_alb_scheme=phot_alb_scheme,
         )
         extras: dict[str, object] = {
             k: np.asarray(data[k], dtype=np.float64)
-            for k in ("seawater", "lat", "lon", "purb")
+            for k in ("seawater", "lat", "lon", "purb", "phot_alb_ref")
             if k in data
         }
         extras.update(_unpack_grid_metadata_from_npz(data))
@@ -747,7 +774,7 @@ def load_grid_metadata(path_or_bundle_dir: str | Path) -> dict[str, object]:
             "dx2": float(np.asarray(data["dx2"]).item()),
             "x3face": np.asarray(data["x3face"], dtype=np.float64),
         }
-        for k in ("lat", "lon", "seawater", "purb"):
+        for k in ("lat", "lon", "seawater", "purb", "phot_alb_ref"):
             if k in data:
                 meta[k] = np.asarray(data[k], dtype=np.float64)
         meta.update(_unpack_grid_metadata_from_npz(data))
@@ -4336,12 +4363,18 @@ def preprocess_cmaq_netcdf_case(
                 diag_hour_jtime = np.zeros((n_steps,), dtype=np.int32)
 
             lufrac_3d = None
+            lufrac_filedesc = ""
+            dluse_desc = ""
+            if "DLUSE" in ds_gcro.variables:
+                dluse_desc = str(getattr(ds_gcro.variables["DLUSE"], "var_desc", "") or "")
             if lufrac_cro_path is not None:
                 lu_first = _normalize_path_seq(lufrac_cro_path)[0]
                 with netCDF4.Dataset(lu_first, "r") as ds_lu:
                     lufrac_3d = _read_lufrac_from_ds(ds_lu, ny=ny, nx=nx)
+                    lufrac_filedesc = str(getattr(ds_lu, "FILEDESC", "") or "")
             if lufrac_3d is None:
                 lufrac_3d = _read_lufrac_from_ds(ds_gcro, ny=ny, nx=nx)
+                lufrac_filedesc = str(getattr(ds_gcro, "FILEDESC", "") or "")
             wfc_static = (
                 _read_nc_var(ds_gcro, "WFC_PX", t_idx=0)[0]
                 if "WFC_PX" in ds_gcro.variables
@@ -4485,12 +4518,30 @@ def preprocess_cmaq_netcdf_case(
                     stage_lufrac_static[..., 0] = wf
                     stage_lufrac_static[..., 4] = 1.0 - wf
 
+            phot_alb_ref_np: np.ndarray | None = None
+            phot_alb_scheme_str: str | None = None
+            if lufrac_3d is not None:
+                optics_for_alb = load_optics_data()
+                phot_alb_ref_np, phot_alb_scheme_str = collapse_lufrac_to_albedo_ref(
+                    lufrac_3d,
+                    optics_for_alb,
+                    filedesc=lufrac_filedesc,
+                    dluse_desc=dluse_desc,
+                    lwmask=lwmask_2d,
+                )
+
             grid = Grid3D(
                 dx1=jnp.asarray(dx1, dtype=jnp.float64),
                 dx2=jnp.asarray(dx2, dtype=jnp.float64),
                 x3face=jnp.asarray(x3face, dtype=jnp.float64),
                 msfd2=jnp.asarray(msfd2, dtype=jnp.float64) if msfd2 is not None else None,
                 purb=jnp.asarray(purb, dtype=jnp.float64) if purb is not None else None,
+                phot_alb_ref=(
+                    jnp.asarray(phot_alb_ref_np, dtype=jnp.float64)
+                    if phot_alb_ref_np is not None
+                    else None
+                ),
+                phot_alb_scheme=phot_alb_scheme_str,
             )
             crs_meta = _extract_ioapi_grid_meta(
                 ds_gcro, ds_m3d0, mf_m3d.timestamps, n_steps
@@ -4502,6 +4553,8 @@ def preprocess_cmaq_netcdf_case(
                 lat=lat,
                 lon=lon,
                 purb=purb,
+                phot_alb_ref=phot_alb_ref_np,
+                phot_alb_scheme=phot_alb_scheme_str,
                 mech_name=mech_spec.name if mech_spec is not None else None,
                 crs_meta=crs_meta,
                 species_names=mech_species,

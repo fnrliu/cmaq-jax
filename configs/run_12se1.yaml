@@ -46,6 +46,7 @@ physics:
   sfc_hono: true                   # CTM_SFC_HONO=Y (coupled surface 2 NO2 -> HONO + HNO3)
   kz_per_step: auto                # Recompute Kz, MOLI/HOL, KZMIN, LPBL, CONVCT every sync step (CMAQ GET_MET -> EDDYX)
   solar_per_step: auto             # auto (default: per-step phot solar_geometry + cloud czangle) | true | false
+  phot_surface_albedo: auto        # auto (default: per-step CMAQ spectral surface albedo from grid.npz) | true | false
   isorropia_reverse_bugfix: false   # true = fix CMAQ v6.0's coarse-mode ISORROPIA reverse bug; false reproduces CMAQ
   aero_icbc_check: true            # CMAQ CHECK_AERO_ICBC (AERO_DATA.F) on IC at new start and BC each sync step
   bc_aero_m2wet: false             # BC_AERO_M2WET=F (dry boundary-condition M2)

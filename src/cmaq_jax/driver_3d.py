@@ -98,7 +98,14 @@ from .hdiff import (
 )
 from .kinetics import KineticsTable
 from .aero_optics import compute_aero_optics_3d
-from .phot import COS85, apply_cfrac_2d_filter, compute_cfrac_3d, phot_3d_step, solar_geometry
+from .phot import (
+    COS85,
+    apply_cfrac_2d_filter,
+    compute_cfrac_3d,
+    compute_phot_surface_albedo,
+    phot_3d_step,
+    solar_geometry,
+)
 from .phot_data import OpticsTable, PhotTable
 from .pvo3 import pvo3_step
 from .rates import RateTable
@@ -258,8 +265,8 @@ def cast_state3d_for_precision(
 
 @partial(
     jax.tree_util.register_dataclass,
-    data_fields=["dx1", "dx2", "x3face", "msfd2", "purb", "lat", "lon"],
-    meta_fields=[],
+    data_fields=["dx1", "dx2", "x3face", "msfd2", "purb", "lat", "lon", "phot_alb_ref"],
+    meta_fields=["phot_alb_scheme"],
 )
 @dataclass(frozen=True)
 class Grid3D:
@@ -286,6 +293,13 @@ class Grid3D:
             `(ny, nx)` `[deg N]`, used by per-step solar geometry (`solar_per_step`).
         lon: Optional cell-center geographic longitude (`GRIDCRO2D: LON`), shape
             `(ny, nx)` `[deg E]`, used by per-step solar geometry (`solar_per_step`).
+        phot_alb_ref: Optional collapsed MODIS reference land-use albedo weights
+            `sum_{V: map(V) == L} fac(V) * lufrac[V]`, shape `(20, ny, nx)`
+            `[dimensionless]`, used by per-step spectral photolysis surface albedo
+            (`phot_surface_albedo`, CMAQ `PHOTOLYSIS_ALBEDO.F`).
+        phot_alb_scheme: Optional CMAQ land-use scheme name (`"NLCD40"`,
+            `"NLCD50"`, `"MODIS"`, `"MODIS20"`, `"USGS24"`, `"UNKNOWN"`) used
+            to determine `MAXIMUM_ALBEDO`.
     """
 
     dx1: jax.Array | float
@@ -295,6 +309,8 @@ class Grid3D:
     purb: jax.Array | None = None
     lat: jax.Array | None = None
     lon: jax.Array | None = None
+    phot_alb_ref: jax.Array | None = None
+    phot_alb_scheme: str | None = None
 
 
 @partial(
@@ -4577,6 +4593,65 @@ def resolve_solar_per_step_mode(
     return True, "latlon_jdate"
 
 
+def resolve_phot_surface_albedo_mode(
+    setting: bool | str,
+    grid: Grid3D,
+    met: Met3D,
+    *,
+    label: str = "phot_surface_albedo",
+) -> tuple[bool, str]:
+    """Resolve ``phot_surface_albedo`` (``'auto'`` | ``True`` | ``False``) against grid and met.
+
+    Returns ``(enabled, source)`` where ``source`` is ``"lufrac:<SCHEME>"`` or
+    ``"fixed"``. Explicit ``True`` raises ``ValueError`` when
+    ``grid.phot_alb_ref``, ``grid.lat``/``grid.lon``, or
+    ``met.solar_jdate``/``met.solar_jtime`` is missing; ``"auto"`` falls back
+    to CMAQ's fixed ``default_alb`` (0.05/0.10) and prints a clear ``WARNING``.
+    """
+    if isinstance(setting, str):
+        s = setting.strip().lower()
+        if s == "auto":
+            mode: bool | Literal["auto"] = "auto"
+        elif s == "true":
+            mode = True
+        elif s == "false":
+            mode = False
+        else:
+            raise ValueError(f"{label} must be true, false, or 'auto', got {setting!r}.")
+    else:
+        mode = bool(setting)
+
+    if mode is False:
+        return False, "fixed"
+
+    missing: list[str] = []
+    if grid.phot_alb_ref is None:
+        missing.append("grid.phot_alb_ref (collapsed LUFRAC albedo array in grid.npz)")
+    if grid.lat is None or grid.lon is None:
+        missing.append("grid.lat/grid.lon (grid.npz)")
+    if met.solar_jdate is None or met.solar_jtime is None:
+        missing.append("met.solar_jdate/met.solar_jtime (bundle hour_jdate/hour_jtime or sdate/stime)")
+
+    if missing:
+        if mode is True:
+            raise ValueError(
+                f"{label}=True requires {', '.join(missing)}, "
+                "but they were not found. Add phot_alb_ref to grid.npz (e.g. via "
+                "tools/add_phot_albedo_to_bundle.py), re-preprocess the bundle, "
+                "or set phot_surface_albedo: false."
+            )
+        print(
+            f"WARNING: {label}=auto -> off: bundle lacks {', '.join(missing)} for "
+            "CMAQ spectral surface albedo (PHOTOLYSIS_ALBEDO.F); falling back to "
+            "fixed default_alb (0.05 below 380 nm, 0.10 above).",
+            flush=True,
+        )
+        return False, "fixed"
+
+    scheme = str(grid.phot_alb_scheme or "NLCD40")
+    return True, f"lufrac:{scheme}"
+
+
 def _days_in_year_jax(year_int: jax.Array) -> jax.Array:
     """Return 366 for Gregorian leap years, 365 otherwise (pure JAX, int64)."""
     is_leap = ((year_int % 4) == 0) & (((year_int % 100) != 0) | ((year_int % 400) == 0))
@@ -4673,6 +4748,57 @@ def _apply_online_solar(
         cosz_cld = _cloud_czangle_cosz(doy, utc_hr, grid.lat, grid.lon)
         updates["cloud_met"] = replace(met.cloud_met, cosz=cosz_cld)
     return replace(met, **updates) if updates else met
+
+
+def _apply_online_phot_albedo(
+    met: Met3D,
+    grid: Grid3D,
+    optics_table: OpticsTable | None,
+    year: jax.Array,
+    doy: jax.Array,
+    utc_hr: jax.Array,
+) -> Met3D:
+    """Recompute CMAQ spectral direct surface albedo at the sync-step midpoint (`float64`).
+
+    Uses the current ``met.phot_met.cos_sza`` (already updated to the step-midpoint
+    solar angle when ``solar_per_step=True``) together with ``grid.phot_alb_ref``,
+    ``met.phot_met.snow_frac``, and sea-ice / water fractions recovered from
+    ``met.phot_met.owater_frac`` and ``met.phot_met.seaice_frac``.
+    """
+    if met.phot_met is None or optics_table is None:
+        return met
+    if grid.phot_alb_ref is None or grid.lat is None or grid.lon is None:
+        raise ValueError(
+            "phot_surface_albedo requires grid.phot_alb_ref, grid.lat, and grid.lon."
+        )
+    pm = met.phot_met
+    ow = jnp.asarray(pm.owater_frac, dtype=jnp.float64)
+    si_phot = jnp.asarray(pm.seaice_frac, dtype=jnp.float64)
+    wf_phot = ow + si_phot
+    wf_pos = wf_phot > 0.0
+    wf_safe = jnp.where(wf_pos, wf_phot, 1.0)
+    seaice = jnp.where(wf_pos, jnp.clip(si_phot / wf_safe, 0.0, 1.0), 0.0)
+    water_frac = jnp.where(
+        wf_pos,
+        wf_phot,
+        jnp.asarray(grid.phot_alb_ref, dtype=jnp.float64)[optics_table.index_ocean_ref],
+    )
+    scheme = str(grid.phot_alb_scheme or "NLCD40")
+    albedo = compute_phot_surface_albedo(
+        optics_table,
+        grid.phot_alb_ref,
+        pm.cos_sza,
+        grid.lat,
+        grid.lon,
+        year,
+        doy,
+        utc_hr,
+        snocov=pm.snow_frac,
+        seaice=seaice,
+        water_frac=water_frac,
+        scheme=scheme,
+    )
+    return replace(met, phot_met=replace(pm, albedo=albedo))
 
 
 def _recovered_heat_flux(met: Met3D) -> jax.Array:
@@ -5130,6 +5256,7 @@ def run_3d_hour(
     no_idx: int | None = None,
     kz_per_step: bool = False,
     solar_per_step: bool = False,
+    phot_surface_albedo: bool = False,
 ) -> HourlyStepOutput:
     """Stream one hour (`n_steps` sync steps of `dt_sec`) without stacking history in VRAM.
 
@@ -5396,12 +5523,17 @@ def run_3d_hour(
             kz_flux_end = _recovered_heat_flux(met_end) if met_end is not None else kz_flux_start
 
     use_solar_per_step = bool(solar_per_step)
+    use_phot_surface_albedo = bool(phot_surface_albedo)
+    need_solar_clock = use_solar_per_step or use_phot_surface_albedo
     solar_year0: jax.Array | None = None
     solar_doy0: jax.Array | None = None
     solar_utc_hr0: jax.Array | None = None
     step_offset_sec: jax.Array | None = None
     if use_solar_per_step:
         resolve_solar_per_step_mode(True, grid, met_start, label="solar_per_step")
+    if use_phot_surface_albedo:
+        resolve_phot_surface_albedo_mode(True, grid, met_start, label="phot_surface_albedo")
+    if need_solar_clock:
         assert met_start.solar_jdate is not None and met_start.solar_jtime is not None
         jd_i = jnp.asarray(met_start.solar_jdate, dtype=jnp.int64)
         jt_i = jnp.asarray(met_start.solar_jtime, dtype=jnp.int64)
@@ -5421,7 +5553,7 @@ def run_3d_hour(
 
     @jax.checkpoint
     def _scan_step(carry, w_in):
-        if use_solar_per_step:
+        if need_solar_clock:
             w_k, ws_k, we_k, off_sec_k = w_in
         else:
             w_k, ws_k, we_k = w_in
@@ -5440,7 +5572,7 @@ def run_3d_hour(
                 else ((1.0 - w_k) * kz_flux_start + w_k * kz_flux_end)
             )
             met_k = _apply_online_kz(met_k, grid, flux_mid=flux_k, out_dtype=state_dtype)
-        if use_solar_per_step:
+        if need_solar_clock:
             assert (
                 solar_year0 is not None
                 and solar_doy0 is not None
@@ -5450,7 +5582,12 @@ def run_3d_hour(
             yr_k, doy_k, utc_k = _solar_calendar_at_offset(
                 solar_year0, solar_doy0, solar_utc_hr0, off_sec_k
             )
-            met_k = _apply_online_solar(met_k, grid, yr_k, doy_k, utc_k)
+            if use_solar_per_step:
+                met_k = _apply_online_solar(met_k, grid, yr_k, doy_k, utc_k)
+            if use_phot_surface_albedo:
+                met_k = _apply_online_phot_albedo(
+                    met_k, grid, optics_table, yr_k, doy_k, utc_k
+                )
         if met_k.beis_met is not None:
             met_k = _add_online_beis4(met_k, grid)
         if met_k.stage_gas_met is not None:
@@ -5512,7 +5649,7 @@ def run_3d_hour(
 
     scan_xs = (
         (weights, w_start, w_end, step_offset_sec)
-        if use_solar_per_step
+        if need_solar_clock
         else (weights, w_start, w_end)
     )
     (state_end, conc_sum, nr_sum, aero_sum, chem_diag_end, sanity_diag_end, aod_sum_end, _), _ = jax.lax.scan(
@@ -5959,6 +6096,7 @@ _CHECKPOINT_META_LEGACY_DEFAULTS: dict[str, Any] = {
     "kz_per_step": False,
     "isorropia_p13": "exact",
     "solar_per_step": False,
+    "phot_surface_albedo": False,
 }
 
 
