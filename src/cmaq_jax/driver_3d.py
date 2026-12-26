@@ -98,7 +98,7 @@ from .hdiff import (
 )
 from .kinetics import KineticsTable
 from .aero_optics import compute_aero_optics_3d
-from .phot import COS85, apply_cfrac_2d_filter, compute_cfrac_3d, phot_3d_step
+from .phot import COS85, apply_cfrac_2d_filter, compute_cfrac_3d, phot_3d_step, solar_geometry
 from .phot_data import OpticsTable, PhotTable
 from .pvo3 import pvo3_step
 from .rates import RateTable
@@ -117,7 +117,14 @@ from .sanity import (
 )
 from .solvers.ros3 import ROS3Config
 from .solvers.sparse_lu import SparseLUPattern
-from .beis4 import BeisMet2D, beis4_online_ppmv_s
+from .beis4 import (
+    CZ_PI180,
+    CZ_ROTDAY,
+    CZ_SDEC,
+    CZ_SIGA,
+    BeisMet2D,
+    beis4_online_ppmv_s,
+)
 from .stage import (
     AbfluxState,
     StageBidiMet2D,
@@ -251,7 +258,7 @@ def cast_state3d_for_precision(
 
 @partial(
     jax.tree_util.register_dataclass,
-    data_fields=["dx1", "dx2", "x3face", "msfd2", "purb"],
+    data_fields=["dx1", "dx2", "x3face", "msfd2", "purb", "lat", "lon"],
     meta_fields=[],
 )
 @dataclass(frozen=True)
@@ -274,7 +281,11 @@ class Grid3D:
         msfd2: Optional squared dot-point map-scale factor (`MSFD2`), shape
             `(ny + 1, nx + 1)` `[dimensionless]`. Defaults to ones in `HDIFF`.
         purb: Optional urban land-cover percentage (`GRIDCRO2D: PURB`, `0..100`),
-            shape `(ny, nx)` `[%]`, used by `CTM_SFC_HONO` when enabled.
+            shape `(ny, nx)` `[%]`, used by `CTM_SFC_HONO` and per-step `Kz`.
+        lat: Optional cell-center geographic latitude (`GRIDCRO2D: LAT`), shape
+            `(ny, nx)` `[deg N]`, used by per-step solar geometry (`solar_per_step`).
+        lon: Optional cell-center geographic longitude (`GRIDCRO2D: LON`), shape
+            `(ny, nx)` `[deg E]`, used by per-step solar geometry (`solar_per_step`).
     """
 
     dx1: jax.Array | float
@@ -282,6 +293,8 @@ class Grid3D:
     x3face: jax.Array
     msfd2: jax.Array | None = None
     purb: jax.Array | None = None
+    lat: jax.Array | None = None
+    lon: jax.Array | None = None
 
 
 @partial(
@@ -599,6 +612,8 @@ class StageAeroDepMet2D:
         "hfx",
         "lh",
         "qc",
+        "solar_jdate",
+        "solar_jtime",
     ],
     meta_fields=[],
 )
@@ -682,6 +697,10 @@ class Met3D:
             `(ny, nx)` `[W m^-2]`, used with `hfx` for exact CMAQ per-step `Kz`.
         qc: Optional 3D cloud liquid water mixing ratio (`METCRO3D: QC`), shape
             `(nz, ny, nx)` `[kg kg^-1]`, used by per-step `Kz` when `cloud_met` is absent.
+        solar_jdate: Optional scalar IOAPI UTC Julian date (`YYYYDDD`, `int32`) for the
+            start of this hourly record, used by per-step solar geometry (`solar_per_step`).
+        solar_jtime: Optional scalar IOAPI UTC time (`HHMMSS`, `int32`) for the start of
+            this hourly record, used by per-step solar geometry (`solar_per_step`).
     """
 
     rhoj: jax.Array
@@ -725,6 +744,8 @@ class Met3D:
     hfx: jax.Array | None = None
     lh: jax.Array | None = None
     qc: jax.Array | None = None
+    solar_jdate: jax.Array | None = None
+    solar_jtime: jax.Array | None = None
 
 
 def _get_airdens_3d(met: Met3D, *, dtype: Any = jnp.float64) -> jax.Array:
@@ -3969,11 +3990,13 @@ def run_3d_trajectory(
     differentiation (`jax.grad`) rematerializes internal transport, ROS3, and
     AERO states per sync step instead of retaining all intermediate activations.
 
-    Note on ``Kz``:
+    Note on ``Kz`` and solar zenith angle:
         ``run_3d_trajectory`` (and ``step_3d``) take pre-built per-step ``Met3D``
-        slices and use the ``met.kz``, ``met.hol``, ``met.lcbl``, and ``met.convct``
-        they are given. For hourly-interpolated runs that recompute ``Kz`` at every
-        sync-step midpoint, use :func:`run_3d_hour` with ``kz_per_step=True``.
+        slices and use the ``met.kz``, ``met.hol``, ``met.lcbl``, ``met.convct``,
+        ``met.phot_met.cos_sza``, ``met.phot_met.rsqd``, ``met.lsunlight``, and
+        ``met.cloud_met.cosz`` they are given. For hourly-interpolated runs that
+        recompute ``Kz`` or solar geometry at every sync-step midpoint, use
+        :func:`run_3d_hour` with ``kz_per_step=True`` and/or ``solar_per_step=True``.
 
     Args:
         rtab: Compiled `RateTable` for the chemical mechanism.
@@ -4502,6 +4525,156 @@ def resolve_kz_per_step_mode(
     return True, source
 
 
+def resolve_solar_per_step_mode(
+    setting: bool | str,
+    grid: Grid3D,
+    met: Met3D,
+    *,
+    label: str = "solar_per_step",
+) -> tuple[bool, str]:
+    """Resolve ``solar_per_step`` (``'auto'`` | ``True`` | ``False``) against grid and met.
+
+    Returns ``(enabled, source)`` where ``source`` is ``"latlon_jdate"`` or
+    ``"hourly"``. Explicit ``True`` raises ``ValueError`` when ``grid.lat``,
+    ``grid.lon``, ``met.solar_jdate``, or ``met.solar_jtime`` is missing; only
+    ``"auto"`` falls back to hourly-interpolated solar geometry with one note.
+    """
+    if isinstance(setting, str):
+        s = setting.strip().lower()
+        if s == "auto":
+            mode: bool | Literal["auto"] = "auto"
+        elif s == "true":
+            mode = True
+        elif s == "false":
+            mode = False
+        else:
+            raise ValueError(f"{label} must be true, false, or 'auto', got {setting!r}.")
+    else:
+        mode = bool(setting)
+
+    if mode is False:
+        return False, "hourly"
+
+    missing: list[str] = []
+    if grid.lat is None or grid.lon is None:
+        missing.append("grid.lat/grid.lon (grid.npz)")
+    if met.solar_jdate is None or met.solar_jtime is None:
+        missing.append("met.solar_jdate/met.solar_jtime (bundle hour_jdate/hour_jtime or sdate/stime)")
+
+    if missing:
+        if mode is True:
+            raise ValueError(
+                f"{label}=True requires {', '.join(missing)}, "
+                "but they were not found. Re-preprocess the bundle or set solar_per_step: false."
+            )
+        print(
+            f"NOTE: {label}=auto -> off: bundle lacks {', '.join(missing)} for per-step solar geometry; "
+            "keeping hourly-interpolated cos_sza.",
+            flush=True,
+        )
+        return False, "hourly"
+
+    return True, "latlon_jdate"
+
+
+def _days_in_year_jax(year_int: jax.Array) -> jax.Array:
+    """Return 366 for Gregorian leap years, 365 otherwise (pure JAX, int64)."""
+    is_leap = ((year_int % 4) == 0) & (((year_int % 100) != 0) | ((year_int % 400) == 0))
+    return jnp.where(is_leap, jnp.asarray(366, dtype=jnp.int64), jnp.asarray(365, dtype=jnp.int64))
+
+
+def _solar_calendar_at_offset(
+    year0: jax.Array,
+    doy0: jax.Array,
+    utc_hr0: jax.Array,
+    offset_sec: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Advance ``(year0, doy0, utc_hr0)`` by ``offset_sec`` across 00 UTC and year boundaries.
+
+    Branchless pure-JAX calendar arithmetic supporting offsets up to +/- 365 days
+    across 00 UTC and Dec 31 -> Jan 1 (both leap and non-leap years), with smooth
+    finite derivatives with respect to ``offset_sec``.
+    """
+    total_hr = jnp.asarray(utc_hr0, dtype=jnp.float64) + jnp.asarray(offset_sec, dtype=jnp.float64) / 3600.0
+    day_carry = jnp.floor(jax.lax.stop_gradient(total_hr) / 24.0).astype(jnp.int64)
+    utc_hr = total_hr - 24.0 * day_carry.astype(jnp.float64)
+
+    y0 = jnp.round(jax.lax.stop_gradient(jnp.asarray(year0, dtype=jnp.float64))).astype(jnp.int64)
+    d_raw = jnp.round(jax.lax.stop_gradient(jnp.asarray(doy0, dtype=jnp.float64))).astype(jnp.int64) + day_carry
+    diy_cur = _days_in_year_jax(y0)
+    diy_prev = _days_in_year_jax(y0 - 1)
+
+    roll_fwd = d_raw > diy_cur
+    roll_bwd = d_raw < 1
+    y_out = jnp.where(roll_fwd, y0 + 1, jnp.where(roll_bwd, y0 - 1, y0))
+    d_out = jnp.where(roll_fwd, d_raw - diy_cur, jnp.where(roll_bwd, d_raw + diy_prev, d_raw))
+    return y_out.astype(jnp.float64), d_out.astype(jnp.float64), utc_hr
+
+
+def _cloud_czangle_cosz(
+    doy: jax.Array,
+    utc_hr: jax.Array,
+    lat: jax.Array,
+    lon: jax.Array,
+) -> jax.Array:
+    """Cosine of solar zenith angle matching CMAQ ``ASX_DATA_MOD.F`` -> ``czangle.F``.
+
+    CMAQ cloud chemistry (``rescld.F`` L647, ``convcld_acm.F`` L2017) reads
+    ``MET_DATA%COSZEN``, which ``GET_MET`` (``ASX_DATA_MOD.F`` L1177) evaluates at
+    the sync-step midpoint via ``beis4/czangle.F`` (UAM-BEIS2 formula), rather than
+    ``PHOT_MET_DATA.F`` ``SOLEFM3``/``GETZEN2``. Uses ``cos(hrangl)`` without
+    ``abs`` (identical in IEEE-754 since ``cos`` is even) for smooth solar-noon
+    derivatives.
+    """
+    gmt = jnp.asarray(utc_hr, dtype=jnp.float64)
+    d = jnp.asarray(doy, dtype=jnp.float64) + gmt / 24.0
+    df = CZ_ROTDAY * CZ_PI180 * d
+    desin, decos = jnp.sin(df), jnp.cos(df)
+    desin2, decos2 = jnp.sin(df + df), jnp.cos(df + df)
+    sig = df + CZ_PI180 * (
+        CZ_SIGA + 1.914827 * desin - 0.079525 * decos + 0.019938 * desin2 - 0.00162 * decos2
+    )
+    decsin = CZ_SDEC * jnp.sin(sig)
+    deccos = jnp.sqrt(jnp.maximum(1.0 - decsin * decsin, 1.0e-30))
+    eqt = 0.123470 * desin - 0.004289 * decos + 0.153809 * desin2 + 0.060783 * decos2
+    tst = gmt + jnp.asarray(lon, dtype=jnp.float64) / 15.0 - eqt
+    hrangl = CZ_PI180 * 15.0 * (tst - 12.0)
+    lat_rad = CZ_PI180 * jnp.asarray(lat, dtype=jnp.float64)
+    cz = decsin * jnp.sin(lat_rad) + deccos * jnp.cos(lat_rad) * jnp.cos(hrangl)
+    return jnp.clip(cz, -1.0, 1.0)
+
+
+def _apply_online_solar(
+    met: Met3D,
+    grid: Grid3D,
+    year: jax.Array,
+    doy: jax.Array,
+    utc_hr: jax.Array,
+) -> Met3D:
+    """Recompute step-midpoint photolysis solar geometry and cloud ``cosz`` (in ``float64``).
+
+    - Photolysis (``phot_met.cos_sza``, ``phot_met.rsqd``, ``lsunlight``): uses
+      :func:`cmaq_jax.phot.solar_geometry` (CMAQ ``phot.F`` L719-728 -> ``UPDATE_SUN``
+      -> ``SOLEFM3`` / ``GETZEN2``).
+    - Cloud chemistry (``cloud_met.cosz``): uses :func:`_cloud_czangle_cosz`
+      (CMAQ ``STAGE_vdiffproc.F`` -> ``GET_MET`` -> ``CZANGLE``, read by
+      ``rescld.F`` L647 and ``convcld_acm.F`` L2017 as ``MET_DATA%COSZEN``).
+    - Leaves ``beis_met`` untouched.
+    """
+    if grid.lat is None or grid.lon is None:
+        raise ValueError("solar_per_step requires grid.lat and grid.lon.")
+    cos_sza, _, rsqd, lsun_2d = solar_geometry(year, doy, utc_hr, grid.lat, grid.lon)
+    updates: dict[str, Any] = {}
+    if met.phot_met is not None:
+        updates["phot_met"] = replace(met.phot_met, cos_sza=cos_sza, rsqd=rsqd)
+    if met.lsunlight is not None:
+        updates["lsunlight"] = jnp.broadcast_to(lsun_2d[None, :, :], met.lsunlight.shape)
+    if met.cloud_met is not None:
+        cosz_cld = _cloud_czangle_cosz(doy, utc_hr, grid.lat, grid.lon)
+        updates["cloud_met"] = replace(met.cloud_met, cosz=cosz_cld)
+    return replace(met, **updates) if updates else met
+
+
 def _recovered_heat_flux(met: Met3D) -> jax.Array:
     """Recover combined buoyancy-flux proxy ``(hol/pbl) * thetav1 * ustar^3 * airdens1``.
 
@@ -4652,6 +4825,12 @@ def _interp_met_3d(
         return jnp.where(w < 0.5, a_arr, b_arr)
 
     met_interp = jax.tree_util.tree_map(_interp_leaf, ms_aligned, me_aligned)
+    if met_start.solar_jdate is not None or met_start.solar_jtime is not None:
+        met_interp = replace(
+            met_interp,
+            solar_jdate=met_start.solar_jdate,
+            solar_jtime=met_start.solar_jtime,
+        )
 
     if recompute_pbl_flags:
         # Match CMAQ ASX_DATA_MOD.F L1147-1174 (GET_MET): recompute LPBL (lcbl) and
@@ -4950,6 +5129,7 @@ def run_3d_hour(
     chem_sort: ChemSortMode = "none",
     no_idx: int | None = None,
     kz_per_step: bool = False,
+    solar_per_step: bool = False,
 ) -> HourlyStepOutput:
     """Stream one hour (`n_steps` sync steps of `dt_sec`) without stacking history in VRAM.
 
@@ -5215,9 +5395,37 @@ def run_3d_hour(
             kz_flux_start = _recovered_heat_flux(met_start)
             kz_flux_end = _recovered_heat_flux(met_end) if met_end is not None else kz_flux_start
 
+    use_solar_per_step = bool(solar_per_step)
+    solar_year0: jax.Array | None = None
+    solar_doy0: jax.Array | None = None
+    solar_utc_hr0: jax.Array | None = None
+    step_offset_sec: jax.Array | None = None
+    if use_solar_per_step:
+        resolve_solar_per_step_mode(True, grid, met_start, label="solar_per_step")
+        assert met_start.solar_jdate is not None and met_start.solar_jtime is not None
+        jd_i = jnp.asarray(met_start.solar_jdate, dtype=jnp.int64)
+        jt_i = jnp.asarray(met_start.solar_jtime, dtype=jnp.int64)
+        raw_yr0 = (jd_i // 1000).astype(jnp.float64)
+        raw_doy0 = (jd_i % 1000).astype(jnp.float64)
+        raw_utc0 = (
+            (jt_i // 10000).astype(jnp.float64)
+            + ((jt_i // 100) % 100).astype(jnp.float64) / 60.0
+            + (jt_i % 100).astype(jnp.float64) / 3600.0
+        )
+        solar_year0, solar_doy0, solar_utc_hr0 = _solar_calendar_at_offset(
+            raw_yr0, raw_doy0, raw_utc0, jnp.asarray(0.0, dtype=jnp.float64)
+        )
+        step_offset_sec = (jnp.arange(n_steps_int, dtype=jnp.float64) + offset) * jnp.asarray(
+            dt_sec, dtype=jnp.float64
+        )
+
     @jax.checkpoint
     def _scan_step(carry, w_in):
-        w_k, ws_k, we_k = w_in
+        if use_solar_per_step:
+            w_k, ws_k, we_k, off_sec_k = w_in
+        else:
+            w_k, ws_k, we_k = w_in
+            off_sec_k = None
         st_cur, c_sum, nr_sum, a_sum, r_diag, s_diag, aod_sum, counts = carry
         met_k = _interp_met_3d(
             met_start,
@@ -5232,6 +5440,17 @@ def run_3d_hour(
                 else ((1.0 - w_k) * kz_flux_start + w_k * kz_flux_end)
             )
             met_k = _apply_online_kz(met_k, grid, flux_mid=flux_k, out_dtype=state_dtype)
+        if use_solar_per_step:
+            assert (
+                solar_year0 is not None
+                and solar_doy0 is not None
+                and solar_utc_hr0 is not None
+                and off_sec_k is not None
+            )
+            yr_k, doy_k, utc_k = _solar_calendar_at_offset(
+                solar_year0, solar_doy0, solar_utc_hr0, off_sec_k
+            )
+            met_k = _apply_online_solar(met_k, grid, yr_k, doy_k, utc_k)
         if met_k.beis_met is not None:
             met_k = _add_online_beis4(met_k, grid)
         if met_k.stage_gas_met is not None:
@@ -5291,10 +5510,15 @@ def run_3d_hour(
         )
         return (st_next, c_sum_n, nr_sum_n, a_sum_n, r_diag_n, s_diag_n, aod_sum_n, counts), None
 
+    scan_xs = (
+        (weights, w_start, w_end, step_offset_sec)
+        if use_solar_per_step
+        else (weights, w_start, w_end)
+    )
     (state_end, conc_sum, nr_sum, aero_sum, chem_diag_end, sanity_diag_end, aod_sum_end, _), _ = jax.lax.scan(
         _scan_step,
         (state_init, conc_sum0, nr_sum0, aero_sum0, chem_diag0, sanity_diag0, aod_sum0, counts0),
-        (weights, w_start, w_end),
+        scan_xs,
     )
 
     # Trapezoidal hourly average over the N sync steps, as in CMAQ v6.0 driver.F
@@ -5734,6 +5958,7 @@ def _load_pytree_with_extras_npz(
 _CHECKPOINT_META_LEGACY_DEFAULTS: dict[str, Any] = {
     "kz_per_step": False,
     "isorropia_p13": "exact",
+    "solar_per_step": False,
 }
 
 

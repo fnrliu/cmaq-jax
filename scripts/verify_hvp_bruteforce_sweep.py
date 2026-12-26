@@ -53,6 +53,7 @@ from cmaq_jax.driver_3d import (
     _normalize_state3d,
     cast_state3d_for_precision,
     resolve_kz_per_step_mode,
+    resolve_solar_per_step_mode,
     run_3d_hour,
 )
 from cmaq_jax.aero_data import check_aero_icbc
@@ -135,6 +136,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Recompute Kz, MOLI/HOL, KZMIN, LPBL, and CONVCT every sync step from time-interpolated met "
             "(default: True, matching benchmark & HVP config). Pass --no-kz-per-step for legacy hourly Kz."
+        ),
+    )
+    p.add_argument(
+        "--solar-per-step",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Recompute photolysis solar geometry and cloud cosz every sync step "
+            "(default: True, matching benchmark & HVP config). Pass --no-solar-per-step for legacy hourly cos_sza."
         ),
     )
     p.add_argument(
@@ -320,6 +330,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
     kz_per_step_enabled, kz_per_step_source = resolve_kz_per_step_mode(
         bool(args.kz_per_step), met_peek, label="kz_per_step"
     )
+    solar_per_step_enabled, solar_per_step_source = resolve_solar_per_step_mode(
+        bool(args.solar_per_step), grid, met_peek, label="solar_per_step"
+    )
 
     if (not abflux_enabled) and state0.abflux_state is not None:
         state0 = dataclasses.replace(state0, abflux_state=None)
@@ -466,6 +479,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             return_ros3_diagnostics=True,
             aero_icbc_check=args.aero_icbc_check,
             kz_per_step=kz_per_step_enabled,
+            solar_per_step=solar_per_step_enabled,
         )
         o3_obj = _compute_objective(
             hr_out,
@@ -496,7 +510,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
     print("=== CMAQ-JAX Brute-Force Forward Sweep (HVP Curvature Validation) ===", flush=True)
     print(
         f"Device    : {dev} (precision={args.precision}, aqchem_smooth_ph={args.aqchem_smooth_ph}, "
-        f"sfc_hono={sfc_hono_enabled}, kz_per_step={kz_per_step_enabled}[{kz_per_step_source}])",
+        f"sfc_hono={sfc_hono_enabled}, kz_per_step={kz_per_step_enabled}[{kz_per_step_source}], "
+        f"solar_per_step={solar_per_step_enabled}[{solar_per_step_source}])",
         flush=True,
     )
     print(f"Window    : hours {args.start_hour}..{args.start_hour + n_hours - 1} ({n_hours}h), obj_hours={active_obj_hours[0]}..{active_obj_hours[-1]}", flush=True)
@@ -585,6 +600,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
                 "enable_sfc_hono": bool(sfc_hono_enabled),
                 "kz_per_step": bool(kz_per_step_enabled),
                 "kz_per_step_source": kz_per_step_source,
+                "solar_per_step": bool(solar_per_step_enabled),
+                "solar_per_step_source": solar_per_step_source,
                 "hadv_cfl": float(args.hadv_cfl),
                 "enable_pvo3": bool(pvo3_enabled),
                 "chunks": {

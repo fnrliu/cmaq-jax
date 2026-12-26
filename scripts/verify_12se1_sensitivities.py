@@ -60,6 +60,7 @@ from cmaq_jax.driver_3d import (
     State3D,
     _normalize_state3d,
     resolve_kz_per_step_mode,
+    resolve_solar_per_step_mode,
     run_3d_hour,
     run_hourly_adjoint,
     run_hourly_hvp,
@@ -321,6 +322,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "and prints one note otherwise; true requires those inputs; false uses hourly-interpolated Kz."
         ),
     )
+    p.add_argument(
+        "--solar-per-step",
+        type=parse_bool_or_auto,
+        default="auto",
+        help=(
+            "Recompute solar zenith angle, lsunlight, and Earth-Sun distance at every sync-step midpoint "
+            "(CMAQ phot.F -> UPDATE_SUN -> SOLEFM3/GETZEN2 for photolysis, and ASX_DATA_MOD -> CZANGLE "
+            "for cloud cosz). 'auto' (default) turns it on whenever grid lat/lon and timestamps are "
+            "present and prints one note otherwise; true requires those inputs; false uses hourly-interpolated cos_sza."
+        ),
+    )
     p.add_argument("--objective", type=str, choices=("o3_pm25", "o3", "pm25", "species"), default="o3_pm25")
     p.add_argument(
         "--objective-species",
@@ -520,6 +532,9 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
     kz_per_step_enabled, kz_per_step_source = resolve_kz_per_step_mode(
         args.kz_per_step, met_peek, label="kz_per_step"
     )
+    solar_per_step_enabled, solar_per_step_source = resolve_solar_per_step_mode(
+        args.solar_per_step, grid, met_peek, label="solar_per_step"
+    )
     if (not abflux_enabled) and state0.abflux_state is not None:
         state0 = dataclasses.replace(state0, abflux_state=None)
     if cldproc_enabled:
@@ -664,6 +679,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                 aqchem_max_substeps=args.aqchem_max_substeps,
                 aqchem_smooth_ph=smooth_ph,
                 kz_per_step=kz_per_step_enabled,
+                solar_per_step=solar_per_step_enabled,
             )
         return _hour_step_ctrl
 
@@ -1022,6 +1038,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "sfc_hono_enabled": sfc_hono_enabled,
         "kz_per_step": bool(kz_per_step_enabled),
         "kz_per_step_source": kz_per_step_source,
+        "solar_per_step": bool(solar_per_step_enabled),
+        "solar_per_step_source": solar_per_step_source,
         "isorropia_reverse_bugfix": bool(args.isorropia_reverse_bugfix),
         "isorropia_sulfate_poor": str(args.isorropia_sulfate_poor),
         "isorropia_p13": str(args.isorropia_p13),

@@ -73,6 +73,7 @@ run:
     abflux: true
     sfc_hono: true                   # CTM_SFC_HONO=Y, as in the EPA CRACMM3 run script (needs LAI in the bundle)
     kz_per_step: auto                # Recompute Kz, MOLI/HOL, KZMIN, LPBL, CONVCT every sync step (CMAQ GET_MET -> EDDYX)
+    solar_per_step: auto             # auto (default: per-step phot solar_geometry + cloud czangle) | true | false
     isorropia_reverse_bugfix: false   # true = fix CMAQ v6.0's coarse-mode ISORROPIA reverse bug; false reproduces CMAQ
 
   advanced:
@@ -110,6 +111,7 @@ verify:
   hours: 2
   sfc_hono: true                   # CTM_SFC_HONO=Y, as in the EPA CRACMM3 run script
   kz_per_step: auto
+  solar_per_step: auto             # auto (default: per-step phot solar_geometry + cloud czangle) | true | false
   objective: o3_pm25
   ctrl_species: ["NO", "NO2", "SO2", "NH3"]
   fd_eps: 1.0e-4

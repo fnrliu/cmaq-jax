@@ -706,12 +706,16 @@ def load_grid_bundle(path: str | Path) -> tuple[Grid3D, dict[str, object]]:
     with np.load(Path(path)) as data:
         msfd2 = jnp.asarray(data["msfd2"], dtype=jnp.float64) if "msfd2" in data else None
         purb = jnp.asarray(data["purb"], dtype=jnp.float64) if "purb" in data else None
+        lat = jnp.asarray(data["lat"], dtype=jnp.float64) if "lat" in data else None
+        lon = jnp.asarray(data["lon"], dtype=jnp.float64) if "lon" in data else None
         grid = Grid3D(
             dx1=jnp.asarray(data["dx1"], dtype=jnp.float64),
             dx2=jnp.asarray(data["dx2"], dtype=jnp.float64),
             x3face=jnp.asarray(data["x3face"], dtype=jnp.float64),
             msfd2=msfd2,
             purb=purb,
+            lat=lat,
+            lon=lon,
         )
         extras: dict[str, object] = {
             k: np.asarray(data[k], dtype=np.float64)
@@ -1741,6 +1745,10 @@ def save_hourly_met_bundle(
         payload["lh"] = np.asarray(met.lh, dtype=dtype)
     if met.qc is not None and met.cloud_met is None:
         payload["qc"] = np.asarray(met.qc, dtype=dtype)
+    if met.solar_jdate is not None:
+        payload["solar_jdate"] = np.asarray(met.solar_jdate, dtype=np.int32)
+    if met.solar_jtime is not None:
+        payload["solar_jtime"] = np.asarray(met.solar_jtime, dtype=np.int32)
 
     if compress:
         np.savez_compressed(out_path, **payload)
@@ -1893,6 +1901,16 @@ def load_hourly_met_bundle(
             hfx=jnp.asarray(data["hfx"], dtype=jnp.float64) if "hfx" in data else None,
             lh=jnp.asarray(data["lh"], dtype=jnp.float64) if "lh" in data else None,
             qc=jnp.asarray(data["qc"], dtype=jnp.float64) if "qc" in data else None,
+            solar_jdate=(
+                jnp.asarray(data["solar_jdate"], dtype=jnp.int32)
+                if "solar_jdate" in data
+                else None
+            ),
+            solar_jtime=(
+                jnp.asarray(data["solar_jtime"], dtype=jnp.int32)
+                if "solar_jtime" in data
+                else None
+            ),
         )
 
 
@@ -1981,12 +1999,21 @@ class HourlyBundleLoader:
         self.init_aero = None  # type: ignore[assignment]
 
     def load_hour(self, hour_idx: int) -> Met3D:
-        return load_hourly_met_bundle(
+        met = load_hourly_met_bundle(
             self.hourly_files[hour_idx],
             n_spc=self.n_spc,
             seawater_static=self._seawater,
             pad_emis_lays=self.max_emis_lays,
         )
+        if met.solar_jdate is None or met.solar_jtime is None:
+            ts = resolve_bundle_hour_timestamp(self.static_extras, hour_idx)
+            if ts is not None:
+                met = replace(
+                    met,
+                    solar_jdate=jnp.asarray(ts[0], dtype=jnp.int32),
+                    solar_jtime=jnp.asarray(ts[1], dtype=jnp.int32),
+                )
+        return met
 
     def iter_hours(self):
         """Yield ``(hour_idx, Met3D)`` sequentially, prefetching ``hour_idx + 1``."""
@@ -6119,6 +6146,16 @@ def preprocess_cmaq_netcdf_case(
                     qc=(
                         jnp.asarray(qc, dtype=jnp.float64)
                         if (qc is not None and cloud_met is None)
+                        else None
+                    ),
+                    solar_jdate=(
+                        jnp.asarray(int(jdate), dtype=jnp.int32)
+                        if jdate > 0
+                        else None
+                    ),
+                    solar_jtime=(
+                        jnp.asarray(int(jtime), dtype=jnp.int32)
+                        if jdate > 0
                         else None
                     ),
                 )

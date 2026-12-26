@@ -27,6 +27,7 @@ run:
     isorropia_reverse_bugfix: false   # true = fix CMAQ v6.0's coarse-mode ISORROPIA reverse bug; false reproduces CMAQ
     sfc_hono: true                   # Match 48h 12SE1 benchmark parity physics
     kz_per_step: auto                # Recompute Kz every sync step (CMAQ GET_MET -> EDDYX)
+    solar_per_step: auto             # auto (default: per-step phot solar_geometry + cloud czangle) | true | false
     pvo3: false                      # CTM_PVO3=N, as in the EPA run scripts (true = PV O3 scaling, if the bundle has PV)
 
   # Receptor & control specification

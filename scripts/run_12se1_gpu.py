@@ -70,6 +70,7 @@ from cmaq_jax.driver_3d import (
     _save_state3d_npz_atomic,
     cast_state3d_for_precision,
     resolve_kz_per_step_mode,
+    resolve_solar_per_step_mode,
     run_3d_hour,
     run_hourly_adjoint,
     run_hourly_hvp,
@@ -1264,6 +1265,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--solar-per-step",
+        type=parse_bool_or_auto,
+        default="auto",
+        help=(
+            "Recompute solar zenith angle, lsunlight, and Earth-Sun distance at every sync-step midpoint "
+            "(CMAQ phot.F -> UPDATE_SUN -> SOLEFM3/GETZEN2 for photolysis, and ASX_DATA_MOD -> CZANGLE "
+            "for cloud cosz). 'auto' (default) turns it on whenever grid lat/lon and timestamps are "
+            "present and prints one note otherwise; true requires those inputs; false uses hourly-interpolated cos_sza."
+        ),
+    )
+    p.add_argument(
         "--objective",
         type=str,
         choices=("o3_pm25", "o3", "pm25", "species", "ddep", "wdep"),
@@ -1790,6 +1802,9 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
     kz_per_step_enabled, kz_per_step_source = resolve_kz_per_step_mode(
         args.kz_per_step, met_peek, label="kz_per_step"
     )
+    solar_per_step_enabled, solar_per_step_source = resolve_solar_per_step_mode(
+        args.solar_per_step, grid, met_peek, label="solar_per_step"
+    )
     if (not abflux_enabled) and state0.abflux_state is not None:
         state0 = dataclasses.replace(state0, abflux_state=None)
     if cldproc_enabled:
@@ -1875,6 +1890,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "enable_pvo3": bool(pvo3_enabled),
         "enable_sfc_hono": bool(sfc_hono_enabled),
         "kz_per_step": bool(kz_per_step_enabled),
+        "solar_per_step": bool(solar_per_step_enabled),
         "isorropia_reverse_bugfix": bool(args.isorropia_reverse_bugfix),
         "isorropia_sulfate_poor": str(args.isorropia_sulfate_poor),
         "isorropia_p13": str(args.isorropia_p13),
@@ -2014,6 +2030,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
                 and bool(getattr(getattr(args, "sanity", None), "enabled", True))
             ),
             kz_per_step=kz_per_step_enabled,
+            solar_per_step=solar_per_step_enabled,
         )
 
     init_state_source = (
@@ -2048,6 +2065,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         f"online_aero_depv={online_aero_depv_enabled}, abflux={abflux_enabled}, "
         f"pvo3={pvo3_enabled}, sfc_hono={sfc_hono_enabled}, "
         f"kz_per_step={kz_per_step_enabled}[{kz_per_step_source}], "
+        f"solar_per_step={solar_per_step_enabled}[{solar_per_step_source}], "
         f"isorropia_reverse_bugfix={args.isorropia_reverse_bugfix}, "
         f"isorropia_sulfate_poor={args.isorropia_sulfate_poor}, "
         f"isorropia_p13={args.isorropia_p13}, "
@@ -2113,6 +2131,8 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "sfc_hono_enabled": sfc_hono_enabled,
         "kz_per_step": bool(kz_per_step_enabled),
         "kz_per_step_source": kz_per_step_source,
+        "solar_per_step": bool(solar_per_step_enabled),
+        "solar_per_step_source": solar_per_step_source,
         "isorropia_reverse_bugfix": bool(args.isorropia_reverse_bugfix),
         "isorropia_sulfate_poor": str(args.isorropia_sulfate_poor),
         "isorropia_p13": str(args.isorropia_p13),
