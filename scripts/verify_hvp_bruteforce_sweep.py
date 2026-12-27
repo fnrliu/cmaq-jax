@@ -206,6 +206,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "'exact' solves exact simultaneous gas-aerosol equilibrium."
         ),
     )
+    p.add_argument(
+        "--isorropia-reverse",
+        type=str,
+        choices=("cmaq", "exact"),
+        default="cmaq",
+        help=(
+            "Coarse-mode reverse ISORROPIA II and CALC_H2O mode: 'cmaq' (default, CMAQ v6.0 ISRP1R..4R + CALC_H2O; "
+            "incompatible with --isorropia-reverse-bugfix) or 'exact' (simultaneous Newton/IFT reverse solver)."
+        ),
+    )
     _ros3_def = ROS3Config()
     p.add_argument("--rtol", type=float, default=_ros3_def.rtol, help="ROS3 relative tolerance.")
     p.add_argument("--atol", type=float, default=_ros3_def.atol, help="ROS3 absolute tolerance.")
@@ -525,6 +535,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
                 isorropia_reverse_bugfix=args.isorropia_reverse_bugfix,
                 isorropia_sulfate_poor=args.isorropia_sulfate_poor,
                 isorropia_p13=args.isorropia_p13,
+                isorropia_reverse=args.isorropia_reverse,
             ),
             enable_grav_setl=grav_setl_enabled,
             enable_pvo3=pvo3_enabled,
@@ -683,6 +694,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
                 "isorropia_reverse_bugfix": bool(args.isorropia_reverse_bugfix),
                 "isorropia_sulfate_poor": str(args.isorropia_sulfate_poor),
                 "isorropia_p13": str(args.isorropia_p13),
+                "isorropia_reverse": str(args.isorropia_reverse),
                 "enable_sfc_hono": bool(sfc_hono_enabled),
                 "kz_per_step": bool(kz_per_step_enabled),
                 "kz_per_step_source": kz_per_step_source,

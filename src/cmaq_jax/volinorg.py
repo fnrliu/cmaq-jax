@@ -617,24 +617,36 @@ def compute_flux(
     )
 
 
-def _calc_h2o_ugm3(wi: jax.Array, rhi: jax.Array) -> jax.Array:
+def _calc_h2o_ugm3(
+    wi: jax.Array,
+    rhi: jax.Array,
+    *,
+    reverse_mode: str = "exact",
+    temp: jax.Array | None = None,
+) -> jax.Array:
     """Compute modal aerosol water ``AH2O`` ``[ug m^-3]`` matching CMAQ ``CALC_H2O``.
 
-    Uses ``isorropia.calc_zsr_water(..., mode_reverse=True)`` (C1 PCHIP ZSR
-    tables) and mirrors CMAQ ``CALC_H2O`` (``mass_transfer.F:1477-1481, 1738-1739``)
-    and ``CFAC_AER_INV(KH2O) = 1e6 * 18.0153`` (``mass_transfer.F:370``).
+    Uses ``isorropia.calc_zsr_water(..., mode_reverse=True, reverse_mode=reverse_mode)``
+    (C1 PCHIP ZSR tables) and mirrors CMAQ ``CALC_H2O``
+    (``mass_transfer.F:1477-1481, 1738-1739``) and ``CFAC_AER_INV(KH2O) = 1e6 * 18.0153``
+    (``mass_transfer.F:370``).
 
     Args:
         wi: Modal inorganic composition ``(Na, SO4, NH4, NO3, Cl, Ca, K, Mg)``,
             shape ``(8,)`` ``[mol m^-3]``.
         rhi: Clamped relative humidity ``min(0.95, RH)``, shape ``()`` ``[1]``.
+        reverse_mode: ``'cmaq'`` matches CMAQ v6.0 ``CALC_H2O`` salt pairing;
+            ``'exact'`` keeps the branchless residual-Ca pairing.
+        temp: Optional ambient temperature ``[K]`` for ``GETSC`` DRH thresholds.
 
     Returns:
         Aerosol liquid water mass ``ah2o``, shape ``()`` ``[ug m^-3]``.
     """
     wi_pos = _clip_nonneg(wi)
     tot = jnp.sum(wi_pos)
-    water_kg = calc_zsr_water(wi_pos, rhi, w_regime=None, mode_reverse=True)
+    water_kg = calc_zsr_water(
+        wi_pos, rhi, w_regime=None, mode_reverse=True, reverse_mode=reverse_mode, temp=temp
+    )
     h2o_mol = jnp.where(tot <= SMALL_H2O, SMALL_H2O, water_kg / MW_H2O_ZSR_KG)
     return h2o_mol * (1.0e6 * MWWAT)
 
@@ -962,6 +974,7 @@ def _volinorg_coarse_post_single(
     *,
     gas_mw: tuple[float, float, float, float],
     stop_grad_coarse_rev: bool = False,
+    reverse_mode: str = "exact",
 ):
     """Apply Pilinis et al. (2000) coarse mass-transfer update after reverse ISORROPIA."""
     (
@@ -1100,7 +1113,7 @@ def _volinorg_coarse_post_single(
         ],
         dtype=jnp.float64,
     )
-    c_h2o_new = _calc_h2o_ugm3(wi_h2o, rhi_safe)
+    c_h2o_new = _calc_h2o_ugm3(wi_h2o, rhi_safe, reverse_mode=reverse_mode, temp=_t_safe)
 
     cg_nh3_new = _clip_nonneg(cg_nh3 + mw_ratio_nh3 * (c_nh4_k - c_nh4_new))
     cg_hno3_new = _clip_nonneg(cg_hno3 + mw_ratio_hno3 * (c_no3_k - c_no3_new))
@@ -1233,6 +1246,7 @@ def _volinorg_fine_post_single(
     *,
     minchk: bool,
     gas_mw: tuple[float, float, float, float],
+    reverse_mode: str = "exact",
 ) -> VolInorgResult:
     """Finalize fine-mode modal partitioning, LWC, GETPAR, gas closure, and dry SRF."""
     (
@@ -1396,8 +1410,8 @@ def _volinorg_fine_post_single(
         ],
         dtype=jnp.float64,
     )
-    c_h2o_i_fin = _calc_h2o_ugm3(wi_i, rhi)
-    c_h2o_j_fin = _calc_h2o_ugm3(wi_j, rhi)
+    c_h2o_i_fin = _calc_h2o_ugm3(wi_i, rhi, reverse_mode=reverse_mode, temp=_t_safe)
+    c_h2o_j_fin = _calc_h2o_ugm3(wi_j, rhi, reverse_mode=reverse_mode, temp=_t_safe)
 
     h2o_fine = c_h2o_i_fin + c_h2o_j_fin
     has_h2o_fine = h2o_fine > CONMIN
@@ -1515,6 +1529,7 @@ def _volinorg_single(
     stop_grad_coarse_rev: bool = False,
 ) -> VolInorgResult:
     """Single-cell CMAQ v6.0 Hybrid ``VOLINORG`` step (float64, branchless)."""
+    compat = as_isorropia_compat(isorropia_compat)
     ctx, init_carry = _volinorg_pre_single(
         table, state, gas, temp, pres, rh, dt, so4rate, minchk=minchk, gas_mw=gas_mw
     )
@@ -1536,7 +1551,8 @@ def _volinorg_single(
             rhi_safe,
             t_safe,
             include_undissociated_aq=False,
-            cmaq_iso_compat=as_isorropia_compat(isorropia_compat).reverse_activity,
+            cmaq_iso_compat=compat.reverse_activity,
+            reverse=compat.reverse,
             x_hint=None if x_hint is None else jax.lax.stop_gradient(x_hint),
         )
         carry_next = _volinorg_coarse_post_single(
@@ -1552,6 +1568,7 @@ def _volinorg_single(
             iso_rev.h_plus,
             gas_mw=gas_mw,
             stop_grad_coarse_rev=stop_grad_coarse_rev,
+            reverse_mode=compat.reverse,
         )
         return carry_next, jax.lax.stop_gradient(x_rev)
 
@@ -1568,7 +1585,6 @@ def _volinorg_single(
 
             carry_fin, _ = jax.lax.fori_loop(1, n_substeps, _coarse_warm_body, (carry_1, x_rev_0))
     wi_fine, rhi, t_safe = _volinorg_fine_prep_single(table, carry_fin, ctx, gas_mw=gas_mw)
-    compat = as_isorropia_compat(isorropia_compat)
     iso_fwd = isorropia_forward(
         wi_fine,
         rhi,
@@ -1586,6 +1602,7 @@ def _volinorg_single(
         iso_fwd.h_plus,
         minchk=minchk,
         gas_mw=gas_mw,
+        reverse_mode=compat.reverse,
     )
 
 
@@ -1831,11 +1848,13 @@ def _volinorg_batch(
         n_substeps=n_substeps,
         gas_mw=gas_mw,
     )
+    compat = as_isorropia_compat(isorropia_compat)
     coarse_post_fn = partial(
         _volinorg_coarse_post_single,
         table,
         gas_mw=gas_mw,
         stop_grad_coarse_rev=stop_grad_coarse_rev,
+        reverse_mode=compat.reverse,
     )
 
     def _coarse_substep_batch_eval(
@@ -1851,14 +1870,15 @@ def _volinorg_batch(
             t_safe_b,
         ) = jax.vmap(coarse_prep_fn, in_axes=(None, 0, 0))(step_idx, carry_b, ctx_b)
 
-        # Hoisted batched Reverse ISORROPIA II (dispatches to _packed_rescue_batch);
+        # Hoisted batched Reverse ISORROPIA II (closed-form CMAQ or packed rescue exact);
         # x_hint_b is stop_gradient'd and ignored in the IFT custom_jvp rule.
         iso_rev_b, x_rev_b = _isorropia_reverse_with_x(
             wi_rev_safe_b,
             rhi_safe_b,
             t_safe_b,
             include_undissociated_aq=False,
-            cmaq_iso_compat=as_isorropia_compat(isorropia_compat).reverse_activity,
+            cmaq_iso_compat=compat.reverse_activity,
+            reverse=compat.reverse,
             x_hint=None if x_hint_b is None else jax.lax.stop_gradient(x_hint_b),
         )
         carry_next_b = jax.vmap(coarse_post_fn)(
@@ -1897,7 +1917,6 @@ def _volinorg_batch(
     wi_fine_b, rhi_b, t_safe_b = jax.vmap(fine_prep_fn)(carry_fin_b, ctx_b)
 
     # Hoisted batched Forward ISORROPIA II (dispatches to _packed_rescue_batch)
-    compat = as_isorropia_compat(isorropia_compat)
     iso_fwd_b = isorropia_forward(
         wi_fine_b,
         rhi_b,
@@ -1907,7 +1926,13 @@ def _volinorg_batch(
         p13=compat.p13,
     )
 
-    fine_post_fn = partial(_volinorg_fine_post_single, table, minchk=minchk, gas_mw=gas_mw)
+    fine_post_fn = partial(
+        _volinorg_fine_post_single,
+        table,
+        minchk=minchk,
+        gas_mw=gas_mw,
+        reverse_mode=compat.reverse,
+    )
     return jax.vmap(fine_post_fn)(
         carry_fin_b, ctx_b, wi_fine_b, iso_fwd_b.gas, iso_fwd_b.h_plus
     )

@@ -918,11 +918,334 @@ def _pair_salts_branchless(
     return jnp.where(is_so4_poor, pairs_so4_poor, pairs_so4_rich)
 
 
+# Exact CMAQ BLKISO AERSR table for GETASR (isocom.f:2761-2800)
+_GETASR_SO4 = jnp.asarray(
+    [
+        1.0e-9, 2.5e-9, 5.0e-9, 7.5e-9, 1.0e-8,
+        2.5e-8, 5.0e-8, 7.5e-8, 1.0e-7, 2.5e-7,
+        5.0e-7, 7.5e-7, 1.0e-6, 5.0e-6,
+    ],
+    dtype=jnp.float64,
+)
+_GETASR_ASRAT = jnp.asarray(
+    [
+        [1.020464, 0.9998130, 0.9960167, 0.9984423, 1.004004, 1.010885, 1.018356, 1.026726, 1.034268, 1.043846,
+         1.052933, 1.062230, 1.062213, 1.080050, 1.088350, 1.096603, 1.104289, 1.111745, 1.094662, 1.121594],
+        [1.268909, 1.242444, 1.233815, 1.232088, 1.234020, 1.238068, 1.243455, 1.250636, 1.258734, 1.267543,
+         1.276948, 1.286642, 1.293337, 1.305592, 1.314726, 1.323463, 1.333258, 1.343604, 1.344793, 1.355571],
+        [1.431463, 1.405204, 1.395791, 1.393190, 1.394403, 1.398107, 1.403811, 1.411744, 1.420560, 1.429990,
+         1.439742, 1.449507, 1.458986, 1.468403, 1.477394, 1.487373, 1.495385, 1.503854, 1.512281, 1.520394],
+        [1.514464, 1.489699, 1.480686, 1.478187, 1.479446, 1.483310, 1.489316, 1.497517, 1.506501, 1.515816,
+         1.524724, 1.533950, 1.542758, 1.551730, 1.559587, 1.568343, 1.575610, 1.583140, 1.590440, 1.596481],
+        [1.567743, 1.544426, 1.535928, 1.533645, 1.535016, 1.539003, 1.545124, 1.553283, 1.561886, 1.570530,
+         1.579234, 1.587813, 1.595956, 1.603901, 1.611349, 1.618833, 1.625819, 1.632543, 1.639032, 1.645276],
+        [1.707390, 1.689553, 1.683198, 1.681810, 1.683490, 1.687477, 1.693148, 1.700084, 1.706917, 1.713507,
+         1.719952, 1.726190, 1.731985, 1.737544, 1.742673, 1.747756, 1.752431, 1.756890, 1.761141, 1.765190],
+        [1.785657, 1.771851, 1.767063, 1.766229, 1.767901, 1.771455, 1.776223, 1.781769, 1.787065, 1.792081,
+         1.796922, 1.801561, 1.805832, 1.809896, 1.813622, 1.817292, 1.820651, 1.823841, 1.826871, 1.829745],
+        [1.822215, 1.810497, 1.806496, 1.805898, 1.807480, 1.810684, 1.814860, 1.819613, 1.824093, 1.828306,
+         1.832352, 1.836209, 1.839748, 1.843105, 1.846175, 1.849192, 1.851948, 1.854574, 1.857038, 1.859387],
+        [1.844588, 1.834208, 1.830701, 1.830233, 1.831727, 1.834665, 1.838429, 1.842658, 1.846615, 1.850321,
+         1.853869, 1.857243, 1.860332, 1.863257, 1.865928, 1.868550, 1.870942, 1.873208, 1.875355, 1.877389],
+        [1.899556, 1.892637, 1.890367, 1.890165, 1.891317, 1.893436, 1.896036, 1.898872, 1.901485, 1.903908,
+         1.906212, 1.908391, 1.910375, 1.912248, 1.913952, 1.915621, 1.917140, 1.918576, 1.919934, 1.921220],
+        [1.928264, 1.923245, 1.921625, 1.921523, 1.922421, 1.924016, 1.925931, 1.927991, 1.929875, 1.931614,
+         1.933262, 1.934816, 1.936229, 1.937560, 1.938769, 1.939951, 1.941026, 1.942042, 1.943003, 1.943911],
+        [1.941205, 1.937060, 1.935734, 1.935666, 1.936430, 1.937769, 1.939359, 1.941061, 1.942612, 1.944041,
+         1.945393, 1.946666, 1.947823, 1.948911, 1.949900, 1.950866, 1.951744, 1.952574, 1.953358, 1.954099],
+        [1.948985, 1.945372, 1.944221, 1.944171, 1.944850, 1.946027, 1.947419, 1.948902, 1.950251, 1.951494,
+         1.952668, 1.953773, 1.954776, 1.955719, 1.956576, 1.957413, 1.958174, 1.958892, 1.959571, 1.960213],
+        [1.977193, 1.975540, 1.975023, 1.975015, 1.975346, 1.975903, 1.976547, 1.977225, 1.977838, 1.978401,
+         1.978930, 1.979428, 1.979879, 1.980302, 1.980686, 1.981060, 1.981401, 1.981722, 1.982025, 1.982312],
+    ],
+    dtype=jnp.float64,
+)
+
+
+def _getasr_cmaq(so4i: jax.Array, rh: jax.Array) -> jax.Array:
+    """Exact port of CMAQ ``GETASR(SO4I, RHI)`` (``isocom.f:2700-2740``)."""
+    so4_sg = jax.lax.stop_gradient(jnp.maximum(so4i, W_MIN))
+    rh_sg = jax.lax.stop_gradient(rh)
+    rat = so4_sg / 1.0e-9
+    a1 = jnp.trunc(jnp.log10(jnp.maximum(rat, 1.0e-30)))
+    ia1 = jnp.trunc(rat / (2.5 * (10.0 ** a1)))
+    inds = jnp.clip(jnp.trunc(4.0 * a1 + jnp.minimum(ia1, 4.0)).astype(jnp.int32), 0, 13)
+    indr = jnp.clip(jnp.trunc(99.0 - rh_sg * 100.0).astype(jnp.int32), 0, 19)
+    indsh = jnp.minimum(inds + 1, 13)
+    so4_l = _GETASR_SO4[inds]
+    so4_h = _GETASR_SO4[indsh]
+    wf = _safe_clip((so4i - so4_l) / (so4_h - so4_l + 1.0e-7), 0.0, 1.0)
+    return wf * _GETASR_ASRAT[indsh, indr] + (1.0 - wf) * _GETASR_ASRAT[inds, indr]
+
+
+def _cmaq_rev_classify(
+    waer: jax.Array,
+    rh: jax.Array,
+    temp: jax.Array,
+    *,
+    try_liq: bool = True,
+) -> tuple[
+    jax.Array, jax.Array, jax.Array, jax.Array,
+    jax.Array, jax.Array, jax.Array, jax.Array,
+    jax.Array, jax.Array, jax.Array,
+]:
+    """Classify reverse-mode aerosol into CMAQ ``ISRP1R..4R`` / ``GETSC`` subcases.
+
+    Returns ``(wc, is_sys1, is_sys2, is_sys3, is_sys4, is_so4_poor, is_crna_rich,
+    is_cr_rich, is_free_acid, sulratw, so4rat)``.
+    """
+    na0, so40, nh40, no30, cl0, ca0, k0, mg0 = (waer[i] for i in range(8))
+    is_sys1 = (na0 + no30 + cl0 + ca0 + k0 + mg0) <= W_MIN
+    is_sys2 = (~is_sys1) & ((na0 + cl0 + ca0 + k0 + mg0) <= W_MIN)
+    is_sys3 = (~is_sys1) & (~is_sys2) & ((ca0 + k0 + mg0) <= W_MIN)
+    is_sys4 = (ca0 + k0 + mg0) > W_MIN
+
+    # CMAQ GETSC and INIT1..4 floor all components at TINY = 1e-20 before ratios
+    wc = jnp.maximum(waer, W_MIN)
+    na, so4, nh4, _, _, ca, k, mg = (wc[i] for i in range(8))
+
+    t_safe = _safe_clip(temp, 150.0, 400.0)
+    t_ne_298 = jnp.trunc(jax.lax.stop_gradient(t_safe)) != 298.0
+    tcf = 1.0 / t_safe - 1.0 / 298.15
+    dr_as = jnp.where(t_ne_298, 0.7997 * jnp.exp(80.0 * tcf), 0.7997)
+    dr_an = jnp.where(t_ne_298, jnp.minimum(0.6183 * jnp.exp(852.0 * tcf), dr_as), 0.6183)
+    dr_nacl = jnp.where(t_ne_298, 0.7528 * jnp.exp(25.0 * tcf), 0.7528)
+    dr_nano3 = jnp.where(t_ne_298, 0.7379 * jnp.exp(304.0 * tcf), 0.7379)
+    dr_nh4cl = jnp.where(t_ne_298, 0.7710 * jnp.exp(239.0 * tcf), 0.7710)
+    dr_an3 = jnp.where(
+        t_ne_298,
+        jnp.minimum(dr_an, jnp.minimum(dr_nh4cl, jnp.minimum(dr_nano3, dr_nacl))),
+        dr_an,
+    )
+
+    if try_liq:
+        frso4_4 = jnp.maximum(so4 - 0.5 * na - ca - 0.5 * k - mg, W_MIN)
+        sw4 = jnp.minimum((na + frso4_4 * _getasr_cmaq(frso4_4, rh) + ca + k + mg) / so4, 2.0)
+        frso4_3 = jnp.maximum(so4 - 0.5 * na, W_MIN)
+        sw3 = jnp.where(
+            rh >= dr_an3,
+            jnp.minimum((na + frso4_3 * _getasr_cmaq(frso4_3, rh)) / so4, 2.0),
+            2.0,
+        )
+        sw2 = jnp.where(rh >= dr_an, _getasr_cmaq(so4, rh), 2.0)
+        sw1 = jnp.where(rh >= dr_as, _getasr_cmaq(so4, rh), 2.0)
+        sulratw = jnp.where(
+            is_sys4, sw4, jnp.where(is_sys3, sw3, jnp.where(is_sys2, sw2, sw1))
+        )
+    else:
+        sulratw = jnp.asarray(2.0, dtype=jnp.float64)
+
+    so4rat_4 = (na + nh4 + ca + k + mg) / so4
+    so4rat_3 = (na + nh4) / so4
+    so4rat_12 = nh4 / so4
+    so4rat = jnp.where(is_sys4, so4rat_4, jnp.where(is_sys3, so4rat_3, so4rat_12))
+
+    crnarat = jnp.where(is_sys4, (na + ca + k + mg) / so4, jnp.where(is_sys3, na / so4, 0.0))
+    crrat = jnp.where(is_sys4, (ca + k + mg) / so4, 0.0)
+
+    is_so4_poor = so4rat >= sulratw
+    is_crna_rich = crnarat >= 2.0
+    is_cr_rich = is_sys4 & (crrat > 2.0)
+    is_free_acid = so4rat < 1.0
+    return (
+        wc, is_sys1, is_sys2, is_sys3, is_sys4,
+        is_so4_poor, is_crna_rich, is_cr_rich, is_free_acid, sulratw, so4rat,
+    )
+
+
+def _pair_salts_cmaq_reverse(
+    waer: jax.Array,
+    rh: jax.Array,
+    temp: jax.Array,
+    *,
+    try_liq: bool = True,
+) -> tuple[jax.Array, tuple[jax.Array, ...]]:
+    """Exact CMAQ v6.0 reverse-mode salt pairing (``CALC_H2O`` & ``ISRP1R..4R``).
+
+    Matches ``mass_transfer.F:CALC_H2O`` and ``isorev.f`` (``CALCV1A``,
+    ``CALCU1A``, ``CALCW1A``, ``CALCQ1A``, ``CALCR1A``, ``CALCL1A``, ``CALCK4``)
+    across all 13 metastable subcases, including CMAQ's ``W13`` pairing quirks
+    (no ``NH4NO3``/``NH4Cl``, ``CLFR = Cl - 2*CaCl2``, ``CMGSO4 = SO4FR``),
+    absence of residual ``Ca`` pairing in ``V7``/``U8``/``L9``, and ``CALCL1A``'s
+    ``KHSO4`` stoichiometry.
+    """
+    (
+        wc, is_sys1, is_sys2, is_sys3, is_sys4,
+        is_so4_poor, is_crna_rich, is_cr_rich, is_free_acid, sulratw, so4rat,
+    ) = _cmaq_rev_classify(waer, rh, temp, try_liq=try_liq)
+    m_na, so4_tot, m_nh4, m_no3, m_cl, ca_tot, m_k, m_mg = (wc[i] for i in range(8))
+    zero = jnp.zeros_like(so4_tot)
+
+    # Zero out species absent in lower-dimensional systems (ISRP1R/2R/3R)
+    ca_s = jnp.where(is_sys4, ca_tot, 0.0)
+    k_s = jnp.where(is_sys4, m_k, 0.0)
+    mg_s = jnp.where(is_sys4, m_mg, 0.0)
+    na_s = jnp.where(is_sys4 | is_sys3, m_na, 0.0)
+    cl_s = jnp.where(is_sys4 | is_sys3, m_cl, 0.0)
+    no3_s = jnp.where(is_sys4 | is_sys3 | is_sys2, m_no3, 0.0)
+
+    caso4 = _safe_min_nonneg(ca_s, so4_tot)
+    so4_after_ca = _clip_nonneg(so4_tot - caso4)
+    ca_free0 = _clip_nonneg(ca_s - caso4)
+
+    # ---- Branch 1: V7 / Q5 / N3 / S2 (sulfate-poor, Cr+Na-poor; NO residual Ca pairing) ----
+    k2so4_v = _safe_min_nonneg(0.5 * k_s, so4_after_ca)
+    s_v = _clip_nonneg(so4_after_ca - k2so4_v)
+    na2so4_v = _safe_min_nonneg(0.5 * na_s, s_v)
+    s_v = _clip_nonneg(s_v - na2so4_v)
+    mgso4_v = _safe_min_nonneg(mg_s, s_v)
+    s_v = _clip_nonneg(s_v - mgso4_v)
+    nh42so4_v = jnp.where(
+        is_sys4 | is_sys3,
+        jnp.maximum(_safe_min_nonneg(s_v, 0.5 * m_nh4), W_MIN),
+        _safe_min_nonneg(s_v, 0.5 * m_nh4),
+    )
+    frnh4_v = _clip_nonneg(m_nh4 - 2.0 * nh42so4_v)
+    nh4no3_v = _safe_min_nonneg(frnh4_v, no3_s)
+    frnh4_v = _clip_nonneg(frnh4_v - nh4no3_v)
+    nh4cl_v = _safe_min_nonneg(frnh4_v, cl_s)
+
+    # ---- Branch 2: U8 / R6 (sulfate-poor, Cr+Na-rich, Cr-poor; NO residual Ca pairing) ----
+    k2so4_u = _safe_min_nonneg(0.5 * k_s, so4_after_ca)
+    s_u = _clip_nonneg(so4_after_ca - k2so4_u)
+    mgso4_u = _safe_min_nonneg(mg_s, s_u)
+    s_u = _clip_nonneg(s_u - mgso4_u)
+    na2so4_u = _clip_nonneg(s_u)  # CALCU1A / CALCR1A: CNA2SO4 = MAX(SO4FR, ZERO)
+    frna_u = _clip_nonneg(na_s - 2.0 * na2so4_u)
+    nano3_u = _safe_min_nonneg(frna_u, no3_s)
+    frno3_u = _clip_nonneg(no3_s - nano3_u)
+    frna_u = _clip_nonneg(frna_u - nano3_u)
+    nacl_u = _safe_min_nonneg(frna_u, cl_s)
+    frcl_u = _clip_nonneg(cl_s - nacl_u)
+    nh4no3_u = _safe_min_nonneg(frno3_u, m_nh4)
+    frnh4_u = _clip_nonneg(m_nh4 - nh4no3_u)
+    nh4cl_u = _safe_min_nonneg(frcl_u, frnh4_u)
+
+    # ---- Branch 3: W13 (CALCW1A / CALC_H2O:W13 exact CMAQ quirks) ----
+    k2so4_w = _safe_min_nonneg(so4_after_ca, 0.5 * k_s)
+    frk_w = _clip_nonneg(k_s - 2.0 * k2so4_w)
+    s_w = _clip_nonneg(so4_after_ca - k2so4_w)
+    mgso4_w = s_w  # CMAQ CALCW1A / CALC_H2O: CMGSO4 = SO4FR (unclamped by Mg)
+    frmg_w = _clip_nonneg(mg_s - mgso4_w)
+    nacl_w = _safe_min_nonneg(na_s, cl_s)
+    frna_w = _clip_nonneg(na_s - nacl_w)
+    frcl_w = _clip_nonneg(cl_s - nacl_w)
+    cacl2_w = _safe_min_nonneg(ca_free0, 0.5 * frcl_w)
+    frca_w = _clip_nonneg(ca_free0 - cacl2_w)
+    # CMAQ CALCW1A L11920 / CALC_H2O L1643: CLFR = MAX(WAER(5) - 2*CCACL2, ZERO)
+    frcl_w = _clip_nonneg(cl_s - 2.0 * cacl2_w)
+    cano32_w = _safe_min_nonneg(frca_w, 0.5 * no3_s)
+    frno3_w = _clip_nonneg(no3_s - 2.0 * cano32_w)
+    mgcl2_w = _safe_min_nonneg(frmg_w, 0.5 * frcl_w)
+    frmg_w = _clip_nonneg(frmg_w - mgcl2_w)
+    frcl_w = _clip_nonneg(frcl_w - 2.0 * mgcl2_w)
+    mgno32_w = _safe_min_nonneg(frmg_w, 0.5 * frno3_w)
+    frno3_w = _clip_nonneg(frno3_w - 2.0 * mgno32_w)
+    nano3_w = _safe_min_nonneg(frna_w, frno3_w)
+    frno3_w = _clip_nonneg(frno3_w - nano3_w)
+    kcl_w = _safe_min_nonneg(frk_w, frcl_w)
+    frk_w = _clip_nonneg(frk_w - kcl_w)
+    kno3_w = _safe_min_nonneg(frk_w, frno3_w)
+    # CMAQ CALCW1A / CALC_H2O:W13 NEVER pairs NH4NO3 or NH4Cl!
+
+    # ---- Branch 4: L9 / I6 / B4 (CALCL1A / CALC_H2O:L9 exact; NO residual Ca pairing) ----
+    k2so4_l0 = _safe_min_nonneg(0.5 * k_s, so4_after_ca)
+    s_l = _clip_nonneg(so4_after_ca - k2so4_l0)
+    na2so4_l0 = _safe_min_nonneg(0.5 * na_s, s_l)
+    s_l = _clip_nonneg(s_l - na2so4_l0)
+    mgso4_l = _safe_min_nonneg(mg_s, s_l)
+    s_l = _clip_nonneg(s_l - mgso4_l)
+    lc_0 = _safe_min_nonneg(m_nh4 / 3.0, s_l / 2.0)
+    frs_l = _clip_nonneg(s_l - 2.0 * lc_0)
+    frnh4_l = _clip_nonneg(m_nh4 - 3.0 * lc_0)
+
+    # Branch 4a: frs_l <= TINY -> convert LC to (NH4)2SO4
+    lc_a = _clip_nonneg(lc_0 - frnh4_l)
+    nh42so4_a = 2.0 * frnh4_l
+    # Branch 4b: frnh4_l <= TINY -> convert LC to NH4HSO4, then Na2SO4 -> NaHSO4, K2SO4 -> KHSO4
+    nh4hs4_b = 3.0 * _safe_min_nonneg(frs_l, lc_0)
+    lc_b = _clip_nonneg(lc_0 - frs_l)
+    has_na2so4 = na2so4_l0 > W_MIN
+    frs_1 = jnp.where(has_na2so4, _clip_nonneg(frs_l - nh4hs4_b / 3.0), frs_l)
+    nahso4_b = jnp.where(has_na2so4, 2.0 * frs_1, 0.0)
+    na2so4_b = jnp.where(has_na2so4, _clip_nonneg(na2so4_l0 - frs_1), na2so4_l0)
+    has_k2so4 = k2so4_l0 > W_MIN
+    # Exact CALCL1A L18620 & CALC_H2O L1700: subtracts CNH4HS4/3 again
+    frs_2 = jnp.where(has_k2so4, _clip_nonneg(frs_1 - nh4hs4_b / 3.0), frs_1)
+    khso4_b = jnp.where(has_k2so4, 2.0 * frs_2, 0.0)
+    k2so4_b = jnp.where(has_k2so4, _clip_nonneg(k2so4_l0 - frs_2), k2so4_l0)
+
+    is_4a = frs_l <= W_MIN
+    is_4b = (~is_4a) & (frnh4_l <= W_MIN)
+    lc_l = jnp.where(is_4a, lc_a, jnp.where(is_4b, lc_b, lc_0))
+    nh42so4_l = jnp.where(is_4a, nh42so4_a, 0.0)
+    nh4hs4_l = jnp.where(is_4b, nh4hs4_b, 0.0)
+    nahso4_l = jnp.where(is_4b, nahso4_b, 0.0)
+    na2so4_lf = jnp.where(is_4b, na2so4_b, na2so4_l0)
+    khso4_l = jnp.where(is_4b, khso4_b, 0.0)
+    k2so4_lf = jnp.where(is_4b, k2so4_b, k2so4_l0)
+
+    # ---- Branch 5: K4 / J3 / C2 (free acid) ----
+    nh4hs4_k = m_nh4
+    nahso4_k = na_s
+    khso4_k = k_s
+    mgso4_k = mg_s
+    h2so4_k = _clip_nonneg(so4_tot - m_nh4 - na_s - ca_s - k_s - mg_s)
+
+    def _pack(
+        nacl=zero, na2so4=zero, nano3=zero, nh42so4=zero, nh4no3=zero, nh4cl=zero,
+        h2so4=zero, nh4hso4=zero, nahso4=zero, lc=zero, cano32=zero, cacl2=zero,
+        k2so4=zero, khso4=zero, kno3=zero, kcl=zero, mgso4=zero, mgno32=zero, mgcl2=zero,
+    ) -> jax.Array:
+        return jnp.stack(
+            [
+                nacl, na2so4, nano3, nh42so4, nh4no3, nh4cl,
+                h2so4, zero, nh4hso4, zero, zero, nahso4, lc, zero,
+                cano32, cacl2, k2so4, khso4, kno3, kcl, mgso4, mgno32, mgcl2,
+            ]
+        )
+
+    pairs_v = _pack(
+        na2so4=na2so4_v, nh42so4=nh42so4_v, nh4no3=nh4no3_v, nh4cl=nh4cl_v,
+        k2so4=k2so4_v, mgso4=mgso4_v,
+    )
+    pairs_u = _pack(
+        nacl=nacl_u, na2so4=na2so4_u, nano3=nano3_u, nh4no3=nh4no3_u, nh4cl=nh4cl_u,
+        k2so4=k2so4_u, mgso4=mgso4_u,
+    )
+    pairs_w = _pack(
+        nacl=nacl_w, nano3=nano3_w, cano32=cano32_w, cacl2=cacl2_w,
+        k2so4=k2so4_w, kno3=kno3_w, kcl=kcl_w, mgso4=mgso4_w, mgno32=mgno32_w, mgcl2=mgcl2_w,
+    )
+    pairs_l = _pack(
+        na2so4=na2so4_lf, nh42so4=nh42so4_l, nh4hso4=nh4hs4_l, nahso4=nahso4_l,
+        lc=lc_l, k2so4=k2so4_lf, khso4=khso4_l, mgso4=mgso4_l,
+    )
+    pairs_k = _pack(
+        h2so4=h2so4_k, nh4hso4=nh4hs4_k, nahso4=nahso4_k, khso4=khso4_k, mgso4=mgso4_k,
+    )
+
+    pairs_crna_rich = jnp.where(is_cr_rich, pairs_w, pairs_u)
+    pairs_so4_poor = jnp.where(is_crna_rich, pairs_crna_rich, pairs_v)
+    pairs_so4_rich = jnp.where(is_free_acid, pairs_k, pairs_l)
+    pairs = jnp.where(is_so4_poor, pairs_so4_poor, pairs_so4_rich)
+    l_psis = (nh4hs4_l, lc_l, nahso4_l, na2so4_lf, nh42so4_l, k2so4_lf, mgso4_l, khso4_l)
+    meta = (
+        wc, is_sys1, is_sys2, is_sys3, is_sys4,
+        is_so4_poor, is_crna_rich, is_cr_rich, is_free_acid, sulratw, so4rat, caso4,
+        *l_psis,
+    )
+    return pairs, meta
+
+
 def calc_zsr_water(
     m_comp: jax.Array,
     rh: jax.Array,
     w_regime: jax.Array | None = None,
     mode_reverse: bool = False,
+    *,
+    reverse_mode: str = "exact",
+    temp: jax.Array | None = None,
 ) -> jax.Array:
     """Compute aerosol liquid water ``W`` via CMAQ ZSR mixing rule.
 
@@ -936,39 +1259,54 @@ def calc_zsr_water(
         rh: Fractional relative humidity in ``(0, 1)``, shape ``(...,)`` ``[1]``.
         w_regime: Optional reference concentrations ``(..., 8)`` ``[mol m^-3]``
             for regime classification (defaults to ``m_comp``).
-        mode_reverse: Whether to use CMAQ reverse-mode ``CALCW1A`` pairing order.
+        mode_reverse: Whether to use reverse-mode salt pairing.
+        reverse_mode: When ``mode_reverse=True``, ``'cmaq'`` matches CMAQ v6.0
+            ``CALC_H2O`` / ``ISRP1R..4R`` salt pairing exactly; ``'exact'``
+            keeps the branchless exact pairing. Forward mode (``mode_reverse=False``)
+            is always unaffected.
+        temp: Optional ambient temperature ``[K]`` used by ``reverse_mode='cmaq'``
+            for temperature-adjusted deliquescence thresholds in ``GETSC``
+            (defaults to ``298.15 K`` if omitted).
 
     Returns:
         Aerosol liquid water ``W``, shape ``(...,)`` ``[kg H2O m^-3]``,
         floored safely at ``W_MIN = 1e-20 kg m^-3``.
     """
+    use_cmaq_rev = bool(mode_reverse) and (_normalize_reverse(reverse_mode) == "cmaq")
     m_comp = _clip_nonneg(jnp.asarray(m_comp, dtype=jnp.float64))
     rh = jnp.asarray(rh, dtype=jnp.float64)
+    t_arr = jnp.asarray(298.15 if temp is None else temp, dtype=jnp.float64)
 
-    def _single(mc: jax.Array, r: jax.Array, wr: jax.Array | None) -> jax.Array:
+    def _single(
+        mc: jax.Array, r: jax.Array, wr: jax.Array | None, t: jax.Array
+    ) -> jax.Array:
         m0 = calc_zsr_m0(r)  # (23,)
-        pairs = _pair_salts_branchless(
-            mc[IDX_NA], mc[IDX_SO4], mc[IDX_NH4], mc[IDX_NO3],
-            mc[IDX_CL], mc[IDX_CA], mc[IDX_K], mc[IDX_MG],
-            w_regime=wr,
-            mode_reverse=mode_reverse,
-        )
+        if use_cmaq_rev:
+            pairs, _ = _pair_salts_cmaq_reverse(mc, r, t, try_liq=True)
+        else:
+            pairs = _pair_salts_branchless(
+                mc[IDX_NA], mc[IDX_SO4], mc[IDX_NH4], mc[IDX_NO3],
+                mc[IDX_CL], mc[IDX_CA], mc[IDX_K], mc[IDX_MG],
+                w_regime=wr,
+                mode_reverse=mode_reverse,
+            )
         w_raw = jnp.sum(pairs / m0)
         return jnp.where(w_raw > W_MIN, w_raw, W_MIN)
 
-    if m_comp.ndim == 1 and rh.ndim == 0:
-        return _single(m_comp, rh, w_regime)
+    if m_comp.ndim == 1 and rh.ndim == 0 and t_arr.ndim == 0:
+        return _single(m_comp, rh, w_regime, t_arr)
 
-    batch_shape = jnp.broadcast_shapes(m_comp.shape[:-1], rh.shape)
+    batch_shape = jnp.broadcast_shapes(m_comp.shape[:-1], rh.shape, t_arr.shape)
     mc_b = jnp.broadcast_to(m_comp, batch_shape + (N_COMP,)).reshape(-1, N_COMP)
     rh_b = jnp.broadcast_to(rh, batch_shape).reshape(-1)
+    t_b = jnp.broadcast_to(t_arr, batch_shape).reshape(-1)
     if w_regime is None:
-        w_flat = jax.vmap(lambda mc, r: _single(mc, r, None))(mc_b, rh_b)
+        w_flat = jax.vmap(lambda mc, r, t: _single(mc, r, None, t))(mc_b, rh_b, t_b)
     else:
         wr_b = jnp.broadcast_to(
             jnp.asarray(w_regime, dtype=jnp.float64), batch_shape + (N_COMP,)
         ).reshape(-1, N_COMP)
-        w_flat = jax.vmap(_single)(mc_b, rh_b, wr_b)
+        w_flat = jax.vmap(_single)(mc_b, rh_b, wr_b, t_b)
     return w_flat.reshape(batch_shape)
 
 
@@ -1137,6 +1475,36 @@ def _normalize_p13(mode: str) -> str:
     return mode.strip().lower()
 
 
+VALID_REVERSE_MODES: tuple[str, ...] = ("cmaq", "exact")
+
+
+def _normalize_reverse(mode: str) -> str:
+    """Validate and normalize the ``isorropia_reverse`` mode string."""
+    if not isinstance(mode, str) or mode.strip().lower() not in VALID_REVERSE_MODES:
+        raise ValueError(
+            f"isorropia_reverse must be one of {VALID_REVERSE_MODES}, got {mode!r}."
+        )
+    return mode.strip().lower()
+
+
+def _resolve_rev_compat(
+    cmaq_iso_compat: bool,
+    reverse: str | None = None,
+) -> tuple[bool, bool]:
+    """Validate and resolve reverse-mode switches ``(use_calcact1_bug, use_cmaq_reverse)``."""
+    use_bug = bool(cmaq_iso_compat)
+    rev_str = "exact" if reverse is None else _normalize_reverse(reverse)
+    use_cmaq_rev = rev_str == "cmaq"
+    if use_cmaq_rev and not use_bug:
+        raise ValueError(
+            "isorropia_reverse='cmaq' reproduces CMAQ v6.0 ISRP4R (including its "
+            "CALCACT1 GAMA(5,10,11)=0.1 bug) and cannot be combined with "
+            "isorropia_reverse_bugfix=True (reverse_activity=False). Set "
+            "isorropia_reverse='exact' to apply the reverse-activity bugfix."
+        )
+    return use_bug, use_cmaq_rev
+
+
 def _resolve_fwd_compat(
     cmaq_iso_compat: bool,
     sulfate_poor: str | None = None,
@@ -1217,17 +1585,28 @@ class IsorropiaCompat(NamedTuple):
               chloride and nitrate in those salts as non-volatile, and only the
               remainder exchanges with the gas.
             - ``'exact'``: exact simultaneous gas-aerosol equilibrium.
+        reverse: Coarse-mode reverse ISORROPIA II & ``CALC_H2O`` behavior:
+            - ``'cmaq'`` (default): reproduces CMAQ v6.0 ``ISRP1R..4R``
+              (``CALCV7``/``CALCU8``/``CALCW13``/``CALCL9``/``CALCK4``/``CALCQ5``/
+              ``CALCR6``) and ``CALC_H2O`` salt pairing, ``CAI = 0`` in
+              sulfate-poor charge balance, neutral ``H+ = sqrt(AKW)`` reset,
+              and closed-form 4-sweep activity loops (requires
+              ``reverse_activity=True`` / ``isorropia_reverse_bugfix=False``).
+            - ``'exact'``: simultaneous Newton/IFT reverse solver and
+              residual-Ca salt pairing (v1.1.0 behavior).
     """
 
     calcm8: bool = True
     reverse_activity: bool = True
     sulfate_poor: str = "cmaq"
     p13: str = "cmaq"
+    reverse: str = "cmaq"
 
 
 def as_isorropia_compat(flag: "bool | IsorropiaCompat") -> IsorropiaCompat:
     """Return an :class:`IsorropiaCompat`; a plain ``bool`` sets all CMAQ compatibility fields."""
     if isinstance(flag, IsorropiaCompat):
+        _resolve_rev_compat(flag.reverse_activity, flag.reverse)
         return flag
     b = bool(flag)
     return IsorropiaCompat(
@@ -1235,6 +1614,7 @@ def as_isorropia_compat(flag: "bool | IsorropiaCompat") -> IsorropiaCompat:
         reverse_activity=b,
         sulfate_poor="cmaq" if b else "exact",
         p13="cmaq" if b else "exact",
+        reverse="cmaq" if b else "exact",
     )
 
 
@@ -1243,25 +1623,32 @@ def isorropia_compat_from_config(
     isorropia_reverse_bugfix: bool = False,
     isorropia_sulfate_poor: str = "cmaq",
     isorropia_p13: str = "cmaq",
+    isorropia_reverse: str = "cmaq",
 ) -> IsorropiaCompat:
     """Build run settings from the ``isorropia_*`` config keys.
 
     ``CALCM8`` sequential allocation is always used. ``isorropia_sulfate_poor='cmaq'``
-    (default) also reproduces CMAQ v6.0 ``CALCO7`` (``isofwd.f:7285-7520``);
+    (default) reproduces CMAQ v6.0 ``CALCO7`` (``isofwd.f:7285-7520``);
     ``'exact'`` uses exact simultaneous equilibrium in ``O7``.
     ``isorropia_p13='cmaq'`` (default) reproduces CMAQ v6.0 ``CALCP13``
     (``isofwd.f:11572-11862``) in crustal-rich ``P13``; ``'exact'`` solves exact
     simultaneous equilibrium in ``P13``.
-    ``isorropia_reverse_bugfix=False`` (default) reproduces CMAQ v6.0's coarse-mode
-    reverse-activity bug; ``True`` applies the fix.
+    ``isorropia_reverse='cmaq'`` (default) reproduces CMAQ v6.0 coarse-mode
+    ``ISRP1R..4R`` and ``CALC_H2O``; it cannot be combined with
+    ``isorropia_reverse_bugfix=True`` (set ``isorropia_reverse='exact'`` when
+    enabling ``isorropia_reverse_bugfix=True``).
     """
     sp = _normalize_sulfate_poor(isorropia_sulfate_poor)
     p13 = _normalize_p13(isorropia_p13)
+    rev = _normalize_reverse(isorropia_reverse)
+    rev_act = not bool(isorropia_reverse_bugfix)
+    _resolve_rev_compat(rev_act, rev)
     return IsorropiaCompat(
         calcm8=True,
-        reverse_activity=not bool(isorropia_reverse_bugfix),
+        reverse_activity=rev_act,
         sulfate_poor=sp,
         p13=p13,
+        reverse=rev,
     )
 
 
@@ -4426,6 +4813,498 @@ def _rev_postprocess_single(
     )
 
 
+def _safe_sqrt_pos(x: jax.Array) -> jax.Array:
+    """AD-safe square root clamped cleanly at 0 (zero derivative for x <= 0)."""
+    pos = x > 0.0
+    return jnp.where(pos, jnp.sqrt(jnp.where(pos, x, 1.0)), 0.0)
+
+
+def _cmaq_rev_calcnhp_nh3p(
+    molal_in: jax.Array,
+    no3_s: jax.Array,
+    cl_s: jax.Array,
+    water: jax.Array,
+    water_gt_tiny: jax.Array,
+    temp: jax.Array,
+    gama: jax.Array,
+    k3: jax.Array,
+    k32: jax.Array,
+    k4: jax.Array,
+    k42: jax.Array,
+    xk2: jax.Array,
+    kw: jax.Array,
+    is_sys1: jax.Array,
+    has_cl: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Exact CMAQ ``CALCNHP``/``CALCNAP`` + ``CALCNH3P`` (``isocom.f:3005,3105,3257``)."""
+    rt = R_GAS_ISO * temp
+    g5 = jnp.maximum(gama[4], 1.0e-12)
+    g10 = jnp.maximum(gama[9], 1.0e-12)
+    g11 = jnp.maximum(gama[10], 1.0e-12)
+
+    hi = molal_in[0] + no3_s + cl_s
+    # CALCNIAQ (isocom.f:3580-3625)
+    a42 = k42 * water / (g10 * g10)
+    bb_n = -(no3_s + hi + a42)
+    dd_n = _safe_sqrt_pos(bb_n * bb_n - 4.0 * no3_s * hi)
+    d1_n = 0.5 * (-bb_n - dd_n)
+    d2_n = 0.5 * (-bb_n + dd_n)
+    ok1_n = (d1_n >= 0.0) & (d1_n <= hi) & (d1_n <= no3_s)
+    ok2_n = (d2_n >= 0.0) & (d2_n <= hi) & (d2_n <= no3_s)
+    delt_n = jnp.where(is_sys1, 0.0, jnp.where(ok1_n, d1_n, jnp.where(ok2_n, d2_n, 0.0)))
+    hi = hi - delt_n
+    no3_i = no3_s - delt_n
+
+    # CALCCLAQ (isocom.f:3487-3520), called with MOLAL(1) + MOLAL(7) + MOLAL(4)
+    a32 = k32 * water / (g11 * g11)
+    hi_cl_arg = hi + no3_i
+    bb_c = -(cl_s + hi_cl_arg + a32)
+    dd_c = _safe_sqrt_pos(bb_c * bb_c - 4.0 * cl_s * hi_cl_arg)
+    d1_c = 0.5 * (-bb_c - dd_c)
+    d2_c = 0.5 * (-bb_c + dd_c)
+    ok1_c = (d1_c >= 0.0) & (d1_c <= hi_cl_arg) & (d1_c <= cl_s)
+    ok2_c = (d2_c >= 0.0) & (d2_c <= hi_cl_arg) & (d2_c <= cl_s)
+    delt_c = jnp.where(has_cl, jnp.where(ok1_c, d1_c, jnp.where(ok2_c, d2_c, 0.0)), 0.0)
+    hi = hi - delt_c
+    cl_i = cl_s - delt_c
+
+    a1_g = (xk2 / kw) * rt * (g10 / g5) ** 2
+    a3_g = k3 * rt * (water / g11) ** 2
+    a4_g = k4 * rt * (water / g10) ** 2
+    hi_safe = jnp.where(hi > 1.0e-300, hi, 1.0)
+    gnh3 = jnp.where(water_gt_tiny & (hi > 1.0e-300), molal_in[2] / hi_safe / a1_g, 0.0)
+    ghno3 = jnp.where(water_gt_tiny & (~is_sys1), hi * no3_i / a4_g, 0.0)
+    ghcl = jnp.where(water_gt_tiny & has_cl, hi * cl_i / a3_g, 0.0)
+
+    molal_out = molal_in.at[0].set(hi).at[3].set(cl_i).at[6].set(no3_i)
+    gas_out = jnp.stack([gnh3, ghno3, ghcl])
+    gasaq_out = jnp.stack([jnp.zeros_like(hi), delt_c, delt_n])
+    return molal_out, gas_out, gasaq_out
+
+
+def _solve_reverse_cmaq_single(
+    waer: jax.Array,
+    rh: jax.Array,
+    temp: jax.Array,
+) -> tuple[IsorropiaResult, jax.Array]:
+    """Closed-form 4-sweep CMAQ v6.0 Reverse ISORROPIA II (all 13 metastable cases).
+
+    Reproduces CMAQ v6.0 ``ISOROPIA(CNTRL=[1, 1])`` across ``ISRP1R``
+    (``S2``/``B4``/``C2``), ``ISRP2R`` (``N3``/``B4``/``C2``), ``ISRP3R``
+    (``Q5``/``R6``/``I6``/``J3``), and ``ISRP4R``
+    (``V7``/``U8``/``W13``/``L9``/``K4``) without any Newton solve. All square
+    roots and divisions are double-``where`` guarded so derivatives remain
+    finite everywhere, including at the neutral ``HI <= TINY -> sqrt(AKW)``
+    reset.
+    """
+    waer_pos = _clip_nonneg(waer)
+    is_empty = jnp.sum(waer_pos) <= W_MIN
+    m0 = calc_zsr_m0(rh)
+
+    # First pass (TRYLIQ = .TRUE.) and optional retry (TRYLIQ = .FALSE.)
+    pairs1, meta1 = _pair_salts_cmaq_reverse(waer_pos, rh, temp, try_liq=True)
+    w_raw1 = jnp.sum(pairs1 / m0)
+    _, is_sys1_1, is_sys2_1, is_sys3_1, is_sys4_1, _, _, _, _, sulratw1, so4rat1, *_ = meta1
+    need_retry = (
+        (is_sys4_1 | is_sys3_1 | is_sys2_1)
+        & (sulratw1 <= so4rat1)
+        & (so4rat1 < 2.0)
+        & (w_raw1 <= W_MIN)
+    )
+    pairs2, meta2 = _pair_salts_cmaq_reverse(waer_pos, rh, temp, try_liq=False)
+    w_raw2 = jnp.sum(pairs2 / m0)
+    w_raw = jnp.where(need_retry, w_raw2, w_raw1)
+    water_gt_tiny = w_raw > W_MIN
+    water = jnp.where(water_gt_tiny, w_raw, W_MIN)
+    meta = tuple(jnp.where(need_retry, b, a) for a, b in zip(meta1, meta2))
+    (
+        wc, is_sys1, is_sys2, is_sys3, is_sys4,
+        is_so4_poor, _is_crna_rich, _is_cr_rich, is_free_acid, _sulratw, _so4rat, caso4,
+        psi1_l, psi2_l, psi3_l, psi4_l, psi5_l, psi6_l, psi7_l, psi8_l,
+    ) = meta
+
+    na, so4, nh4, no3, cl, ca, k, mg = (wc[i] for i in range(8))
+    has_cl = is_sys4 | is_sys3
+    ca_s = jnp.where(is_sys4, ca, 0.0)
+    k_s = jnp.where(is_sys4, k, 0.0)
+    mg_s = jnp.where(is_sys4, mg, 0.0)
+    na_s = jnp.where(has_cl, na, 0.0)
+    cl_s = jnp.where(has_cl, cl, 0.0)
+    no3_s = jnp.where(has_cl | is_sys2, no3, 0.0)
+
+    ln_k1, ln_k21, ln_k22, ln_k3, ln_k32, ln_k4, ln_k42, ln_kw = (
+        calc_equilibrium_log_constants(temp)
+    )
+    k1 = jnp.exp(ln_k1)
+    k21 = jnp.exp(ln_k21)
+    k22 = jnp.exp(ln_k22)
+    xk2 = k21 * k22
+    k3 = jnp.exp(ln_k3)
+    k32 = jnp.exp(ln_k32)
+    k4 = jnp.exp(ln_k4)
+    k42 = jnp.exp(ln_k42)
+    kw = jnp.exp(ln_kw)
+    rt = R_GAS_ISO * temp
+    akw = kw * jnp.maximum(rh, 1.0e-12) * water * water
+    sqrt_akw = _safe_sqrt_pos(akw)
+    zero = jnp.zeros_like(water)
+    gama_init = jnp.full((N_PAIR,), 0.1, dtype=jnp.float64)
+
+    # ------------------------------------------------------------------
+    # Branch A: ISRP4R sulfate-poor (V7, U8, W13) — CAI=0, neutral reset, CALCACT1
+    # ------------------------------------------------------------------
+    so4_a0 = _clip_nonneg(so4 - ca)
+    gg_a = 2.0 * so4_a0 + no3 + cl - na - nh4 - k - 2.0 * mg
+    rad_a = _safe_sqrt_pos(gg_a * gg_a + 4.0 * akw)
+    den_alk_a = 0.5 * (-gg_a + rad_a)
+    hi_aq = jnp.where(
+        gg_a > W_MIN,
+        0.5 * (gg_a + rad_a),
+        akw / jnp.where(den_alk_a > 1.0e-300, den_alk_a, 1.0),
+    )
+    oh_aq = akw / jnp.where(hi_aq > 1.0e-300, hi_aq, 1.0)
+    do_hs4_a = (hi_aq > oh_aq) & (water > 10.0 * W_MIN)
+
+    gama_a = gama_init
+    mol_a = jnp.zeros((10,), dtype=jnp.float64)
+    oh_a = oh_aq
+    ion_a = jnp.asarray(I_MIN, dtype=jnp.float64)
+    still_a = jnp.asarray(True)
+    cal_a = jnp.asarray(True)
+    for _ in range(4):
+        g7 = gama_a[6]
+        g8 = gama_a[7]
+        a8 = k1 * water / g7 * (g8 / g7) ** 2
+        bb = -(hi_aq + so4_a0 + a8)
+        d_s = jnp.where(
+            do_hs4_a,
+            0.5 * (-bb - _safe_sqrt_pos(bb * bb - 4.0 * hi_aq * so4_a0)),
+            0.0,
+        )
+        so4_s = so4_a0 - d_s
+        hi_s = hi_aq - d_s
+        hi_s = jnp.where(hi_s <= W_MIN, sqrt_akw, hi_s)
+        oh_s = akw / jnp.where(hi_s > 1.0e-300, hi_s, 1.0)
+        mol_s = jnp.stack([hi_s, na, nh4, cl, so4_s, d_s, no3, zero, k, mg])
+        mol_a = jnp.where(still_a, mol_s, mol_a)
+        oh_a = jnp.where(still_a, oh_s, oh_a)
+        do_act = still_a & cal_a
+        lg_n, ion_n = _calc_log_gama_calcact1_single(mol_s, water, temp)
+        g_n = jnp.exp(lg_n)
+        idx_c1 = jnp.array([3, 6, 7, 8, 12])
+        err_a = jnp.max(jnp.abs(gama_a[idx_c1] - g_n[idx_c1]) / jnp.maximum(gama_a[idx_c1], 1.0e-30))
+        gama_a = jnp.where(do_act, g_n, gama_a)
+        ion_a = jnp.where(do_act, ion_n, ion_a)
+        still_a = do_act
+        cal_a = do_act & (err_a >= 0.05)
+
+    a2_a = (xk2 / kw) * rt
+    a3_a = k4 * rt * (water / 0.1) ** 2
+    a4_a = k3 * rt * (water / 0.1) ** 2
+    hi_af = mol_a[0]
+    gas_a = jnp.stack([
+        nh4 / jnp.where(hi_af > 1.0e-300, hi_af, 1.0) / a2_a,
+        hi_af * no3 / a3_a,
+        hi_af * cl / a4_a,
+    ])
+    gasaq_a = jnp.zeros((3,), dtype=jnp.float64)
+
+    # ------------------------------------------------------------------
+    # Branch B: ISRP1R/2R/3R sulfate-poor (S2, N3, Q5, R6) — CALCAMAQ2/CL/NI + CALCACT1
+    # ------------------------------------------------------------------
+    gg_b = 2.0 * so4 + no3_s + cl_s - na_s - nh4
+    rad_b = _safe_sqrt_pos(gg_b * gg_b + 4.0 * akw)
+    den_alk_b = 0.5 * (-gg_b + rad_b)
+    hi_bq = jnp.where(
+        gg_b > W_MIN,
+        0.5 * (gg_b + rad_b),
+        akw / jnp.where(den_alk_b > 1.0e-300, den_alk_b, 1.0),
+    )
+    oh_bq = akw / jnp.where(hi_bq > 1.0e-300, hi_bq, 1.0)
+    is_alk_b = hi_bq < oh_bq
+    ggno3_b = _clip_nonneg(2.0 * so4 + no3_s - na_s - nh4)
+    ggcl_b = _clip_nonneg(gg_b - ggno3_b)
+
+    gama_b = gama_init
+    mol_b = jnp.zeros((10,), dtype=jnp.float64)
+    oh_b = oh_bq
+    gasaq_b = jnp.zeros((3,), dtype=jnp.float64)
+    ion_b = jnp.asarray(I_MIN, dtype=jnp.float64)
+    still_b = jnp.asarray(True)
+    cal_b = jnp.asarray(True)
+    for _ in range(4):
+        g7 = gama_b[6]
+        g8 = gama_b[7]
+        g9 = gama_b[8]
+        # Alkaline sub-branch: CALCAMAQ (S2) or CALCAMAQ2 (N3/Q5/R6)
+        a22 = k22 / kw / water * (g8 / g9) ** 2
+        alf1_a = nh4 + gg_b
+        alf2_a = -gg_b
+        bb_a2 = alf1_a + a22 * akw
+        cc_a2 = -a22 * akw * alf2_a
+        del_a2 = 0.5 * (-bb_a2 + _safe_sqrt_pos(bb_a2 * bb_a2 - 4.0 * cc_a2))
+        nh4_alk2 = alf1_a + del_a2
+        oh_alk2 = jnp.where(del_a2 <= W_MIN, sqrt_akw, del_a2)
+        hi_alk2 = akw / jnp.where(oh_alk2 > 1.0e-300, oh_alk2, 1.0)
+        nh3aq_alk2 = alf2_a - del_a2
+
+        bb_s2 = -(nh4 + oh_bq + a22 * akw)
+        del_s2 = 0.5 * (-bb_s2 - _safe_sqrt_pos(bb_s2 * bb_s2 - 4.0 * nh4 * oh_bq))
+        nh4_alk1 = _clip_nonneg(nh4 - del_s2)
+        oh_alk1 = jnp.maximum(oh_bq - del_s2, W_MIN)
+        hi_alk1 = akw / oh_alk1
+        nh3aq_alk1 = del_s2
+
+        nh4_alk = jnp.where(is_sys1, nh4_alk1, nh4_alk2)
+        oh_alk = jnp.where(is_sys1, oh_alk1, oh_alk2)
+        hi_alk = jnp.where(is_sys1, hi_alk1, hi_alk2)
+        nh3aq_alk = jnp.where(is_sys1, nh3aq_alk1, nh3aq_alk2)
+
+        # Acidic sub-branch: CALCCLAQ2 + CALCNIAQ2 + CALCHS4
+        has_ggcl = is_sys3 & (ggcl_b > W_MIN)
+        a32 = k32 * water / 0.01
+        alf1_c = cl_s - ggcl_b
+        coef_c = alf1_c + a32
+        del_c = 0.5 * (-coef_c + _safe_sqrt_pos(coef_c * coef_c + 4.0 * a32 * ggcl_b))
+        cl_ac = jnp.where(has_ggcl, alf1_c + del_c, cl_s)
+        hi_c = jnp.where(has_ggcl, jnp.where(del_c <= W_MIN, sqrt_akw, del_c), hi_bq)
+        claq_ac = jnp.where(has_ggcl, ggcl_b - del_c, 0.0)
+
+        has_ggno3 = (is_sys3 | is_sys2) & (ggno3_b > W_MIN)
+        hi_n_in = jnp.where(has_ggcl, hi_c, 0.0)
+        a42 = k42 * water / 0.01
+        alf1_n = no3_s - ggno3_b
+        bb_n = hi_n_in + alf1_n + a42
+        cc_n = hi_n_in * alf1_n - a42 * ggno3_b
+        del_n = 0.5 * (-bb_n + _safe_sqrt_pos(bb_n * bb_n - 4.0 * cc_n))
+        no3_ac = jnp.where(has_ggno3, alf1_n + del_n, no3_s)
+        hi_n_raw = hi_n_in + del_n
+        hi_ac0 = jnp.where(has_ggno3, jnp.where(hi_n_raw <= W_MIN, sqrt_akw, hi_n_raw), hi_c)
+        no3aq_ac = jnp.where(has_ggno3, ggno3_b - del_n, 0.0)
+
+        hi_for_hs4 = jnp.where(is_alk_b, hi_alk, hi_ac0)
+        do_hs4_b = ((~is_alk_b) | is_sys1) & (water > 10.0 * W_MIN)
+        a8 = k1 * water / g7 * (g8 / g7) ** 2
+        bb_h = -(hi_for_hs4 + so4 + a8)
+        d_b = jnp.where(
+            do_hs4_b,
+            0.5 * (-bb_h - _safe_sqrt_pos(bb_h * bb_h - 4.0 * hi_for_hs4 * so4)),
+            0.0,
+        )
+        so4_bs = so4 - d_b
+        hi_bs = hi_for_hs4 - d_b
+        oh_bs = jnp.where(
+            is_alk_b,
+            oh_alk,
+            akw / jnp.where(hi_bs > 1.0e-300, hi_bs, 1.0),
+        )
+        nh4_bs = jnp.where(is_alk_b, nh4_alk, nh4)
+        cl_bs = jnp.where(is_alk_b, cl_s, cl_ac)
+        no3_bs = jnp.where(is_alk_b, no3_s, no3_ac)
+        gasaq_bs = jnp.stack([
+            jnp.where(is_alk_b, nh3aq_alk, 0.0),
+            jnp.where(is_alk_b, 0.0, claq_ac),
+            jnp.where(is_alk_b, 0.0, no3aq_ac),
+        ])
+        mol_bs = jnp.stack([hi_bs, na_s, nh4_bs, cl_bs, so4_bs, d_b, no3_bs, zero, zero, zero])
+
+        mol_b = jnp.where(still_b, mol_bs, mol_b)
+        oh_b = jnp.where(still_b, oh_bs, oh_b)
+        gasaq_b = jnp.where(still_b, gasaq_bs, gasaq_b)
+        do_act = still_b & cal_b
+        lg_n, ion_n = _calc_log_gama_calcact1_single(mol_bs, water, temp)
+        g_n = jnp.exp(lg_n)
+        idx_c1 = jnp.array([3, 6, 7, 8, 12])
+        err_b = jnp.max(jnp.abs(gama_b[idx_c1] - g_n[idx_c1]) / jnp.maximum(gama_b[idx_c1], 1.0e-30))
+        gama_b = jnp.where(do_act, g_n, gama_b)
+        ion_b = jnp.where(do_act, ion_n, ion_b)
+        still_b = do_act
+        cal_b = do_act & (err_b >= 0.05)
+
+    g8_bf = gama_b[7]
+    g9_bf = gama_b[8]
+    a2_b3 = (xk2 / kw) * rt
+    a2_b12 = (xk2 / kw / jnp.maximum(rh, 1.0e-12)) * rt * (g8_bf / g9_bf) ** 2
+    a2_b = jnp.where(is_sys3, a2_b3, a2_b12)
+    a3_b = k4 * rt * (water / 0.1) ** 2
+    a4_b = k3 * rt * (water / 0.1) ** 2
+    hi_bf = mol_b[0]
+    gas_b = jnp.stack([
+        mol_b[2] / jnp.where(hi_bf > 1.0e-300, hi_bf, 1.0) / a2_b,
+        jnp.where(is_sys1, 0.0, hi_bf * mol_b[6] / a3_b),
+        jnp.where(is_sys3, hi_bf * mol_b[3] / a4_b, 0.0),
+    ])
+
+    # ------------------------------------------------------------------
+    # Branch C: Sulfate-rich, no free acid (L9, I6, B4) — closed-form LAMDA + CALCNHP
+    # ------------------------------------------------------------------
+    gama_c = gama_init
+    mol_c = jnp.zeros((10,), dtype=jnp.float64)
+    ion_c = jnp.asarray(I_MIN, dtype=jnp.float64)
+    still_c = jnp.asarray(True)
+    cal_c = jnp.asarray(True)
+    hso4_tot_l = psi8_l + psi3_l + psi2_l + psi1_l
+    so4_base_l = psi7_l + psi6_l + psi5_l + psi4_l + psi2_l
+    for _ in range(4):
+        g7 = gama_c[6]
+        g8 = gama_c[7]
+        a9 = k1 * water / g7 * (g8 / g7) ** 2
+        bb = so4_base_l + a9
+        cc = -a9 * hso4_tot_l
+        lam = 0.5 * (-bb + _safe_sqrt_pos(bb * bb - 4.0 * cc))
+        lam = jnp.minimum(jnp.maximum(lam, W_MIN), jnp.maximum(hso4_tot_l, W_MIN))
+        mol_cs = jnp.stack([
+            lam,
+            2.0 * psi4_l + psi3_l,
+            3.0 * psi2_l + 2.0 * psi5_l + psi1_l,
+            zero,
+            so4_base_l + lam,
+            _clip_nonneg(hso4_tot_l - lam),
+            zero,
+            zero,
+            psi8_l + 2.0 * psi6_l,
+            psi7_l,
+        ])
+        mol_c = jnp.where(still_c, mol_cs, mol_c)
+        do_act = still_c & cal_c
+        lg1, ion1 = _calc_log_gama_calcact1_single(mol_cs, water, temp)
+        lg4, ion4 = _calc_log_gama_and_ionic_single(mol_cs, water, temp)
+        lg_n = jnp.where(is_sys1, lg1, lg4)
+        ion_n = jnp.where(is_sys1, ion1, ion4)
+        g_n = jnp.exp(lg_n)
+        rel_all = jnp.abs(gama_c - g_n) / jnp.maximum(gama_c, 1.0e-30)
+        idx_c1 = jnp.array([3, 6, 7, 8, 12])
+        err_c = jnp.where(
+            is_sys1,
+            jnp.max(rel_all[idx_c1]),
+            jnp.where(is_sys4, jnp.max(rel_all), jnp.max(rel_all[:13])),
+        )
+        gama_c = jnp.where(do_act, g_n, gama_c)
+        ion_c = jnp.where(do_act, ion_n, ion_c)
+        still_c = do_act
+        cal_c = do_act & (err_c >= 0.05)
+
+    mol_c, gas_c, gasaq_c = _cmaq_rev_calcnhp_nh3p(
+        mol_c, no3_s, cl_s, water, water_gt_tiny, temp, gama_c,
+        k3, k32, k4, k42, xk2, kw, is_sys1, has_cl,
+    )
+    oh_c = akw / jnp.where(mol_c[0] > 1.0e-300, mol_c[0], 1.0)
+
+    # ------------------------------------------------------------------
+    # Branch D: Sulfate-rich, free acid (K4, J3, C2) — closed-form KAPA + CALCNHP
+    # ------------------------------------------------------------------
+    lam_k = jnp.maximum(so4 - nh4 - na_s - ca_s - k_s - mg_s, W_MIN)
+    psi1_k, psi2_k, psi3_k, psi4_k = nh4, na_s, k_s, mg_s
+    gama_d = gama_init
+    mol_d = jnp.zeros((10,), dtype=jnp.float64)
+    ion_d = jnp.asarray(I_MIN, dtype=jnp.float64)
+    still_d = jnp.asarray(True)
+    cal_d = jnp.asarray(True)
+    for _ in range(4):
+        g7 = gama_d[6]
+        g8 = gama_d[7]
+        a4_k = k1 * water / g7 * (g8 / g7) ** 2
+        bb = a4_k + lam_k + psi4_k
+        cc = -a4_k * (lam_k + psi3_k + psi2_k + psi1_k) + lam_k * psi4_k
+        kapa = 0.5 * (-bb + _safe_sqrt_pos(bb * bb - 4.0 * cc))
+        mol_ds = jnp.stack([
+            jnp.maximum(lam_k + kapa, W_MIN),
+            psi2_k,
+            psi1_k,
+            zero,
+            _clip_nonneg(kapa + psi4_k),
+            _clip_nonneg(lam_k + psi1_k + psi2_k + psi3_k - kapa),
+            zero,
+            zero,
+            psi3_k,
+            psi4_k,
+        ])
+        mol_d = jnp.where(still_d, mol_ds, mol_d)
+        do_act = still_d & cal_d
+        lg1, ion1 = _calc_log_gama_calcact1_single(mol_ds, water, temp)
+        lg4, ion4 = _calc_log_gama_and_ionic_single(mol_ds, water, temp)
+        lg_n = jnp.where(is_sys1, lg1, lg4)
+        ion_n = jnp.where(is_sys1, ion1, ion4)
+        g_n = jnp.exp(lg_n)
+        rel_all = jnp.abs(gama_d - g_n) / jnp.maximum(gama_d, 1.0e-30)
+        idx_c1 = jnp.array([3, 6, 7, 8, 12])
+        err_d = jnp.where(
+            is_sys1,
+            jnp.max(rel_all[idx_c1]),
+            jnp.where(is_sys4, jnp.max(rel_all), jnp.max(rel_all[:13])),
+        )
+        gama_d = jnp.where(do_act, g_n, gama_d)
+        ion_d = jnp.where(do_act, ion_n, ion_d)
+        still_d = do_act
+        cal_d = do_act & (err_d >= 0.05)
+
+    mol_d, gas_d, gasaq_d = _cmaq_rev_calcnhp_nh3p(
+        mol_d, no3_s, cl_s, water, water_gt_tiny, temp, gama_d,
+        k3, k32, k4, k42, xk2, kw, is_sys1, has_cl,
+    )
+    oh_d = akw / jnp.where(mol_d[0] > 1.0e-300, mol_d[0], 1.0)
+
+    # ------------------------------------------------------------------
+    # Select active CMAQ reverse regime
+    # ------------------------------------------------------------------
+    def _sel(a, b, c, d):
+        poor = jnp.where(is_sys4, a, b)
+        rich = jnp.where(is_free_acid, d, c)
+        return jnp.where(is_so4_poor, poor, rich)
+
+    molal = _sel(mol_a, mol_b, mol_c, mol_d)
+    gas = _sel(gas_a, gas_b, gas_c, gas_d)
+    gasaq = _sel(gasaq_a, gasaq_b, gasaq_c, gasaq_d)
+    oh = _sel(oh_a, oh_b, oh_c, oh_d)
+    gama = _sel(gama_a, gama_b, gama_c, gama_d)
+    ionic = _sel(ion_a, ion_b, ion_c, ion_d)
+
+    # Empty cell fallback (INIT1)
+    molal = jnp.where(is_empty, jnp.zeros_like(molal), molal)
+    gas = jnp.where(is_empty, jnp.zeros_like(gas), gas)
+    gasaq = jnp.where(is_empty, jnp.zeros_like(gasaq), gasaq)
+    oh = jnp.where(is_empty, zero, oh)
+    water = jnp.where(is_empty, jnp.asarray(W_MIN, dtype=jnp.float64), water)
+    gama = jnp.where(is_empty, gama_init, gama)
+    ionic = jnp.where(is_empty, jnp.asarray(I_MIN, dtype=jnp.float64), ionic)
+    caso4 = jnp.where(is_empty, zero, caso4)
+
+    h2o_mol = water * (1.0e3 / 18.0)
+    aerliq = jnp.stack(
+        [
+            molal[0],   # 0: H+
+            molal[1],   # 1: Na+
+            molal[2],   # 2: NH4+
+            molal[3],   # 3: Cl-
+            molal[4],   # 4: SO4^2-
+            molal[5],   # 5: HSO4-
+            molal[6],   # 6: NO3-
+            h2o_mol,    # 7: H2O [mol m^-3]
+            gasaq[0],   # 8: NH3(aq)
+            gasaq[1],   # 9: HCl(aq)
+            gasaq[2],   # 10: HNO3(aq)
+            oh,         # 11: OH-
+            molal[7],   # 12: Ca^2+
+            molal[8],   # 13: K+
+            molal[9],   # 14: Mg^2+
+        ]
+    )
+    aersld = jnp.zeros((N_AERSLD,), dtype=jnp.float64).at[9].set(caso4)
+    ph = -(_safe_log(molal[0], W_MIN) - _safe_log(water, W_MIN)) / LN10
+    res = IsorropiaResult(
+        gas=gas,
+        aerliq=aerliq,
+        aersld=aersld,
+        water=water,
+        h_plus=molal[0],
+        ph=ph,
+        ionic=ionic,
+        gama=gama,
+        residual_norm=jnp.asarray(0.0, dtype=jnp.float64),
+    )
+    return res, jnp.zeros((6,), dtype=jnp.float64)
+
+
 def _isorropia_reverse_single_with_x(
     waer: jax.Array,
     rh: jax.Array,
@@ -4433,14 +5312,19 @@ def _isorropia_reverse_single_with_x(
     include_undissociated_aq: bool = False,
     x_hint: jax.Array | None = None,
     cmaq_iso_compat: bool = True,
+    reverse: str = "exact",
 ) -> tuple[IsorropiaResult, jax.Array]:
     """Single-cell metastable Reverse ISORROPIA II returning ``(result, stop_gradient(x_star))``."""
+    use_bug, use_cmaq_rev = _resolve_rev_compat(cmaq_iso_compat, reverse)
+    if use_cmaq_rev:
+        return _solve_reverse_cmaq_single(waer, rh, temp)
+
     waer_pos = _clip_nonneg(waer)
     # In reverse mode, ZSR water depends explicitly on fixed aerosol moles & RH
     water = calc_zsr_water(waer_pos, rh, w_regime=None, mode_reverse=True)
     theta_tilde = jnp.concatenate([waer_pos, jnp.array([rh, temp, water])])
 
-    if cmaq_iso_compat:
+    if use_bug:
         if x_hint is None:
             solver = _SOLVE_REV_WITH_AQ_COMPAT if include_undissociated_aq else _SOLVE_REV_NO_AQ_COMPAT
             x_star = solver(theta_tilde)
@@ -4456,7 +5340,7 @@ def _isorropia_reverse_single_with_x(
             x_star = solver_w(theta_tilde, jax.lax.stop_gradient(jnp.asarray(x_hint, dtype=jnp.float64)))
     return (
         _rev_postprocess_single(
-            x_star, theta_tilde, include_undissociated_aq, cmaq_iso_compat=cmaq_iso_compat
+            x_star, theta_tilde, include_undissociated_aq, cmaq_iso_compat=use_bug
         ),
         jax.lax.stop_gradient(x_star),
     )
@@ -4470,8 +5354,10 @@ def _isorropia_reverse_with_x(
     include_undissociated_aq: bool = False,
     x_hint: jax.Array | None = None,
     cmaq_iso_compat: bool = True,
+    reverse: str = "exact",
 ) -> tuple[IsorropiaResult, jax.Array]:
     """Differentiable Reverse ISORROPIA II also returning stop-gradient ``x_star: (..., 6)`` for warm-starting."""
+    use_bug, use_cmaq_rev = _resolve_rev_compat(cmaq_iso_compat, reverse)
     waer = jnp.asarray(waer, dtype=jnp.float64)
     rh = jnp.asarray(rh, dtype=jnp.float64)
     temp = jnp.asarray(temp, dtype=jnp.float64)
@@ -4483,13 +5369,22 @@ def _isorropia_reverse_with_x(
             temp,
             include_undissociated_aq=include_undissociated_aq,
             x_hint=x_hint,
-            cmaq_iso_compat=cmaq_iso_compat,
+            cmaq_iso_compat=use_bug,
+            reverse=reverse,
         )
 
     batch_shape = jnp.broadcast_shapes(waer.shape[:-1], rh.shape, temp.shape)
     wa_b = jnp.broadcast_to(waer, batch_shape + (N_COMP,)).reshape(-1, N_COMP)
     rh_b = jnp.broadcast_to(rh, batch_shape).reshape(-1)
     t_b = jnp.broadcast_to(temp, batch_shape).reshape(-1)
+
+    if use_cmaq_rev:
+        out_flat, x_flat = jax.vmap(_solve_reverse_cmaq_single)(wa_b, rh_b, t_b)
+        out = jax.tree_util.tree_map(
+            lambda leaf: leaf.reshape(batch_shape + leaf.shape[1:]), out_flat
+        )
+        return out, jax.lax.stop_gradient(x_flat.reshape(batch_shape + (6,)))
+
     wa_pos = _clip_nonneg(wa_b)
     water_flat = jax.vmap(
         lambda w, r: calc_zsr_water(w, r, w_regime=None, mode_reverse=True)
@@ -4497,7 +5392,7 @@ def _isorropia_reverse_with_x(
     theta_tilde_flat = jnp.concatenate(
         [wa_pos, rh_b[:, None], t_b[:, None], water_flat[:, None]], axis=-1
     )
-    if cmaq_iso_compat:
+    if use_bug:
         if x_hint is None:
             batch_solver = (
                 _SOLVE_REV_WITH_AQ_COMPAT_BATCH
@@ -4540,7 +5435,7 @@ def _isorropia_reverse_with_x(
     post_fn = partial(
         _rev_postprocess_single,
         include_undissociated_aq=include_undissociated_aq,
-        cmaq_iso_compat=cmaq_iso_compat,
+        cmaq_iso_compat=use_bug,
     )
     out_flat = jax.vmap(post_fn)(x_star_flat, theta_tilde_flat)
     out = jax.tree_util.tree_map(
@@ -4558,6 +5453,7 @@ def isorropia_reverse(
     include_undissociated_aq: bool = False,
     x_hint: jax.Array | None = None,
     cmaq_iso_compat: bool = True,
+    reverse: str = "exact",
 ) -> IsorropiaResult:
     """Differentiable metastable Reverse ISORROPIA II (``CNTRL = [1, 1]``).
 
@@ -4579,16 +5475,23 @@ def isorropia_reverse(
             active 8-species ``VOLINORG`` coarse-mode path (``ISRP4R``: ``CALCV7``,
             ``CALCU8``, ``CALCW13``), where undissociated aqueous gases
             ``NH3(aq)``, ``HCl(aq)``, ``HNO3(aq)`` are omitted. If ``True``,
-            includes simultaneous aqueous undissociated equilibria.
+            includes simultaneous aqueous undissociated equilibria (used only
+            when ``reverse='exact'``).
         x_hint: Optional warm-start state ``(y, ln_g[0..4])``, shape ``(..., 6)``
             ``[dimensionless]``. Wrapped in ``jax.lax.stop_gradient`` with zero
             tangent in the IFT ``custom_jvp`` rule (``dx*/dx_hint = 0`` at the
-            converged root).
+            converged root). Unused when ``reverse='cmaq'``.
         cmaq_iso_compat: If ``True`` (default), reproduces EPA CMAQ v6.0
             ``ISRP4R`` behavior (sulfate-poor ``CALCV7``/``CALCU8``/``CALCW13``
             calling ``CALCACT1`` with ``GAMA(5,10,11) = 0.1`` because ``W(1..8)``
             remains zero from ``INIT4``). If ``False``, evaluates full 8-species
-            ``CALCACT4`` activity coefficients in all reverse-mode regimes.
+            ``CALCACT4`` activity coefficients in all reverse-mode regimes
+            (requires ``reverse='exact'``).
+        reverse: ``'cmaq'`` reproduces CMAQ v6.0 ``ISRP1R..4R`` + ``CALC_H2O``
+            with closed-form 4-sweep loops (requires ``cmaq_iso_compat=True``);
+            ``'exact'`` (default for direct low-level calls; ``IsorropiaCompat``
+            defaults to ``'cmaq'``) runs the simultaneous Newton/IFT reverse
+            solver.
 
     Returns:
         ``IsorropiaResult`` with matching leading batch shape ``(...,)``.
@@ -4600,5 +5503,6 @@ def isorropia_reverse(
         include_undissociated_aq=include_undissociated_aq,
         x_hint=x_hint,
         cmaq_iso_compat=cmaq_iso_compat,
+        reverse=reverse,
     )
     return out

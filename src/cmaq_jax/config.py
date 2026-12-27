@@ -113,9 +113,10 @@ _REMOVED_KEYS: dict[str, str] = {
         "`cmaq_iso_compat` was removed. ISORROPIA II's CALCM8 sequential sodium allocation is now always "
         "used (as in CMAQ v6.0 and GEOS-Chem). Use `isorropia_sulfate_poor: cmaq | exact` (default: cmaq) "
         "to switch forward O7 between CMAQ v6.0 CALCO7 (isofwd.f:7285-7520) and exact simultaneous equilibrium, "
-        "`isorropia_p13: cmaq | exact` (default: cmaq) for forward P13 (CMAQ v6.0 CALCP13, isofwd.f:11572-11862), and "
-        "`isorropia_reverse_bugfix: true` to fix CMAQ v6.0's reverse-mode (coarse) ISORROPIA bug (default "
-        "false reproduces CMAQ v6.0). Delete the `cmaq_iso_compat` line."
+        "`isorropia_p13: cmaq | exact` (default: cmaq) for forward P13 (CMAQ v6.0 CALCP13, isofwd.f:11572-11862), "
+        "`isorropia_reverse: cmaq | exact` (default: cmaq) for coarse-mode reverse ISORROPIA/CALC_H2O, and "
+        "`isorropia_reverse_bugfix: true` (with `isorropia_reverse: exact`) to fix CMAQ v6.0's reverse-mode "
+        "(coarse) ISORROPIA activity bug (default false reproduces CMAQ v6.0). Delete the `cmaq_iso_compat` line."
     ),
 }
 
@@ -589,6 +590,16 @@ def load_config_namespace(
         keys_str = ", ".join(missing)
         raise ValueError(
             f"Missing required config key(s) in {cfg_path} (section={section!r}): {keys_str}"
+        )
+    if (
+        getattr(args, "isorropia_reverse_bugfix", False)
+        and str(getattr(args, "isorropia_reverse", "exact")).strip().lower() == "cmaq"
+    ):
+        raise ValueError(
+            "Invalid config combination: `isorropia_reverse_bugfix: true` cannot be "
+            "combined with `isorropia_reverse: cmaq` (the default), which reproduces "
+            "CMAQ v6.0 ISRP4R including its CALCACT1 (GAMA=0.1) bug. Set "
+            "`isorropia_reverse: exact` alongside `isorropia_reverse_bugfix: true`."
         )
     return args
 

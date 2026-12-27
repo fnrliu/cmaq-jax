@@ -164,6 +164,8 @@ def test_json_config_cli_override_precedence_and_resolved_save(tmp_path: Path):
             "adjoint",
             "--hours",
             "3",
+            "--isorropia-reverse",
+            "exact",
             "--isorropia-reverse-bugfix",
             "--output-dir",
             str(out_override),
@@ -174,6 +176,7 @@ def test_json_config_cli_override_precedence_and_resolved_save(tmp_path: Path):
     assert args.mode == "adjoint"
     assert args.hours == 3
     assert args.output_dir == out_override
+    assert args.isorropia_reverse == "exact"
     assert args.isorropia_reverse_bugfix is True
     assert args.ctrl_species == "NO,ISOP"
 
@@ -522,6 +525,7 @@ def test_strict_yaml12_booleans_reject_cmaq_and_yaml11_variants(tmp_path: Path):
         "  aero: True\n"
         "  cldproc: FALSE\n"
         "  sfc_hono: TRUE\n"
+        "  isorropia_reverse: exact\n"
         "  isorropia_reverse_bugfix: True\n"
         "advanced:\n"
         "  checkpoint_chunks: true\n"
@@ -641,9 +645,16 @@ def test_removed_cmaq_iso_compat_key_gives_clear_message(tmp_path: Path):
     with pytest.raises(ValueError, match="cmaq_iso_compat` was removed.*isorropia_reverse_bugfix"):
         parse_yaml_only_config(run_mod.build_arg_parser(), [str(cfg)], section="run")
     ok = tmp_path / "new.yaml"
-    ok.write_text("bundle_dir: ./b\noutput_dir: ./o\nphysics:\n  isorropia_reverse_bugfix: true\n")
+    ok.write_text(
+        "bundle_dir: ./b\noutput_dir: ./o\nphysics:\n  isorropia_reverse: exact\n  isorropia_reverse_bugfix: true\n"
+    )
     args = parse_yaml_only_config(run_mod.build_arg_parser(), [str(ok)], section="run")
+    assert args.isorropia_reverse == "exact"
     assert args.isorropia_reverse_bugfix is True
+    bad = tmp_path / "bad_combo.yaml"
+    bad.write_text("bundle_dir: ./b\noutput_dir: ./o\nphysics:\n  isorropia_reverse_bugfix: true\n")
+    with pytest.raises(ValueError, match="isorropia_reverse_bugfix.*isorropia_reverse"):
+        parse_yaml_only_config(run_mod.build_arg_parser(), [str(bad)], section="run")
 
 
 def test_minimal_run_yaml_defaults_match_epa_run_script(tmp_path: Path) -> None:
@@ -662,6 +673,8 @@ def test_minimal_run_yaml_defaults_match_epa_run_script(tmp_path: Path) -> None:
         assert a.disable_abflux is False and a.disable_grav_setl is False  # CTM_ABFLUX Y, CTM_GRAV_SETL Y
         assert a.isorropia_reverse_bugfix is False
         assert a.isorropia_sulfate_poor == "cmaq"
+        assert a.isorropia_p13 == "cmaq"
+        assert a.isorropia_reverse == "cmaq"
     run_args = parse_args_with_config(
         run_mod.build_arg_parser(), ["--config", str(cfg)], section="run", required_fields=("bundle_dir", "output_dir")
     )

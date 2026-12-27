@@ -34,11 +34,11 @@ compile_free  "${CMAQ_SRC_DIR}/const_mod.f90"             "${BUILD_DIR}/const_mo
 compile_free  "${MECH_DIR}/RXNS_DATA_MODULE.F90"          "${BUILD_DIR}/rxns_data.o"
 compile_fixed "${CMAQ_SRC_DIR}/CGRID_SPCS_TYPES.F"        "${BUILD_DIR}/cgrid_spcs_types.o"
 compile_free  "${SCRIPT_DIR}/aero_stubs.f90"              "${BUILD_DIR}/aero_stubs.o"
-compile_fixed "${CMAQ_SRC_DIR}/aero_nml_modes.F"          "${BUILD_DIR}/aero_nml_modes.o"
 compile_fixed "${CMAQ_SRC_DIR}/CGRID_SPCS.F"              "${BUILD_DIR}/cgrid_spcs.o"
 compile_fixed "${CMAQ_SRC_DIR}/AEROMET_DATA.F"            "${BUILD_DIR}/aeromet_data.o"
 compile_fixed "${CMAQ_SRC_DIR}/AERO_BUDGET.F"             "${BUILD_DIR}/aero_budget.o"
 compile_fixed "${CMAQ_SRC_DIR}/AERO_DATA.F"               "${BUILD_DIR}/aero_data.o"
+compile_fixed "${CMAQ_SRC_DIR}/aero_nml_modes.F"          "${BUILD_DIR}/aero_nml_modes.o"
 compile_fixed "${CMAQ_SRC_DIR}/PRECURSOR_DATA.F"          "${BUILD_DIR}/precursor_data.o"
 
 # 2. Microphysics, ISORROPIA II, NPF, mass transfer, ORGAER, AEROPROC
@@ -64,11 +64,11 @@ ${FC} -O2 \
   "${BUILD_DIR}/rxns_data.o" \
   "${BUILD_DIR}/cgrid_spcs_types.o" \
   "${BUILD_DIR}/aero_stubs.o" \
-  "${BUILD_DIR}/aero_nml_modes.o" \
   "${BUILD_DIR}/cgrid_spcs.o" \
   "${BUILD_DIR}/aeromet_data.o" \
   "${BUILD_DIR}/aero_budget.o" \
   "${BUILD_DIR}/aero_data.o" \
+  "${BUILD_DIR}/aero_nml_modes.o" \
   "${BUILD_DIR}/precursor_data.o" \
   "${BUILD_DIR}/getpar.o" \
   "${BUILD_DIR}/npf.o" \

@@ -11,6 +11,7 @@ verify:
   pvo3: false                      # CTM_PVO3=N, as in the EPA 12SE1 run script
   isorropia_reverse_bugfix: false
   isorropia_p13: cmaq
+  isorropia_reverse: cmaq
   objective: o3_pm25
   ctrl_species: ["NO", "NO2", "SO2", "NH3"]
   fd_eps: 1.0e-4

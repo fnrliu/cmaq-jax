@@ -125,6 +125,7 @@ run:
     grav_setl_max_substeps: 11
     isorropia_sulfate_poor: cmaq     # cmaq (default: CALCO7 isofwd.f:7285-7520) | exact (simultaneous O7 equilibrium; CALCM8 stays on)
     isorropia_p13: cmaq              # cmaq (default: CALCP13 isofwd.f:11572-11862) | exact (simultaneous P13 equilibrium)
+    isorropia_reverse: cmaq          # cmaq (default: CMAQ v6.0 ISRP4R/CALC_H2O reverse parity) | exact (Newton reverse + exact pairing)
 
     # Runtime sanity checks (enabled by default, warning-only, never stops the run;
     # disabled in sensitivity modes). Defaults are ~10x the maximum observed in EPA's
@@ -192,3 +193,4 @@ verify:
     cld_chunk_y: auto
     isorropia_sulfate_poor: cmaq     # cmaq (default: CALCO7 isofwd.f:7285-7520) | exact (simultaneous O7 equilibrium; CALCM8 stays on)
     isorropia_p13: cmaq              # cmaq (default: CALCP13 isofwd.f:11572-11862) | exact (simultaneous P13 equilibrium)
+    isorropia_reverse: cmaq          # cmaq (default: CMAQ v6.0 ISRP4R/CALC_H2O reverse parity) | exact (Newton reverse + exact pairing)

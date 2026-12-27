@@ -6324,6 +6324,7 @@ def _load_pytree_with_extras_npz(
 _CHECKPOINT_META_LEGACY_DEFAULTS: dict[str, Any] = {
     "kz_per_step": False,
     "isorropia_p13": "exact",
+    "isorropia_reverse": "exact",
     "solar_per_step": False,
     "phot_surface_albedo": False,
     "phot_o3_column_timing": "interpolate",

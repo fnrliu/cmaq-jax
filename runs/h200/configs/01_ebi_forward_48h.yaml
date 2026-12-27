@@ -19,6 +19,7 @@ run:
     pvo3: false                    # CTM_PVO3=N, as in the EPA 12SE1 run script
     isorropia_reverse_bugfix: false
     isorropia_p13: cmaq
+    isorropia_reverse: cmaq
   advanced:
     hadv_cfl: 0.95                 # CMAQ CTM_ADV_CFL in the EPA 12SE1 run script
     chem_solver: ebi

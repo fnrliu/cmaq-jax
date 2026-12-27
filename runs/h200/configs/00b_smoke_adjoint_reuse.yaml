@@ -16,6 +16,7 @@ run:
     aqchem_smooth_ph: true
     isorropia_reverse_bugfix: false
     isorropia_p13: cmaq
+    isorropia_reverse: cmaq
   sensitivity:
     objective: o3_pm25
     ctrl_species: ["NO", "NO2", "SO2", "NH3"]

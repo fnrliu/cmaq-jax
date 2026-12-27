@@ -286,6 +286,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--isorropia-reverse",
+        type=str,
+        choices=("cmaq", "exact"),
+        default="cmaq",
+        help=(
+            "Coarse-mode reverse ISORROPIA II and CALC_H2O mode: 'cmaq' (default, CMAQ v6.0 ISRP1R..4R + CALC_H2O; "
+            "incompatible with isorropia_reverse_bugfix=true) or 'exact' (simultaneous Newton/IFT reverse solver)."
+        ),
+    )
+    p.add_argument(
         "--volinorg-stop-grad-coarse-rev",
         type=str,
         choices=("auto", "true", "false"),
@@ -467,6 +477,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         isorropia_reverse_bugfix=args.isorropia_reverse_bugfix,
         isorropia_sulfate_poor=args.isorropia_sulfate_poor,
         isorropia_p13=args.isorropia_p13,
+        isorropia_reverse=args.isorropia_reverse,
     )
 
     chunk_profile = resolve_auto_chunk_profile(
@@ -1126,6 +1137,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
         "isorropia_reverse_bugfix": bool(args.isorropia_reverse_bugfix),
         "isorropia_sulfate_poor": str(args.isorropia_sulfate_poor),
         "isorropia_p13": str(args.isorropia_p13),
+        "isorropia_reverse": str(args.isorropia_reverse),
         "volinorg_stop_grad_coarse_rev": bool(volinorg_stop_grad_coarse_rev),
         "fd_eps": eps,
         "smooth_ph_check": smooth_ph_check,
