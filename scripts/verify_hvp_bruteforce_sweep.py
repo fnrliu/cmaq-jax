@@ -400,7 +400,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         cldproc_enabled=cldproc_enabled,
         cldproc_requested=True,
         pvo3_enabled=pvo3_enabled,
-        pvo3_requested=(not args.disable_pvo3),
+        pvo3_requested=bool(args.pvo3),
     )
 
     if (not abflux_enabled) and state0.abflux_state is not None:

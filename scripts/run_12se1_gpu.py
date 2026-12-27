@@ -2836,7 +2836,7 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
     _load_calls: dict[str, int | None] = {"n": 0, "prev_offset": None}
 
     # Lazy per-hour loader for static (met_start, met_end) pairs (zero 48h host-RAM bloat)
-    def _load_met_pair(offset: int) -> tuple[Met3D, Met3D]:
+    def _load_met_pair(offset: int) -> tuple[Met3D, Met3D, jax.Array]:
         h = args.start_hour + int(offset)
         idx = int(_load_calls["n"] or 0)
         prev_off = _load_calls["prev_offset"]
@@ -3117,9 +3117,9 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             )
 
             @jax.jit
-            def _ddm_hour(st, st_dot, u, u_dot, ms, me, w_h):
+            def _ddm_hour(st, st_dot, u, u_dot, ms, me, min_strat_h, w_h):
                 def _f(s_in, u_in):
-                    hr = _hour_step_ctrl(s_in, u_in, (ms, me))
+                    hr = _hour_step_ctrl(s_in, u_in, (ms, me, min_strat_h))
                     val = _hour_loss(hr, w_h)
                     return hr.state_end, val, hr.ros3_diag
 
@@ -3135,9 +3135,9 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             ddm_ros3_hours = 0
             for offset in range(n_hours):
                 t_h0 = time.perf_counter()
-                ms, me = _load_met_pair(offset)
+                ms, me, min_strat_h = _load_met_pair(offset)
                 (st, v, r_diag_h), (st_dot, v_dot) = _ddm_hour(
-                    st, st_dot, u_one, hour_tangents_jnp[offset], ms, me, hour_loss_aux[offset]
+                    st, st_dot, u_one, hour_tangents_jnp[offset], ms, me, min_strat_h, hour_loss_aux[offset]
                 )
                 jax.block_until_ready(v_dot)
                 if r_diag_h is not None:
@@ -3205,9 +3205,9 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             )
 
             @jax.jit
-            def _hddm_hour(st, st_d1, st_d2, st_d12, u, u_d1, ms, me, w_h):
+            def _hddm_hour(st, st_d1, st_d2, st_d12, u, u_d1, ms, me, min_strat_h, w_h):
                 def _f(s_in, u_in):
-                    hr = _hour_step_ctrl(s_in, u_in, (ms, me))
+                    hr = _hour_step_ctrl(s_in, u_in, (ms, me, min_strat_h))
                     val = _hour_loss(hr, w_h)
                     return hr.state_end, val, hr.ros3_diag
 
@@ -3233,9 +3233,9 @@ def main(argv: Sequence[str] | str | Path | None = None) -> dict[str, object]:
             hddm_ros3_hours = 0
             for offset in range(n_hours):
                 t_h0 = time.perf_counter()
-                ms, me = _load_met_pair(offset)
+                ms, me, min_strat_h = _load_met_pair(offset)
                 ((st, v, r_diag_h), (st_d1, v_d1)), ((st_d2,), (st_d12, v_d2)) = _hddm_hour(
-                    st, st_d1, st_d2, st_d12, u_one, hour_tangents_jnp[offset], ms, me, hour_loss_aux[offset]
+                    st, st_d1, st_d2, st_d12, u_one, hour_tangents_jnp[offset], ms, me, min_strat_h, hour_loss_aux[offset]
                 )
                 jax.block_until_ready(v_d2)
                 if r_diag_h is not None:
