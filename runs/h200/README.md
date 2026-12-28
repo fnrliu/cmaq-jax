@@ -87,7 +87,7 @@ The brute-force runs of steps 3 and 4 cost about as much as the forward runs of 
 - **Job hit its time limit, or the node crashed:** submit the same command again. Finished parts are skipped (markers in `$OUT_ROOT/.done/`), and the adjoint/HVP runs continue from their on-disk checkpoints.
 - **A step failed:** the job stops and prints the last 25 lines of that step's log. All logs are in `$OUT_ROOT/logs/`. Please send the log, or just run `collect.sh` and send the tarball.
 - **"ROS3 exhausted max_steps … aborting"** in steps 3–5: this is a deliberate stop that prevents a wasted reverse sweep. Report it; don't rerun.
-- **Out of GPU memory:** report it with the log. If the GPU is shared with other jobs, set `max_vram_gb:` under `guardrails:` in the YAML, or ask Jiachen.
+- **Out of GPU memory:** close other programs on the GPU, then check that `XLA_PYTHON_CLIENT_PREALLOCATE` is `true`. If it still runs out of memory, report it with the log.
 - **To redo one part:** delete its marker, e.g. `rm $OUT_ROOT/.done/02_ros3_forward`, and resubmit that step.
 
 ## Using more than one GPU (optional)

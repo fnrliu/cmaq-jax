@@ -149,7 +149,7 @@ python scripts/evaluate_12se1.py --config configs/12se1_cmaq_v6.0_benchmark_pari
 # 4. Run 1st/2nd-order AD self-consistency (DDM/Adjoint/HDDM/HVP vs. FD + Taylor checks) (GPU)
 #    Uses the production default volinorg_stop_grad_coarse_rev: auto (True). To audit
 #    True vs. False vs. FD side by side, set verify.compare_coarse_rev_stop_grad: true.
-XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/verify_12se1_sensitivities.py \
+XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 python scripts/verify_12se1_sensitivities.py \
   --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 ```
 

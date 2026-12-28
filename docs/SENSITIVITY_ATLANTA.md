@@ -42,9 +42,11 @@ A single reverse-mode adjoint pass computes the exact gradient of Atlanta aftern
 ### Reproducing the 23-Hour Adjoint Run
 
 ```bash
-XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py \
+XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 python scripts/run_12se1_gpu.py \
   --config configs/12se1_atlanta_o3_adjoint.yaml
 ```
+
+*(Leave `XLA_PYTHON_CLIENT_PREALLOCATE` on for adjoint and HVP runs so JAX claims GPU memory as one block.)*
 
 ---
 
@@ -94,5 +96,5 @@ verify:
   compare_coarse_rev_stop_grad: true   # True vs. False vs. centered FD
 ```
 ```bash
-XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/verify_12se1_sensitivities.py configs/verify_coastal_hno3.yaml
+XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 python scripts/verify_12se1_sensitivities.py configs/verify_coastal_hno3.yaml
 ```

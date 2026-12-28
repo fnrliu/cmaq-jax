@@ -51,8 +51,8 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py configs/run_
 # 3. Evaluate against EPA CMAQ v6.0 NetCDF outputs (CPU)
 python scripts/evaluate_12se1.py configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 
-# 4. Run 23h Atlanta O3 2D spatial receptor adjoint footprint from hour 0 (GPU)
-XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py configs/12se1_atlanta_o3_adjoint.yaml
+# 4. Run 23h Atlanta O3 2D spatial receptor adjoint footprint from hour 0 (GPU; keep preallocation on)
+XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 python scripts/run_12se1_gpu.py configs/12se1_atlanta_o3_adjoint.yaml
 
 # 5. Run matched afternoon 8h Atlanta O3 2nd-order HVP + nonlinear sweep (GPU)
 BUNDLE_DIR=./data/bundle_12se1_48h OUT_ROOT=./outputs \

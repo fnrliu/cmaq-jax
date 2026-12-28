@@ -102,7 +102,7 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py \
 python scripts/evaluate_12se1.py --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 
 # 4. Verify 1st/2nd-order AD self-consistency & Taylor accuracy (GPU)
-XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/verify_12se1_sensitivities.py \
+XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 python scripts/verify_12se1_sensitivities.py \
   --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 ```
 
@@ -115,7 +115,7 @@ run:
   hours: 1
 ```
 ```bash
-XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py configs/my_adj_1h_test.yaml
+XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 python scripts/run_12se1_gpu.py configs/my_adj_1h_test.yaml
 ```
 
 ### Command-Line Utilities
@@ -159,7 +159,7 @@ Three helper scripts keep ordinary command-line flags:
 
 2. **Recommended HPC practices:**
    - **Split CPU and GPU jobs:** Run `preprocess_12se1.py` and `evaluate_12se1.py` on cheap CPU partitions; submit `run_12se1_gpu.py` to a single-GPU node (A100, H100, L4, or V100 with `float64` support). *(Current release targets 1 GPU per run; multi-GPU domain decomposition via `jax.sharding` is planned.)*
-   - **Always set `XLA_PYTHON_CLIENT_PREALLOCATE=false`** so JAX allocates VRAM dynamically rather than grabbing 75% up front.
+   - **GPU memory preallocation:** Use `XLA_PYTHON_CLIENT_PREALLOCATE=false` only when several programs share a GPU. For adjoint and HVP runs, leave preallocation on (`true`) and set `XLA_PYTHON_CLIENT_MEM_FRACTION=0.95` so JAX claims GPU memory as one block; claiming it in pieces can split free memory and cause out-of-memory errors during the backward pass.
    - **Point `cache_dir` (in `shared:` or `run:`) to fast shared scratch** (e.g., `/scratch/$USER/cmaq_jax_xla_cache`) so subsequent jobs skip XLA cold compilation.
    - **Handle cluster walltime limits cleanly** using `restart_every: 24`. For the next job, set `run.restart.resume_from: <out_dir>` (the latest `restart_hour_*.npz` is selected and `start_hour` is inferred), or name a specific `restart_hour_0024.npz`.
 

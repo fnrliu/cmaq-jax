@@ -18,7 +18,10 @@ fi
 VENV_DIR="${VENV_DIR:-${REPO_DIR}/.venv}"
 export BUNDLE_DIR REF_DIR OUT_ROOT VENV_DIR REPO_DIR
 export CACHE_DIR="${OUT_ROOT}/xla_cache"
-export XLA_PYTHON_CLIENT_PREALLOCATE=false
+# Claim GPU memory as one block at the start. The adjoint needs one large piece, and claiming it
+# bit by bit can split the free memory. Set both in paths.env to share the GPU with other jobs.
+export XLA_PYTHON_CLIENT_PREALLOCATE="${XLA_PYTHON_CLIENT_PREALLOCATE:-true}"
+export XLA_PYTHON_CLIENT_MEM_FRACTION="${XLA_PYTHON_CLIENT_MEM_FRACTION:-0.95}"
 export MPLBACKEND=Agg   # plots are written to files; never inherit a notebook's inline backend
 export PYTHONUNBUFFERED=1
 
