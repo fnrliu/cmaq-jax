@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.1.1 (DATE)
+## v1.1.1 (2026-12-28)
 
 Over the 48-hour `12SE1` `EBI` benchmark against CMAQ v6.0, surface biases drop from +0.91% to +0.08% for O3, -1.99% to -0.06% for NO2, -0.97% to +0.26% for HNO3, -0.90% to +0.01% for PM2.5, -3.45% to +0.09% for PM2.5 nitrate (R² 0.908 to 0.9998) and -2.74% to -0.24% for PM2.5 ammonium. Forward `EBI` speed on an A100 40 GB improves from 17.0 to 16.2 s per model hour (17.0 min total with compilation, 13.0 GB peak), and a 2-hour daytime `ROS3` adjoint on an A100 80 GB matches central differences within 0.08% for isoprene (±10%) and 0.49% for NOx (±5%). A few wet-deposition and hour-48 aloft biases grew slightly (wet fine nitrate +1.4%, aloft fine NH4 +2.2% and fine Cl +3.8%). See [docs/EVALUATION_12SE1.md](docs/EVALUATION_12SE1.md).
 
