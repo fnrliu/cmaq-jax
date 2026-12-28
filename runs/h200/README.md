@@ -4,7 +4,7 @@ This package is for **cmaq-jax v1.1.1**. It runs every simulation needed for the
 
 ## What you need
 
-- One H200 GPU node with an NVIDIA driver, plus Python 3.11 or newer. The pip-installed JAX ships its own CUDA, so no CUDA module is needed.
+- One H200 GPU node with an NVIDIA driver, plus Python 3.11 or newer. `setup.sh` installs `jax[cuda12]==0.12.1` by default (override with `JAX_VERSION` in `paths.env`), which ships its own CUDA, so no CUDA module is needed.
 - About **300 GB of free disk** for outputs. The adjoint and HVP runs write a 3.4 GB state checkpoint for every model hour (about 80 GB for the 23-h adjoint alone), so use scratch if you have it.
 - About **128 GB of RAM** on the node.
 - The preprocessed **12SE1 bundle** (about 12 GB): `bundle_12se1_48h_v3` with the updated `grid.npz` (from the v1.1.1 preprocessor or `tools/add_phot_albedo_to_bundle.py`). Check that `phot_alb_ref` and `phot_omi_maps` are in `grid.npz`, and that the run header does not list them under `"Defaults in use"`.
@@ -104,7 +104,7 @@ For example, `sbatch runs/h200/submit_slurm.sh 1`, `… 2` and `… 3` together,
 | File | Purpose |
 | :--- | :--- |
 | `paths.env.example` | Copy to `paths.env` and set your paths (the only file you edit) |
-| `setup.sh` | Creates the Python environment, checks the GPU, the bundle and the reference files |
+| `setup.sh` | Creates the Python environment (installing `jax[cuda12]==0.12.1` by default; override via `JAX_VERSION` in `paths.env`), checks the GPU, the bundle (including updated `grid.npz`) and the reference files |
 | `run_all.sh` | Runs the steps in order with logging and restart markers |
 | `submit_slurm.sh`, `submit_pbs.sh` | Batch wrappers around `run_all.sh` |
 | `collect.sh` | Packs summaries, evaluation tables and plots, sensitivity arrays and logs (no hourly fields or checkpoints) |

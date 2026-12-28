@@ -35,12 +35,14 @@ if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
   fi
 fi
 activate_venv
-say "-- installing cmaq-jax and CUDA JAX"
+JAX_VERSION="${JAX_VERSION:-0.12.1}"
+JAX_SPEC="jax[cuda12]==${JAX_VERSION}"
+say "-- installing cmaq-jax and CUDA JAX (${JAX_SPEC})"
 if command -v uv >/dev/null 2>&1; then
-  uv pip install --python "${VENV_DIR}/bin/python" -e "${REPO_DIR}[dev]" "jax[cuda12]"
+  uv pip install --python "${VENV_DIR}/bin/python" -e "${REPO_DIR}[dev]" "${JAX_SPEC}"
 else
   python -m pip install --upgrade pip
-  python -m pip install -e "${REPO_DIR}[dev]" "jax[cuda12]"
+  python -m pip install -e "${REPO_DIR}[dev]" "${JAX_SPEC}"
 fi
 say "python    : $(python --version 2>&1)"
 say "jax       : $(python -c 'import jax; print(jax.__version__)')"
@@ -65,6 +67,25 @@ fail=0
 for f in grid.npz init_state.npz; do
   if [[ -f "${BUNDLE_DIR}/${f}" ]]; then say "ok   bundle/${f}"; else say "MISSING bundle/${f}"; fail=1; fi
 done
+if [[ -f "${BUNDLE_DIR}/grid.npz" ]]; then
+  missing_grid_keys=$(python - "${BUNDLE_DIR}/grid.npz" <<'EOF'
+import sys
+import numpy as np
+
+req = ("phot_alb_ref", "phot_alb_scheme", "phot_omi_maps")
+with np.load(sys.argv[1]) as g:
+    missing = [k for k in req if k not in g.files]
+print(" ".join(missing))
+EOF
+)
+  if [[ -z "${missing_grid_keys}" ]]; then
+    say "ok   bundle/grid.npz (phot_alb_ref, phot_alb_scheme, phot_omi_maps present)"
+  else
+    say "OUTDATED bundle/grid.npz: missing ${missing_grid_keys}."
+    say "  Use the updated grid.npz (from the v1.1.1 preprocessor or tools/add_phot_albedo_to_bundle.py, e.g. grid_with_albedo.npz)."
+    fail=1
+  fi
+fi
 if [[ -f "${BUNDLE_DIR}/BUNDLE_MANIFEST.txt" ]]; then
   cp "${BUNDLE_DIR}/BUNDLE_MANIFEST.txt" "${OUT_ROOT}/logs/BUNDLE_MANIFEST.txt"
   mg=$(grep -m1 'MGEMIS' "${BUNDLE_DIR}/BUNDLE_MANIFEST.txt" || true)

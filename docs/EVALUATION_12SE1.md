@@ -28,7 +28,7 @@ This document records the end-to-end 3D parity and GPU performance results of **
 | Larger chemistry chunks | `chem_chunk_size: auto` gives forward runs 72 cells per GPU core block (SM), up from 18. `ROS3` on GPUs with slow `float64`, such as the L4, uses 26. |
 | Sorting cells (`chem_sort: step_count`) | Cells that need a similar number of solver steps share a chunk, so easy cells don't wait for hard ones. |
 | ISORROPIA rescue solver | The few cells that need the slower backup solver no longer run all of its stages. The batch stops when every cell has converged. |
-| ISORROPIA reverse quadratic (v1.1.1) | `isorropia_reverse: cmaq` solves the sulfate-poor reverse `H+` quadratic in closed form instead of a Newton loop, cutting A100 `EBI` time from 17.0 to 16.2 s/hr. |
+| ISORROPIA reverse quadratic (v1.1.1) | `isorropia_reverse: cmaq` solves the sulfate-poor reverse `H+` quadratic in closed form instead of a Newton loop. This made the aerosol step about 1.5x faster in a CPU test; its effect on the GPU was not measured separately. The whole v1.1.1 run averaged 16.2 s/hr against 17.0 for v1.1.0. |
 
 ### Do the results change?
 
@@ -113,7 +113,7 @@ Remaining differences in the v1.1.1 48-hour `EBI` run:
 
 ## Adjoint check (v1.1.1)
 
-A 2-hour daytime `ROS3` adjoint on the full `12SE1` domain (`35 × 80 × 100` = `280,000` cells, `fp64`, 12 steps of `300 s` per hour, `17–19 UTC` on 1 July 2022 from a matched hour-17 restart), measured 28 December 2026 on one NVIDIA A100 80 GB (RunPod), commit `7dd1ac6`. The objective is mean surface `O3` over a `5 × 5` box at Atlanta (`y=37..41`, `x=28..32`), with 2D spatial emission controls for 10 species (`NO`, `NO2`, `ISOP`, `TERP`, `FORM`, `OLE`, `TOL`, `XYLMN`, `NH3`, `SO2`), `aqchem_smooth_ph: true`, and `volinorg_stop_grad_coarse_rev: true`.
+A 2-hour daytime `ROS3` adjoint on the full `12SE1` domain (`35 × 80 × 100` = `280,000` cells, `fp64`, 12 steps of `300 s` per hour, `17–19 UTC` on 1 July 2022 from an hour-17 restart from a `ROS3` run of an earlier code version), measured 28 December 2026 on one NVIDIA A100 80 GB (RunPod), commit `7dd1ac6`. The adjoint and the forward runs used the same restart. The objective is mean surface `O3` over a `5 × 5` box at Atlanta (`y=37..41`, `x=28..32`), with 2D spatial emission controls for 10 species (`NO`, `NO2`, `ISOP`, `TERP`, `FORM`, `OLE`, `TOL`, `XYLMN`, `NH3`, `SO2`), `aqchem_smooth_ph: true`, and `volinorg_stop_grad_coarse_rev: true`.
 
 The adjoint forward objective (`48.29358235 ppb`) matches the unperturbed forward sweep (`48.29358236 ppb`, relative difference `2.0e-11`). Domain-integrated adjoint gradients are checked against central differences from full forward runs with domain-wide emissions scaled up and down (`NOx` = `NO` `-0.1009` + `NO2` `+0.1989`):
 

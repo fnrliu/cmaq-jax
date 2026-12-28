@@ -73,7 +73,7 @@ Porting a legacy atmospheric CTM to end-to-end 1st- and 2nd-order automatic diff
 - **Chunk size (`hardware.py`):** `chem_chunk_size: auto` uses a number of cells per streaming multiprocessor (SM) that depends on the solver, the GPU's `float64` speed and the mode, limited by memory. It doesn't depend on the grid until memory runs short.
 - **Sorting (`chem_sort: step_count`, `driver_3d.py`):** cells are ordered by their solver count in the previous sync step, taking the largest count in a 3x3 neighborhood. The first step of each hour orders them by `NO`. Results return in grid order.
 - **ISORROPIA rescue (`isorropia.py`):** the backup stages run as a batch with an unbatched stage index. Under `vmap`, a per-cell stage index would turn each `lax.cond` into a select and run the 200-iteration Picard stage every time.
-- **ISORROPIA reverse quadratic (v1.1.1, `isorropia.py`):** `isorropia_reverse: cmaq` solves the sulfate-poor reverse `H+` quadratic in closed form instead of a Newton loop, speeding up `aero_3d_step` on CPU by ~1.5x and reducing 48-hour A100 `EBI` time from `17.0` to `16.2 s/hr`.
+- **ISORROPIA reverse quadratic (v1.1.1, `isorropia.py`):** `isorropia_reverse: cmaq` solves the sulfate-poor reverse `H+` quadratic in closed form instead of a Newton loop. This made the aerosol step about 1.5x faster in a CPU test; its effect on the GPU was not measured separately (the whole v1.1.1 48-hour A100 `EBI` run averaged `16.2 s/hr` against `17.0` for v1.1.0).
 
 ---
 
