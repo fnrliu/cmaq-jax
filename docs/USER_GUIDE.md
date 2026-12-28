@@ -207,7 +207,7 @@ With `chem_chunk_size: auto` (the default), the chemistry chunk is the smaller o
 | GPU / Device | Recommended Precision | Forward `chem_chunk_size` | Adjoint / HVP `chem_chunk_size` | Notes |
 | :--- | :---: | ---: | ---: | :--- |
 | **NVIDIA H100 / H200** | `fp64` | `auto` (about `9300`, not yet measured) | `auto` | Archived H100 NVL run: `28.1 s/hr` warm `fp64` on 12SE1 with chem `16384`; a chunk-size sweep is pending. The 12SE1 reverse hour needs about 55 GB. |
-| **NVIDIA A100 40–80 GB** | `fp64` | `auto` (about `7600`) | `auto` | 48h 12SE1 `fp64` forward with `chem_sort: step_count`: `17.0 s/hr` with `EBI` (A100 40 GB, chunk `8192`), `29.6 s/hr` with `ROS3` (chunk `6144`). |
+| **NVIDIA A100 40–80 GB** | `fp64` | `auto` (about `7600`) | `auto` | 48h 12SE1 `fp64` forward with `chem_sort: step_count`: `16.2 s/hr` with `EBI` (v1.1.1, A100 40 GB, chunk `8192`, `13.0 GB` peak), `29.6 s/hr` with `ROS3` (v1.1.0, chunk `6144`). 2h daytime `ROS3` adjoint (v1.1.1, A100 80 GB): `42.4 GB` peak, `465 s` per warm backward hour. |
 | **NVIDIA L4 24 GB** | `fp64` | `auto` (about `4100` `EBI`, `1500` `ROS3`) | not feasible for 12SE1 | 48h 12SE1 `fp64` `EBI` forward with `chem_sort: step_count`: `61.5 s/hr`, `12.3 GB` peak. `mixed` remains an option to save memory. The 12SE1 adjoint/HVP reverse hour (about 55 GB) does not fit. |
 | **CPU (testing)** | `fp64` | `auto` (`1024`) | `auto` | Small bundles only. |
 

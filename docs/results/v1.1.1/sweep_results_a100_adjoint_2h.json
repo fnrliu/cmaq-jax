@@ -1,0 +1,156 @@
+{
+  "config": {
+    "aqchem_smooth_ph": true,
+    "bundle_dir": "/workspace/cmaq/bundle",
+    "chunks": {
+      "aero_chunk_z": 18,
+      "chem_chunk_size": 7616,
+      "cld_chunk_y": 80,
+      "phot_chunk_y": 80
+    },
+    "defaults_in_use": {
+      "hfx, lh (hourly)": "buoyancy flux recovered from hourly HOL for kz_per_step"
+    },
+    "enable_pvo3": false,
+    "enable_sfc_hono": true,
+    "hadv_cfl": 0.95,
+    "hours": 2,
+    "ic_start_hour_mismatch": false,
+    "isorropia_p13": "cmaq",
+    "isorropia_reverse": "cmaq",
+    "isorropia_reverse_bugfix": false,
+    "isorropia_sulfate_poor": "cmaq",
+    "kz_per_step": true,
+    "kz_per_step_source": "recovered_hol",
+    "mech": "cb6r5_ae7_aq",
+    "min_strat_o3_frac_init": 0.43910867611985593,
+    "min_strat_o3_source": "seasonal(VGTOP=5000Pa)",
+    "objective_hours": "17:19",
+    "phot_o3_column_timing": "cmaq",
+    "phot_o3_column_timing_source": "grid_omi_maps",
+    "phot_surface_albedo": true,
+    "phot_surface_albedo_source": "lufrac:NLCD40",
+    "precision": "fp64",
+    "receptor": {
+      "n_cells": 25,
+      "radius": 2,
+      "x": 30,
+      "x0": 28,
+      "x1": 33,
+      "y": 39,
+      "y0": 37,
+      "y1": 42
+    },
+    "resume_from": "/workspace/cmaq/restart_hour_0017.npz",
+    "solar_per_step": true,
+    "solar_per_step_source": "latlon_jdate",
+    "start_hour": 17
+  },
+  "hvp_ref": null,
+  "isop_cross_check": {
+    "alpha_nox": 1.0,
+    "fd_g_isop_ppb": 0.5581542091726277
+  },
+  "ros3_unfinished_cells_total": 0,
+  "scenarios": [
+    {
+      "alpha_isop": 1.0,
+      "alpha_nox": 1.0,
+      "elapsed_sec": 196.96462408802472,
+      "hourly_o3_ppb": [
+        48.40423558692274,
+        48.18292912356956
+      ],
+      "label": "nox_1.00",
+      "o3_ppb": 48.293582355246144,
+      "peak_vram_gb": 11.161499904,
+      "ros3_max_steps_used": 10,
+      "ros3_unfinished_cells": 0
+    },
+    {
+      "alpha_isop": 1.0,
+      "alpha_nox": 0.95,
+      "elapsed_sec": 74.77071780408733,
+      "hourly_o3_ppb": [
+        48.42375238141562,
+        48.151159279527924
+      ],
+      "label": "nox_0.95",
+      "o3_ppb": 48.28745583047177,
+      "peak_vram_gb": 11.163598592,
+      "ros3_max_steps_used": 10,
+      "ros3_unfinished_cells": 0
+    },
+    {
+      "alpha_isop": 1.0,
+      "alpha_nox": 1.05,
+      "elapsed_sec": 75.47271576710045,
+      "hourly_o3_ppb": [
+        48.38365773174261,
+        48.210954762223714
+      ],
+      "label": "nox_1.05",
+      "o3_ppb": 48.29730624698316,
+      "peak_vram_gb": 11.166735104,
+      "ros3_max_steps_used": 10,
+      "ros3_unfinished_cells": 0
+    },
+    {
+      "alpha_isop": 1.0,
+      "alpha_nox": 0.9,
+      "elapsed_sec": 75.06152436207049,
+      "hourly_o3_ppb": [
+        48.442154611074486,
+        48.11540393993032
+      ],
+      "label": "nox_0.90",
+      "o3_ppb": 48.2787792755024,
+      "peak_vram_gb": 11.168398848,
+      "ros3_max_steps_used": 10,
+      "ros3_unfinished_cells": 0
+    },
+    {
+      "alpha_isop": 1.0,
+      "alpha_nox": 1.1,
+      "elapsed_sec": 75.50195008981973,
+      "hourly_o3_ppb": [
+        48.36207513118126,
+        48.235387747757045
+      ],
+      "label": "nox_1.10",
+      "o3_ppb": 48.29873143946915,
+      "peak_vram_gb": 11.168398848,
+      "ros3_max_steps_used": 10,
+      "ros3_unfinished_cells": 0
+    },
+    {
+      "alpha_isop": 0.9,
+      "alpha_nox": 1.0,
+      "elapsed_sec": 75.46749206306413,
+      "hourly_o3_ppb": [
+        48.37875125675845,
+        48.09400309301349
+      ],
+      "label": "nox_1.00_isop_0.90",
+      "o3_ppb": 48.23637717488597,
+      "peak_vram_gb": 11.168398848,
+      "ros3_max_steps_used": 10,
+      "ros3_unfinished_cells": 0
+    },
+    {
+      "alpha_isop": 1.1,
+      "alpha_nox": 1.0,
+      "elapsed_sec": 75.4493495898787,
+      "hourly_o3_ppb": [
+        48.42841203516569,
+        48.26760399827531
+      ],
+      "label": "nox_1.00_isop_1.10",
+      "o3_ppb": 48.3480080167205,
+      "peak_vram_gb": 11.174862592,
+      "ros3_max_steps_used": 10,
+      "ros3_unfinished_cells": 0
+    }
+  ],
+  "total_elapsed_sec": 648.7313764879946
+}

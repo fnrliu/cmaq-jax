@@ -67,15 +67,15 @@ For Google Colab, see [`notebooks/cmaq_jax_12se1_colab.ipynb`](notebooks/cmaq_ja
 
 48-hour `12SE1` forward run (`280,000` cells, full physics, `fp64`, one GPU):
 
-| GPU | Solver | Seconds per model hour | Before v1.1 | 48-hour run |
-| :--- | :---: | ---: | ---: | ---: |
-| NVIDIA A100 (40 GB) | `EBI` | **17.0** | 29 | 17 min |
-| NVIDIA A100 (40 GB) | `ROS3` | **29.6** | 46 | 27 min |
-| NVIDIA L4 (24 GB) | `EBI` | **61.5** | 126 | 53 min |
+| GPU | Solver | Version | Seconds per model hour | Before v1.1 | 48-hour run |
+| :--- | :---: | :---: | ---: | ---: | ---: |
+| NVIDIA A100 (40 GB) | `EBI` | v1.1.1 | **16.2** | 29 | 17 min |
+| NVIDIA A100 (40 GB) | `ROS3` | v1.1.0 | **29.6** | 46 | 27 min |
+| NVIDIA L4 (24 GB) | `EBI` | v1.1.0 | **61.5** | 126 | 53 min |
 
-For reference, EPA's CMAQ v6.0 benchmark run takes 15.6 s per model hour with `EBI` on 32 CPU processes. Run times include hourly output; the 48-hour totals also include compilation. See [docs/EVALUATION_12SE1.md](docs/EVALUATION_12SE1.md#current-speed-v11) for details.
+For reference, EPA's CMAQ v6.0 benchmark run takes 15.6 s per model hour with `EBI` on 32 CPU processes. Run times include hourly output; the 48-hour totals also include compilation. `ROS3` and L4 were not re-measured with v1.1.1. See [docs/EVALUATION_12SE1.md](docs/EVALUATION_12SE1.md#current-speed-v11) for details.
 
-Against EPA's CMAQ v6.0 run, 48-hour surface biases are +0.9% for O3, -2.0% for NO2 and -0.9% for PM2.5 with `EBI`. [Full table](docs/EVALUATION_12SE1.md#48-hour-accuracy-v11).
+Against EPA's CMAQ v6.0 run, v1.1.1 48-hour surface biases with `EBI` are +0.08% for O3, -0.06% for NO2 and +0.01% for PM2.5 (+0.09% for PM2.5 nitrate). [Full table](docs/EVALUATION_12SE1.md#48-hour-accuracy-v11).
 
 To get these speeds, keep `chem_sort: step_count` and `chem_chunk_size: auto` in the run config, as in the provided forward configs. **Upgrading from v1.0?** Follow the steps in [CHANGELOG.md](CHANGELOG.md#upgrading-from-v10).
 

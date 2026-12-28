@@ -1,13 +1,13 @@
 # cmaq-jax runs on one H200
 
-This folder runs every simulation needed for the cmaq-jax papers on **one** NVIDIA H200 (any GPU with 80 GB or more works), with a single command. You only edit one file of paths.
+This package is for **cmaq-jax v1.1.1**. It runs every simulation needed for the cmaq-jax papers on **one** NVIDIA H200 (any GPU with 80 GB or more works), with a single command. You only edit one file of paths.
 
 ## What you need
 
 - One H200 GPU node with an NVIDIA driver, plus Python 3.11 or newer. The pip-installed JAX ships its own CUDA, so no CUDA module is needed.
 - About **300 GB of free disk** for outputs. The adjoint and HVP runs write a 3.4 GB state checkpoint for every model hour (about 80 GB for the 23-h adjoint alone), so use scratch if you have it.
 - About **128 GB of RAM** on the node.
-- The preprocessed **12SE1 bundle** (about 12 GB): the folder `bundle_12se1_48h_v3` with `grid.npz`, `init_state.npz`, `beis_soilout.npz` and `hourly/`. Jiachen shares it as a Google Drive folder. Use this v3 bundle, not an older one: besides the marine DMS emissions and the formaldehyde surface exchange, it lets the model compute biogenic emissions, gas dry-deposition velocities, vertical mixing (`Kz`), and solar zenith angle every 5-minute step, as CMAQ does. For `v1.1.1` photolysis parity (per-step spectral surface albedo and CMAQ `o3totcol.f` daily-map ozone column timing), `grid.npz` must also include `phot_alb_ref`/`phot_alb_scheme` and `phot_omi_*` daily maps: new preprocessing writes them automatically, or `tools/add_phot_albedo_to_bundle.py` writes an updated `grid_with_albedo.npz` (and `BUNDLE_MANIFEST_with_albedo.txt`) beside the untouched v3 originals so you can point a local bundle copy/symlink at it without redoing `hourly/`. If either field is missing from `grid.npz`, `v1.1.1` prints a `WARNING` and lists the fallback in the `"Defaults in use"` header block and `run_summary.json` (`defaults_in_use`). `BUNDLE_MANIFEST.txt` inside the bundle records how it was made.
+- The preprocessed **12SE1 bundle** (about 12 GB): `bundle_12se1_48h_v3` with the updated `grid.npz` (from the v1.1.1 preprocessor or `tools/add_phot_albedo_to_bundle.py`). Check that `phot_alb_ref` and `phot_omi_maps` are in `grid.npz`, and that the run header does not list them under `"Defaults in use"`.
 - The **EPA CMAQ v6.0 12SE1 reference output**: the folder with `CCTM_ACONC_*.nc`, `CCTM_DRYDEP_*.nc`, `CCTM_WETDEP1_*.nc`, `CCTM_CGRID_*.nc` and the ELMO files. It is public on the CMAS AWS bucket and needs no account:
 
   ```bash
@@ -71,14 +71,14 @@ Before the first submission, open `submit_slurm.sh` or `submit_pbs.sh` and fill 
 
 Steps 4, 5, 6 and 7 need step 2 to have finished. Step 6 isn't part of the default run; ask for it with `run_all.sh 6`. Step 7 must not share the GPU with another job, or its timings are meaningless.
 
-Run times measured on one A100 (Colab). Steps 1 and 2 were measured with the v1.1 speed changes on a 40 GB A100. Steps 0 and 3 are older, from an 80 GB A100 before the latest physics updates, so treat them as rough guides. An H200 should be faster, but v1.1 hasn't been timed on one:
+Run times measured on one A100. Step 1 was measured with v1.1.1 on a 40 GB A100 (Colab). Step 2 was measured with v1.1.0 on a 40 GB A100 (not re-measured with v1.1.1). Step 3's backward time and peak memory were measured on a 2-h daytime `ROS3` adjoint with v1.1.1 on an 80 GB A100 (RunPod); the 23-h total (~3.5 h) and Step 0 are estimates from earlier 80 GB A100 runs. An H200 should be faster, but v1.1.1 hasn't been timed on one:
 
-| Part | A100 80 GB, measured | Notes |
+| Part | A100, measured / estimated | Notes |
 | :--- | :--- | :--- |
-| Step 0 | ~40 min | pytest ~10 min; the 2-h smoke adjoint spends ~17 min compiling its reverse pass |
-| Step 1, 48-h EBI forward | 17 min, with compile | 17.0 s per model hour on average (12 to 22 s) |
-| Step 2, 48-h ROS3 forward | 27 min, with compile | 29.6 s per model hour on average (25 to 35 s) |
-| Step 3, 23-h adjoint | ~3.5 h | forward sweep ~63 s per hour (includes writing the hourly checkpoint), reverse ~8.4 min per hour after a ~15-min compile; peak GPU memory 43 GB |
+| Step 0 | ~40 min | pytest ~10 min; the 2-h smoke adjoint spends ~15–17 min compiling its reverse pass |
+| Step 1, 48-h EBI forward | 17 min, with compile | 16.2 s per model hour on average (11 to 22 s), 13.0 GB peak (v1.1.1, A100 40 GB) |
+| Step 2, 48-h ROS3 forward | 27 min, with compile | 29.6 s per model hour on average (25 to 35 s), measured with v1.1.0 (A100 40 GB) |
+| Step 3, 23-h adjoint | ~3.5 h (estimate) | reverse ~465 s per hour after a ~15-min compile, peak GPU memory 42 GB (v1.1.1 2-h check, A100 80 GB); forward sweep ~63 s per hour with hourly checkpoints |
 
 The brute-force runs of steps 3 and 4 cost about as much as the forward runs of the same length. Each hour of model time prints a line like `[Hour 0012] wall= 95.31s | ...` (or `[adjoint bwd 05/23] ...` in the reverse sweep), so the step 0 log gives a first estimate on your GPU. The compile times run on the CPU and don't get faster with a bigger GPU.
 

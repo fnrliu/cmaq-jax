@@ -73,6 +73,7 @@ Porting a legacy atmospheric CTM to end-to-end 1st- and 2nd-order automatic diff
 - **Chunk size (`hardware.py`):** `chem_chunk_size: auto` uses a number of cells per streaming multiprocessor (SM) that depends on the solver, the GPU's `float64` speed and the mode, limited by memory. It doesn't depend on the grid until memory runs short.
 - **Sorting (`chem_sort: step_count`, `driver_3d.py`):** cells are ordered by their solver count in the previous sync step, taking the largest count in a 3x3 neighborhood. The first step of each hour orders them by `NO`. Results return in grid order.
 - **ISORROPIA rescue (`isorropia.py`):** the backup stages run as a batch with an unbatched stage index. Under `vmap`, a per-cell stage index would turn each `lax.cond` into a select and run the 200-iteration Picard stage every time.
+- **ISORROPIA reverse quadratic (v1.1.1, `isorropia.py`):** `isorropia_reverse: cmaq` solves the sulfate-poor reverse `H+` quadratic in closed form instead of a Newton loop, speeding up `aero_3d_step` on CPU by ~1.5x and reducing 48-hour A100 `EBI` time from `17.0` to `16.2 s/hr`.
 
 ---
 
@@ -107,16 +108,20 @@ Every physics module ported from [U.S. EPA CMAQ v6.0](https://github.com/USEPA/C
 
 ### End-to-End 48h `12SE1` Benchmark Summary
 
-On EPA's 48-hour Southeast US `12SE1` benchmark (280,000 cells at 12 km, 1–2 July 2022), v1.1 with the `EBI` solver on one A100 compares with CMAQ v6.0 as follows:
-- Surface `O3`: `NMB = +0.91%`, `NME = 1.01%`, `R² = 0.9983`
-- Surface `NO2`: `NMB = -1.99%`, `NME = 2.46%`, `R² = 0.9987`
-- Surface `PM25_TOT`: `NMB = -0.90%`, `NME = 1.21%`, `R² = 0.9971`
-- Surface `PM10_TOT`: `NMB = -0.29%`, `NME = 0.81%`, `R² = 0.9996`
-- 3D `O3` at hour 48: `NMB = +0.19%`, `NME = 0.35%`, `R² = 1.0000`
+On EPA's 48-hour Southeast US `12SE1` benchmark (280,000 cells at 12 km, 1–2 July 2022), v1.1.1 with the `EBI` solver on one A100 40 GB (`fp64`, commit `7dd1ac6`) compares with CMAQ v6.0 as follows:
+- Surface `O3`: `NMB = +0.08%`, `NME = 0.09%`, `R² = 1.0000`
+- Surface `NO2`: `NMB = -0.06%`, `NME = 0.35%`, `R² = 0.9999`
+- Surface `HNO3`: `NMB = +0.26%`, `NME = 0.45%`, `R² = 0.9999`
+- Surface `PM25_TOT`: `NMB = +0.01%`, `NME = 0.13%`, `R² = 1.0000`
+- Surface `PM25_NO3`: `NMB = +0.09%`, `NME = 0.44%`, `R² = 0.9998`
+- Surface `PM25_NH4`: `NMB = -0.24%`, `NME = 0.52%`, `R² = 0.9995`
+- Surface `PM10_TOT`: `NMB = +0.01%`, `NME = 0.18%`, `R² = 1.0000`
+- 3D `O3` at hour 48: `NMB = +0.04%`, `NME = 0.17%`, `R² = 1.0000`
 - No non-finite values in 48 hours
-- Speed: `17.0 s/hr` with `EBI` and `29.6 s/hr` with `ROS3` (A100 40 GB, `fp64`)
+- Speed: `16.2 s/hr` with `EBI` (v1.1.1, A100 40 GB, `13.0 GB` peak); `29.6 s/hr` with `ROS3` (measured with v1.1.0; not re-measured with v1.1.1)
+- Adjoint check (v1.1.1, 2-hour daytime `ROS3`, Atlanta `5 × 5` surface `O3`, one A100 80 GB): matches central differences within `-0.08%` (`ISOP` ±10%), `-0.49%` (`NOx` ±5%) and `-1.74%` (`NOx` ±10%); `42.4 GB` peak, `465 s` per warm backward hour, `0` unfinished `ROS3` cells
 
-See the full parity table, figures, and JSON summaries in [docs/EVALUATION_12SE1.md](EVALUATION_12SE1.md), and the end-to-end workflow and option reference in [docs/USER_GUIDE.md](USER_GUIDE.md).
+See the full parity table, remaining differences, figures, and JSON summaries in [docs/EVALUATION_12SE1.md](EVALUATION_12SE1.md), and the end-to-end workflow and option reference in [docs/USER_GUIDE.md](USER_GUIDE.md).
 
 ---
 

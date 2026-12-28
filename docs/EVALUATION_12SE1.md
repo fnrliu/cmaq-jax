@@ -8,32 +8,33 @@ This document records the end-to-end 3D parity and GPU performance results of **
 
 ## Current Speed (v1.1)
 
-48-hour `12SE1` forward runs on the v3 bundle with the current physics, `fp64`, one GPU (Google Colab), measured 25 December 2026. Averages are over hours 2 to 48, so they leave out compilation, and include hourly output.
+48-hour `12SE1` forward runs on the v3 bundle, `fp64`, one GPU (Google Colab). The A100 `EBI` row is v1.1.1 (commit `7dd1ac6`, measured 27 December 2026, with the updated `grid.npz` for photolysis albedo and OMI maps). The A100 `ROS3` and L4 `EBI` rows were measured with v1.1.0 (25 December 2026) and were not re-run with v1.1.1. Averages are over hours 2 to 48, so they leave out compilation, and include hourly output.
 
-| GPU | Solver | Chemistry chunk | Mean, s per model hour (range) | Before v1.1 | Speedup | 48-h total, with compilation | Peak GPU memory |
-| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| NVIDIA A100 (40 GB) | `EBI` | 8192 | **17.0** (12.3–22.4) | 29 | 1.7x | 17.0 min | 13.6 GB |
-| NVIDIA A100 (40 GB) | `ROS3` | 6144 | **29.6** (24.9–34.9) | 46 | 1.6x | 27.1 min | 13.4 GB |
-| NVIDIA L4 (24 GB) | `EBI` | 4096 | **61.5** (51.1–76.9) | 126 | 2.0x | 53.0 min | 12.3 GB |
+| GPU | Solver | Version | Chemistry chunk | Mean, s per model hour (range) | Before v1.1 | Speedup | 48-h total, with compilation | Peak GPU memory |
+| :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| NVIDIA A100 (40 GB) | `EBI` | v1.1.1 | 8192 | **16.2** (11.4–22.2) | 29 | 1.8x | 17.0 min | 13.0 GB |
+| NVIDIA A100 (40 GB) | `ROS3` | v1.1.0 | 6144 | **29.6** (24.9–34.9) | 46 | 1.6x | 27.1 min | 13.4 GB |
+| NVIDIA L4 (24 GB) | `EBI` | v1.1.0 | 4096 | **61.5** (51.1–76.9) | 126 | 2.0x | 53.0 min | 12.3 GB |
 
 - **How the runs were set up:** `chem_sort: step_count`, with the chunk sizes above set by hand. With `chem_chunk_size: auto`, v1.1 picks sizes close to these (`7616`, `7616` and `4160`). In a one-step test, all sizes near the best one were within a few percent of it.
 - **Before v1.1:** the A100 values are from earlier runs on an 80 GB A100 and come from before the last physics updates, so those speedups are approximate.
 - **CMAQ for comparison:** EPA's reference run used `EBI` on 32 CPU processes and took 15.6 s per model hour (from its log files). The CPU model isn't recorded there. Compare it with the `EBI` rows only.
-- **Not measured with v1.1:** H100, H200, GH200 and B200 GPUs, and the adjoint, DDM, HDDM and HVP modes.
+- **Not measured with v1.1.1:** the 48-hour `ROS3` run (the `ROS3` numbers here are from v1.1.0); the L4 run (also v1.1.0); H100, H200, GH200 and B200 GPUs; full-domain adjoint runs longer than 2 hours; and full-domain `DDM`, `HDDM` and `HVP` on a GPU (`DDM`, `HDDM` and `HVP` were checked on small grids only).
 
 ### What made it faster
 
 | Change | What it does |
 | :--- | :--- |
-| Larger chemistry chunks | `chem_chunk_size: auto` now gives forward runs 72 cells per GPU core block (SM), up from 18. `ROS3` on GPUs with slow `float64`, such as the L4, uses 26. |
+| Larger chemistry chunks | `chem_chunk_size: auto` gives forward runs 72 cells per GPU core block (SM), up from 18. `ROS3` on GPUs with slow `float64`, such as the L4, uses 26. |
 | Sorting cells (`chem_sort: step_count`) | Cells that need a similar number of solver steps share a chunk, so easy cells don't wait for hard ones. |
 | ISORROPIA rescue solver | The few cells that need the slower backup solver no longer run all of its stages. The batch stops when every cell has converged. |
+| ISORROPIA reverse quadratic (v1.1.1) | `isorropia_reverse: cmaq` solves the sulfate-poor reverse `H+` quadratic in closed form instead of a Newton loop, cutting A100 `EBI` time from 17.0 to 16.2 s/hr. |
 
 ### Do the results change?
 
-No, apart from rounding.
+Not from the speed changes (chunks, sorting, rescue early stop), apart from rounding. The physics parity updates in v1.1.1 do change concentrations slightly (see [48-Hour Accuracy (v1.1)](#48-hour-accuracy-v11)).
 
-- **48-hour runs:** normalized mean biases against CMAQ on the L4 and A100 differ by at most 0.002 percentage points from a run of the code before these changes on a different GPU (GH200).
+- **48-hour runs (speed changes):** normalized mean biases against CMAQ on the L4 and A100 in v1.1.0 differed by at most 0.002 percentage points from a run of the code before the speed changes on a different GPU (GH200).
 - **Winter-like test:** with air down to about -25 °C at the surface and extra ammonia and nitric acid, the aerosol step gave bit-identical results on a CPU. The rescue solver ran more than 22,000 times in this test.
 - **Gradients:** adjoint gradients through chemistry and aerosols, tested on 3,200 cells in July and winter-like conditions, match to about 1 part in 10^17, with and without sorting.
 
@@ -41,72 +42,92 @@ No, apart from rounding.
 
 ## 48-Hour Accuracy (v1.1)
 
-Compared with EPA's CMAQ v6.0 reference run for all 48 hours. Both CMAQ-JAX runs used one A100 with the v3 bundle, `fp64` and the default settings that reproduce CMAQ v6.0. The `EBI` run uses the same chemistry solver as EPA's run, so it is the main comparison.
+Compared with EPA's CMAQ v6.0 reference run for all 48 hours. The `EBI` run is v1.1.1 (commit `7dd1ac6`, 27 December 2026) on one A100 40 GB with the v3 bundle (updated `grid.npz`), `fp64` and the default settings that reproduce CMAQ v6.0. The `EBI` run uses the same chemistry solver as EPA's run, so it is the main comparison. The `ROS3` column is from v1.1.0 (not measured with v1.1.1).
 
 - **NMB:** normalized mean bias. **NME:** normalized mean error. Surface values cover every hour and grid cell; deposition is the 48-hour total.
 - **0** non-finite values in either run.
 
-| Output | Species | CMAQ mean | CMAQ-JAX mean (`EBI`) | NMB (`EBI`) | NME (`EBI`) | R² (`EBI`) | NMB (`ROS3`) |
+| Output | Species | CMAQ mean | CMAQ-JAX mean (`EBI`, v1.1.1) | NMB (`EBI`, v1.1.1) | NME (`EBI`, v1.1.1) | R² (`EBI`, v1.1.1) | NMB (`ROS3`, v1.1.0) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Surface gas** (ppbV) | `O3` | 29.56 | 29.83 | +0.91% | 1.01% | 0.9983 | +0.94% |
-|  | `NO2` | 0.869 | 0.852 | -1.99% | 2.46% | 0.9987 | -1.61% |
-|  | `NO` | 0.0563 | 0.0552 | -2.00% | 4.51% | 0.9852 | -11.07% |
-|  | `SO2` | 0.0512 | 0.0513 | +0.18% | 2.59% | 0.9965 | +0.23% |
-|  | `CO` | 84.03 | 83.57 | -0.54% | 0.63% | 0.9990 | -0.54% |
-|  | `ISOP` | 1.205 | 1.175 | -2.45% | 4.51% | 0.9921 | -3.07% |
-|  | `FORM` | 1.272 | 1.282 | +0.78% | 1.24% | 0.9993 | +1.01% |
-|  | `PAN` | 0.0547 | 0.0542 | -0.80% | 2.25% | 0.9990 | -1.10% |
-|  | `H2O2` | 1.052 | 1.053 | +0.10% | 1.46% | 0.9987 | +0.14% |
-|  | `NH3` | 1.186 | 1.182 | -0.34% | 1.36% | 0.9996 | -0.34% |
-|  | `HNO3` | 0.125 | 0.124 | -0.97% | 4.91% | 0.9911 | -0.87% |
-|  | `HCL` | 0.0961 | 0.0953 | -0.81% | 3.44% | 0.9920 | -0.79% |
-|  | `ETH` | 0.596 | 0.577 | -3.06% | 3.40% | 0.9984 | -3.09% |
-|  | `TOL` | 0.0495 | 0.0484 | -2.10% | 2.69% | 0.9984 | -2.13% |
-| **Surface aerosol** (µg/m³) | `PM25_TOT` | 3.258 | 3.229 | -0.90% | 1.21% | 0.9971 | -0.79% |
-|  | `PM25_SO4` | 0.451 | 0.451 | -0.03% | 0.62% | 0.9992 | -0.03% |
-|  | `PM25_NO3` | 0.152 | 0.146 | -3.45% | 4.53% | 0.9081 | -3.43% |
-|  | `PM25_NH4` | 0.0518 | 0.0504 | -2.74% | 5.00% | 0.9312 | -2.73% |
-|  | `PM25_OM` | 1.651 | 1.638 | -0.79% | 1.25% | 0.9993 | -0.57% |
-|  | `PM25_EC` | 0.0642 | 0.0632 | -1.58% | 1.90% | 0.9987 | -1.58% |
-|  | `PM25_CL` | 0.183 | 0.181 | -1.01% | 1.38% | 0.9993 | -1.01% |
-|  | `PM10_TOT` | 8.912 | 8.886 | -0.29% | 0.81% | 0.9996 | -0.25% |
-| **Wet deposition** (kg/ha) | `H2O2` | 0.0836 | 0.0831 | -0.64% | 0.69% | 1.0000 | -0.61% |
-|  | `HNO3` | 4.87e-08 | 4.94e-08 | +1.45% | 3.27% | 0.9948 | +1.65% |
-|  | `ASO4J` | 0.0191 | 0.0191 | +0.05% | 0.32% | 1.0000 | +0.05% |
-|  | `ANO3J` | 0.0478 | 0.0476 | -0.48% | 2.40% | 0.9987 | -0.36% |
-|  | `ANH4J` | 0.0153 | 0.0151 | -1.77% | 1.88% | 0.9998 | -1.77% |
-| **Dry deposition** (kg/ha) | `O3` | 0.414 | 0.418 | +0.89% | 0.89% | 1.0000 | +0.93% |
-|  | `NO2` | 0.00355 | 0.00350 | -1.46% | 1.52% | 0.9998 | -1.28% |
-|  | `HNO3` | 0.0173 | 0.0167 | -2.92% | 3.14% | 0.9983 | -2.87% |
-|  | `H2O2` | 0.0678 | 0.0676 | -0.40% | 0.51% | 0.9999 | -0.37% |
-|  | `NH3` | 0.0196 | 0.0195 | -0.48% | 0.63% | 0.9999 | -0.49% |
+| **Surface gas** (ppbV) | `O3` | 29.56 | 29.58 | +0.08% | 0.09% | 1.0000 | +0.94% |
+|  | `NO2` | 0.869 | 0.869 | -0.06% | 0.35% | 0.9999 | -1.61% |
+|  | `NO` | 0.0563 | 0.0560 | -0.71% | 1.14% | 0.9978 | -11.07% |
+|  | `SO2` | 0.0512 | 0.0512 | +0.05% | 0.40% | 0.9997 | +0.23% |
+|  | `CO` | 84.03 | 84.03 | 0.00% | 0.01% | 1.0000 | -0.54% |
+|  | `ISOP` | 1.205 | 1.204 | -0.06% | 0.09% | 1.0000 | -3.07% |
+|  | `FORM` | 1.272 | 1.274 | +0.16% | 0.26% | 1.0000 | +1.01% |
+|  | `PAN` | 0.0547 | 0.0550 | +0.62% | 0.75% | 0.9999 | -1.10% |
+|  | `H2O2` | 1.052 | 1.053 | +0.04% | 0.09% | 1.0000 | +0.14% |
+|  | `NH3` | 1.186 | 1.187 | +0.07% | 0.10% | 1.0000 | -0.34% |
+|  | `HNO3` | 0.125 | 0.125 | +0.26% | 0.45% | 0.9999 | -0.87% |
+|  | `HCL` | 0.0961 | 0.0962 | +0.19% | 1.15% | 0.9959 | -0.79% |
+|  | `ETH` | 0.596 | 0.595 | -0.01% | 0.02% | 1.0000 | -3.09% |
+|  | `TOL` | 0.0495 | 0.0495 | -0.01% | 0.08% | 1.0000 | -2.13% |
+| **Surface aerosol** (µg/m³) | `PM25_TOT` | 3.258 | 3.258 | +0.01% | 0.13% | 1.0000 | -0.79% |
+|  | `PM25_SO4` | 0.451 | 0.451 | -0.01% | 0.13% | 0.9999 | -0.03% |
+|  | `PM25_NO3` | 0.152 | 0.152 | +0.09% | 0.44% | 0.9998 | -3.43% |
+|  | `PM25_NH4` | 0.0518 | 0.0517 | -0.24% | 0.52% | 0.9995 | -2.73% |
+|  | `PM25_OM` | 1.651 | 1.652 | +0.05% | 0.13% | 1.0000 | -0.57% |
+|  | `PM25_EC` | 0.0642 | 0.0642 | -0.03% | 0.09% | 1.0000 | -1.58% |
+|  | `PM25_CL` | 0.183 | 0.183 | -0.09% | 0.37% | 1.0000 | -1.01% |
+|  | `PM10_TOT` | 8.912 | 8.913 | +0.01% | 0.18% | 1.0000 | -0.25% |
+| **Wet deposition** (kg/ha) | `H2O2` | 0.0836 | 0.0836 | -0.07% | 0.21% | 1.0000 | -0.61% |
+|  | `HNO3` | 4.87e-08 | 4.94e-08 | +1.39% | 2.87% | 0.9947 | +1.65% |
+|  | `ASO4J` | 0.0191 | 0.0191 | +0.03% | 0.10% | 1.0000 | +0.05% |
+|  | `ANO3J` | 0.0478 | 0.0485 | +1.36% | 1.95% | 0.9990 | -0.36% |
+|  | `ANH4J` | 0.0153 | 0.0153 | -0.02% | 0.36% | 1.0000 | -1.77% |
+|  | `HPLUS` (mm mol/L) | 0.000111 | 0.000114 | +2.12% | 2.71% | 0.9986 | +2.27% |
+| **Dry deposition** (kg/ha) | `O3` | 0.414 | 0.415 | +0.14% | 0.14% | 1.0000 | +0.93% |
+|  | `NO2` | 0.00355 | 0.00355 | +0.05% | 0.16% | 1.0000 | -1.28% |
+|  | `HNO3` | 0.0173 | 0.0173 | +0.36% | 0.38% | 1.0000 | -2.87% |
+|  | `H2O2` | 0.0678 | 0.0679 | +0.11% | 0.11% | 1.0000 | -0.37% |
+|  | `NH3` | 0.0196 | 0.0196 | 0.00% | 0.06% | 1.0000 | -0.49% |
 |  | `NH3_Emis` | 0.0216 | 0.0216 | +0.13% | 0.13% | 1.0000 | +0.13% |
-|  | `ASO4J` | 0.000648 | 0.000652 | +0.55% | 0.75% | 0.9997 | +0.57% |
-| **3D, hour 48** | `O3` | — | — | +0.19% | 0.35% | 1.0000 | +0.19% |
-|  | `CO` | — | — | -0.03% | 0.31% | 0.9995 | -0.03% |
-|  | `NO2` | — | — | -0.65% | 5.93% | 0.9769 | -0.11% |
-|  | `HNO3` | — | — | -1.39% | 6.55% | 0.9776 | -1.34% |
-|  | `ASO4J` | — | — | +0.05% | 0.82% | 0.9995 | +0.06% |
-|  | `ANO3J` | — | — | -0.96% | 8.76% | 0.9625 | -0.95% |
+|  | `ASO4J` | 0.000648 | 0.000650 | +0.32% | 0.36% | 0.9998 | +0.57% |
+| **3D, hour 48** | `O3` | — | — | +0.04% | 0.17% | 1.0000 | +0.19% |
+|  | `CO` | — | — | 0.00% | 0.04% | 1.0000 | -0.03% |
+|  | `NO2` | — | — | -0.37% | 4.44% | 0.9801 | -0.11% |
+|  | `HNO3` | — | — | +0.56% | 4.74% | 0.9792 | -1.34% |
+|  | `ASO4J` | — | — | +0.02% | 0.13% | 1.0000 | +0.06% |
+|  | `ANO3J` | — | — | +1.02% | 7.12% | 0.9692 | -0.95% |
+|  | `ANH4J` | — | — | +2.24% | 3.50% | 0.9950 | +1.49% |
+|  | `ACLJ` | — | — | +3.81% | 6.06% | 0.9904 | +3.02% |
 
-All species and metrics: [`EBI`](results/v1.1/eval_summary_a100_ebi.json), [`ROS3`](results/v1.1/eval_summary_a100_ros3.json). Run records: [A100 `EBI`](results/v1.1/run_summary_a100_ebi.json), [A100 `ROS3`](results/v1.1/run_summary_a100_ros3.json), [L4 `EBI`](results/v1.1/run_summary_l4_ebi.json).
+All species and metrics: v1.1.1 [`EBI` eval](results/v1.1.1/eval_summary_a100_ebi.json), [run summary](results/v1.1.1/run_summary_a100_ebi.json) and [resolved config](results/v1.1.1/resolved_config_a100_ebi.json) (commit `7dd1ac6`). Kept from v1.1.0 (commit `e381c85`): [`EBI` eval](results/v1.1/eval_summary_a100_ebi.json), [`ROS3` eval](results/v1.1/eval_summary_a100_ros3.json), [A100 `EBI` run](results/v1.1/run_summary_a100_ebi.json), [A100 `ROS3` run](results/v1.1/run_summary_a100_ros3.json), [L4 `EBI` run](results/v1.1/run_summary_l4_ebi.json).
 
-These runs used commit `e381c85`. The v1.1.0 release differs from it only in the automatic chunk size (set by hand in these runs), tests, configs and documentation, so the results apply to v1.1.0.
+![48-hour surface time series, EBI (v1.1.1)](results/v1.1.1/eval_timeseries.png)
 
-![48-hour surface time series, EBI](results/v1.1/eval_timeseries.png)
+![48-hour mean surface maps and bias, EBI (v1.1.1)](results/v1.1.1/eval_spatial_maps.png)
 
-![48-hour mean surface maps and bias, EBI](results/v1.1/eval_spatial_maps.png)
+![Domain-mean vertical profiles at hours 24 and 48, EBI (v1.1.1)](results/v1.1.1/eval_vertical_profiles.png)
 
-![Domain-mean vertical profiles at hours 24 and 48, EBI](results/v1.1/eval_vertical_profiles.png)
+### What still differs
 
-### Known Differences in the Current Code
+Remaining differences in the v1.1.1 48-hour `EBI` run:
+- **Surface `NO`:** NMB `-0.71%` (NME `1.14%`, R² `0.9978`), down from `-2.00%` in v1.1.0.
+- **Surface `HCL`:** R² `0.9959` (`0.996`; NMB `+0.19%`, NME `1.15%`).
+- **Wet deposition:** `H+` (`HPLUS`) `+2.12%` (was `+2.15%`), `HNO3` `+1.39%` (was `+1.45%`), and fine nitrate (`ANO3J`) `+1.36%` (was `-0.48%` in v1.1.0; NME dropped from `2.40%` to `1.95%`).
+- **Hour 48 aloft (3D `CGRID`):** upper-layer `NO2` (layers 15–35) R² `0.9180` (`0.918`, NMB `-1.10%`, unchanged from v1.1.0 R² `0.9181`), fine `NH4` (`ANH4J`) `+2.24%` (was `+1.47%`; NME dropped from `4.62%` to `3.50%`), and fine `Cl` (`ACLJ`) `+3.81%` (was `+2.97%`; NME dropped from `7.74%` to `6.06%`).
 
-Largest known differences in the current `EBI` run:
-- **Night-time surface `NO` about `−10%`**, about `1 ppt` in absolute terms. The `EBI` port itself matches CMAQ's Fortran to `1e-15`, so the difference is not in the solver itself.
-- **Surface `NO` `−11%` with `ROS3`** (`−2%` with `EBI`), about `6 ppt` on average. This comes from using a different chemistry solver than EPA's run.
-- **`PM25_NO3` `−3.5%` and `PM25_NH4` `−2.7%`**, from structural differences in ISORROPIA.
-- **`ETH` and `TOL` about `−3%`.**
-- **Net `NH3` flux (`NH3_Flux`, `NMB` about `+6%`):** the difference of `NH3` deposition (`−0.5%`) and bidirectional `NH3` emission (`+0.1%`), which are nearly equal in size. The net is about a tenth of either, so their small errors are amplified about tenfold in its `NMB`. The absolute bias is `0.00012 kg/ha` (`R² = 0.9999`).
+---
+
+## Adjoint check (v1.1.1)
+
+A 2-hour daytime `ROS3` adjoint on the full `12SE1` domain (`35 × 80 × 100` = `280,000` cells, `fp64`, 12 steps of `300 s` per hour, `17–19 UTC` on 1 July 2022 from a matched hour-17 restart), measured 28 December 2026 on one NVIDIA A100 80 GB (RunPod), commit `7dd1ac6`. The objective is mean surface `O3` over a `5 × 5` box at Atlanta (`y=37..41`, `x=28..32`), with 2D spatial emission controls for 10 species (`NO`, `NO2`, `ISOP`, `TERP`, `FORM`, `OLE`, `TOL`, `XYLMN`, `NH3`, `SO2`), `aqchem_smooth_ph: true`, and `volinorg_stop_grad_coarse_rev: true`.
+
+The adjoint forward objective (`48.29358235 ppb`) matches the unperturbed forward sweep (`48.29358236 ppb`, relative difference `2.0e-11`). Domain-integrated adjoint gradients are checked against central differences from full forward runs with domain-wide emissions scaled up and down (`NOx` = `NO` `-0.1009` + `NO2` `+0.1989`):
+
+| Emission perturbation | Central difference (ppb `O3` / 100%) | Adjoint (ppb `O3` / 100%) | Relative difference |
+| :--- | ---: | ---: | ---: |
+| `ISOP`, ±10% | `0.5582` | `0.5577` | `-0.08%` |
+| `NOx` (`NO` + `NO2`), ±5% | `0.0985` | `0.0980` | `-0.49%` |
+| `NOx` (`NO` + `NO2`), ±10% | `0.0998` | `0.0980` | `-1.74%` |
+
+The `NOx` difference grows with perturbation size because `O3` responds nonlinearly to `NOx`; the adjoint gives the slope at zero change.
+
+- **Memory and stability:** `42.4 GB` peak GPU memory (`42.44 GB`), all gradients finite, `0` unfinished `ROS3` cells (`max_steps_used = 10` of `128`).
+- **Speed:** `924 s` for the first backward hour (with compilation) and `465 s` for the warm second backward hour (`38.7 s` per step); `1610.3 s` (`26.8 min`) total for the 2-hour adjoint run.
+- **Artifacts:** [run summary](results/v1.1.1/run_summary_a100_adjoint_2h.json), [sweep results](results/v1.1.1/sweep_results_a100_adjoint_2h.json).
 
 ---
 
