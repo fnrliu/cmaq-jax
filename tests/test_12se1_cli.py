@@ -534,7 +534,7 @@ def test_colab_notebook_valid_structure() -> None:
     assert "PYTHONUNBUFFERED" in full_src
     assert "subprocess.Popen" in full_src
     assert "test_higher_order_ad.py" in full_src
-    assert "eval_summary.json" in full_src
+    assert "eval_summary_a100_ebi.json" in full_src
     assert "run_12se1_gpu.py" in full_src
     assert "colab_fwd_1h.yaml" in full_src
     assert "12se1_cmaq_v6.0_benchmark_parity.yaml" in full_src
