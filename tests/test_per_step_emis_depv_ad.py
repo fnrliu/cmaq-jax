@@ -1,6 +1,6 @@
 """End-to-end `run_3d_hour` with per-step BEIS4 and STAGE gas deposition: the hour runs, both
 per-step paths change the result, and reverse-mode gradients w.r.t. a biogenic ISOP control match
-central finite differences (the adjoint path Shannon's H200 steps 3-5 use)."""
+central finite differences (the adjoint path that runs/h200 steps 3-5 use)."""
 
 from __future__ import annotations
 
