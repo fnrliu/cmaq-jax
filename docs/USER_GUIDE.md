@@ -6,9 +6,70 @@ This guide explains how **CMAQ-JAX** is structured and operated end-to-end: how 
 
 ---
 
+## Install
+
+The runtime tables for `cb6r5_ae7_aq`, `cracmm2`, `cracmm3`, `BEIS4`, `STAGE` and inline photolysis (about 8 MB) are included in `src/cmaq_jax/data/`, so you don't need to clone [USEPA/CMAQ](https://github.com/USEPA/CMAQ).
+
+### macOS or Linux (CPU)
+
+```bash
+git clone https://github.com/fnrliu/cmaq-jax.git
+cd cmaq-jax
+uv venv --python 3.12
+uv pip install --python .venv/bin/python -e ".[dev]"
+```
+
+### Linux with an NVIDIA GPU (CUDA 12)
+
+In the cloned `cmaq-jax` folder:
+
+```bash
+uv venv --python 3.12
+uv pip install --python .venv/bin/python -e ".[dev]"
+uv pip install --python .venv/bin/python "jax[cuda12]"
+```
+
+### Google Colab
+
+These commands keep Colab's preinstalled CUDA `jax`:
+
+```bash
+pip install --no-deps git+https://github.com/fnrliu/cmaq-jax.git
+pip install equinox netCDF4 pyyaml
+```
+
+For cluster jobs, Colab notebooks and CPU tests, see [Platform Setup](#platform-setup-linux-hpc-gpus-workstations-google-colab--cpu).
+
+---
+
+## First run
+
+This runs EPA's 48-hour `12SE1` benchmark.
+
+1. Download the benchmark inputs and reference outputs (see [Reproducing This Evaluation](EVALUATION_12SE1.md#reproducing-this-evaluation--ad-verification)).
+2. Set `input_dir` in [`configs/preprocess_12se1.yaml`](../configs/preprocess_12se1.yaml) and `ref_dir` in [`configs/12se1_cmaq_v6.0_benchmark_parity.yaml`](../configs/12se1_cmaq_v6.0_benchmark_parity.yaml) to your download folders.
+3. In the `cmaq-jax` folder, run `source .venv/bin/activate`, then:
+
+```bash
+# 1. Preprocess EPA CMAQ I/O API NetCDFs -> hourly .npz bundle (CPU)
+python scripts/preprocess_cmaq.py configs/preprocess_12se1.yaml
+
+# 2. Run 48h forward simulation (NVIDIA GPU — pure fp64 or precision: mixed in YAML)
+XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py configs/run_12se1.yaml
+
+# 3. Evaluate against EPA CMAQ v6.0 NetCDF outputs (CPU)
+python scripts/evaluate_12se1.py configs/12se1_cmaq_v6.0_benchmark_parity.yaml
+```
+
+`configs/run_12se1.yaml` uses the `ROS3` chemistry solver. The main results in [EVALUATION_12SE1.md](EVALUATION_12SE1.md#48-hour-accuracy-v11) use `EBI`, which is set in `configs/12se1_cmaq_v6.0_benchmark_parity.yaml`; [section 3](#3-stage-2--running-simulations-hpc-gpus-workstation-colab-cpu) shows the commands that use that file for every stage. For the adjoint and Hessian-vector product runs, see [SENSITIVITY_ATLANTA.md](SENSITIVITY_ATLANTA.md).
+
+---
+
 ## 1. Overarching Program Structure & Dataflow
 
 CMAQ-JAX separates slow one-time NetCDF/emission preprocessing (CPU) from fast JIT-compiled 3D integration and differentiation (GPU or CPU):
+
+![CMAQ-JAX workflow diagram](scheme.jpeg)
 
 ```text
 EPA CMAQ v6.0 I/O API NetCDF Inputs (CPU)
@@ -64,7 +125,7 @@ Simulation & Sensitivity Outputs
 
 ### Structure of the Generated `.npz` Bundle
 
-A bundle built by the current preprocessor is the v3 bundle; check its `BUNDLE_MANIFEST.txt` (`Marine DMS (MGEMIS) : True`, `beis4_per_step=True, stage_gas_per_step=True`). Rebuild bundles made before those changes; the configs' default `./data/bundle_12se1_48h` path does not tell the versions apart.
+A bundle built by the current preprocessor is the v3 bundle; check its `BUNDLE_MANIFEST.txt` (`Marine DMS (MGEMIS) : True`, `beis4_per_step=True, stage_gas_per_step=True`). Rebuild bundles made before those changes; the configs' default `./data/bundle_12se1_48h` path does not tell the versions apart. Instead of rebuilding, you can set `bundle_dir` to the shared `bundle_12se1_48h_v3` (see [`runs/h200/README.md`](../runs/h200/README.md)).
 
 ```text
 bundle_12se1_48h/
@@ -146,12 +207,7 @@ Three helper scripts keep ordinary command-line flags:
 
 #### A. Linux HPC Cluster / Workstation with NVIDIA GPUs (Slurm + CUDA 12)
 
-1. **Install in a clean Python 3.12 environment on a login/GPU node:**
-   ```bash
-   uv venv --python 3.12
-   uv pip install --python .venv/bin/python -e ".[dev]"
-   uv pip install --python .venv/bin/python "jax[cuda12]"
-   ```
+1. **Install on a login/GPU node** with the [GPU commands](#linux-with-an-nvidia-gpu-cuda-12) above.
    Verify GPU visibility on a compute node:
    ```bash
    .venv/bin/python -c "import jax, cmaq_jax; print(jax.devices())"
@@ -182,11 +238,8 @@ Three helper scripts keep ordinary command-line flags:
    ```
 
 #### B. Google Colab (L4 24 GB / A100 40–80 GB)
-Keep Colab's preinstalled CUDA `jax` intact by installing with `--no-deps`:
-```bash
-pip install --no-deps git+https://github.com/fnrliu/cmaq-jax.git
-pip install equinox netCDF4 pyyaml
-```
+Install with the [Colab commands](#google-colab) above; `--no-deps` keeps Colab's preinstalled CUDA `jax` intact.
+
 See [`notebooks/cmaq_jax_12se1_colab.ipynb`](../notebooks/cmaq_jax_12se1_colab.ipynb) for an end-to-end walkthrough (bundled 48h `12SE1` evaluation figures and optional live `12SE1` execution). For an L4, [`notebooks/cmaq_jax_l4_bundle_v3_colab.ipynb`](../notebooks/cmaq_jax_l4_bundle_v3_colab.ipynb) builds the current v3 `12SE1` bundle from the public EPA inputs, copies it to Google Drive and runs a 2-hour smoke forward and the 48-hour `EBI` forward; the `cmaq_jax_l4_*_parity_colab.ipynb` notebooks run the parity checks.
 
 #### C. Local CPU (macOS / Linux)
@@ -200,7 +253,7 @@ With `chem_chunk_size: auto` (the default), the chemistry chunk is the smaller o
 - **Speed target:** a number of cells per streaming multiprocessor (SM), read from the GPU at startup. For forward runs it is 72 cells per SM, or 26 for `ROS3` on GPUs with slow `float64` (L4, L40, T4, A10 and RTX cards). `ddm`, `hddm`, `adjoint` and `hvp` use 18. The target does not depend on the grid. On one captured 12SE1 midday step (`fp64`), the fastest sizes were `4096` (`EBI`) and `1536` (`ROS3`) on an L4, and `8192` (`EBI`) and `6144` to `12288` (`ROS3`) on an A100. H100, H200, GH200 and B200 have not been measured. To measure a GPU, run `tools/chem_sort/time_chem.py`.
 - **Memory cap:** the largest chunk that fits the memory budget. It applies for second-order modes on small GPUs and for large domains (e.g. `12US1` on an 80 GB GPU).
 
-**For the fastest forward run**, set `chem_sort: step_count` and leave the chunk sizes at `auto`. The provided forward configs already do this. The code default is `none`, so add the key to config files written before v1.1. Speeds are listed in [EVALUATION_12SE1.md](EVALUATION_12SE1.md#current-speed-v11).
+**For the fastest forward run**, set `chem_sort: step_count` and leave the chunk sizes at `auto`. The provided forward configs already do this. The code default is `none`, so add the key to config files written before v1.1 (see [Upgrading from v1.0](../CHANGELOG.md#upgrading-from-v10)). Speeds are listed in [EVALUATION_12SE1.md](EVALUATION_12SE1.md#current-speed-v11).
 
 `run_summary.json` records which limit applied (`chem_chunk_basis`: `speed`, `memory` or `user`) and the GPU's SM count. Rematerialization (`checkpoint_chunks`, `checkpoint_operators`) is turned on automatically only for `adjoint` and `hvp`, the modes that have a reverse pass. An explicit `chem_chunk_size` always overrides `auto`.
 
@@ -367,6 +420,9 @@ with np.load("outputs/adj_atlanta_o3/adjoint_sensitivities.npz") as d:
 
 - **[docs/EVALUATION_12SE1.md](EVALUATION_12SE1.md)** — Full 48-hour EPA CMAQ v6.0 `12SE1` parity metrics and AD verification results.
 - **[docs/TECHNICAL_DETAILS.md](TECHNICAL_DETAILS.md)** — `sciproc.F` operator map, Markowitz sparse-LU & implicit AD engineering, exact differences vs. EPA CMAQ v6.0, and CRACMM roadmap.
+- **[docs/SENSITIVITY_ATLANTA.md](SENSITIVITY_ATLANTA.md)** — Atlanta `O3` adjoint results and the matched HVP workflow.
+- **[docs/CMAQ_PARITY_OVERVIEW.md](CMAQ_PARITY_OVERVIEW.md)** — Folder-by-folder comparison with CMAQ's `CCTM/src`.
+- **[CHANGELOG.md](../CHANGELOG.md)** — What changed in each version.
 - **[configs/README.md](../configs/README.md)** — Ready-to-use YAML config templates and override conventions.
 - **[runs/h200/README.md](../runs/h200/README.md)** — One-command reproduction of all 12SE1 runs on a single 80 GB+ GPU.
 - **[tools/parity/README.md](../tools/parity/README.md)** — 3D parity audits vs. the EPA 12SE1 `CCTM_CGRID` output.
