@@ -137,10 +137,10 @@ Download the official 2-day `12SE1` benchmark input and reference output dataset
 
 ```bash
 # 1. Preprocess raw EPA 12SE1 NetCDF inputs (CPU)
-python scripts/preprocess_12se1.py --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
+python scripts/preprocess_cmaq.py --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 
-# 2. Run 48-hour forward simulation (NVIDIA GPU; set run.precision: mixed on 24 GB GPUs)
-XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py \
+# 2. Run 48-hour forward simulation (NVIDIA GPU)
+python scripts/run_12se1_gpu.py \
   --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 
 # 3. Compute parity tables and diagnostic figures vs. EPA CMAQ v6.0 NetCDFs (CPU)

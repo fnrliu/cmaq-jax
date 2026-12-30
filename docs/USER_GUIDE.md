@@ -47,21 +47,23 @@ For cluster jobs, Colab notebooks and CPU tests, see [Platform Setup](#platform-
 This runs EPA's 48-hour `12SE1` benchmark.
 
 1. Download the benchmark inputs and reference outputs (see [Reproducing This Evaluation](EVALUATION_12SE1.md#reproducing-this-evaluation--ad-verification)).
-2. Set `input_dir` in [`configs/preprocess_12se1.yaml`](../configs/preprocess_12se1.yaml) and `ref_dir` in [`configs/12se1_cmaq_v6.0_benchmark_parity.yaml`](../configs/12se1_cmaq_v6.0_benchmark_parity.yaml) to your download folders.
+2. In [`configs/12se1_cmaq_v6.0_benchmark_parity.yaml`](../configs/12se1_cmaq_v6.0_benchmark_parity.yaml), set `input_dir` (under `preprocess:`) and `ref_dir` (under `evaluate:`) to your download folders.
 3. In the `cmaq-jax` folder, run `source .venv/bin/activate`, then:
 
 ```bash
 # 1. Preprocess EPA CMAQ I/O API NetCDFs -> hourly .npz bundle (CPU)
-python scripts/preprocess_cmaq.py configs/preprocess_12se1.yaml
+python scripts/preprocess_cmaq.py configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 
-# 2. Run 48h forward simulation (NVIDIA GPU — pure fp64 or precision: mixed in YAML)
-XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py configs/run_12se1.yaml
+# 2. Run 48h forward simulation (NVIDIA GPU)
+python scripts/run_12se1_gpu.py configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 
 # 3. Evaluate against EPA CMAQ v6.0 NetCDF outputs (CPU)
 python scripts/evaluate_12se1.py configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 ```
 
-`configs/run_12se1.yaml` uses the `ROS3` chemistry solver. The main results in [EVALUATION_12SE1.md](EVALUATION_12SE1.md#48-hour-accuracy-v11) use `EBI`, which is set in `configs/12se1_cmaq_v6.0_benchmark_parity.yaml`; [section 3](#3-stage-2--running-simulations-hpc-gpus-workstation-colab-cpu) shows the commands that use that file for every stage. For the adjoint and Hessian-vector product runs, see [SENSITIVITY_ATLANTA.md](SENSITIVITY_ATLANTA.md).
+This config uses the `EBI` chemistry solver, as in the main results in [EVALUATION_12SE1.md](EVALUATION_12SE1.md#48-hour-accuracy-v11). For the `ROS3` version of step 2, use [`configs/run_12se1.yaml`](../configs/run_12se1.yaml).
+
+For the adjoint and Hessian-vector product runs, see [SENSITIVITY_ATLANTA.md](SENSITIVITY_ATLANTA.md).
 
 ---
 
@@ -76,7 +78,7 @@ EPA CMAQ v6.0 I/O API NetCDF Inputs (CPU)
   METCRO3D / METCRO2D / METDOT3D / GRIDCRO2D / LUFRAC_CRO
   ICON / BCON / OCEAN / DESID EMIS / PT3D / BEIS4 / LTNG / EPIC / OMI
         │
-        ▼   scripts/preprocess_cmaq.py (or preprocess_12se1.py) --config case.yaml
+        ▼   scripts/preprocess_cmaq.py --config case.yaml
 Compact Hourly .npz Bundle
   grid.npz + init_state.npz + hourly/hour_0000.npz ... + resolved_config.json
         │
@@ -108,7 +110,7 @@ Simulation & Sensitivity Outputs
 
 ## 2. Stage 1 — Input Preprocessing (CMAQ I/O API NetCDF → `.npz`)
 
-`scripts/preprocess_cmaq.py` (generalized domain/projection preprocessor, including `LATGRD3` Lat-Lon grids) and `scripts/preprocess_12se1.py` read standard CMAQ-ready I/O API NetCDF files (following EPA `run_cctm_Bench_2022_12SE1.csh` directory conventions with recursive glob fallback) and write a portable `.npz` bundle.
+`scripts/preprocess_cmaq.py` (generalized domain/projection preprocessor, including `LATGRD3` Lat-Lon grids) reads standard CMAQ-ready I/O API NetCDF files (following EPA `run_cctm_Bench_2022_12SE1.csh` directory conventions with recursive glob fallback) and writes a portable `.npz` bundle. `scripts/preprocess_12se1.py` is a wrapper around it, kept so that old commands still work.
 
 ### Expected Raw CMAQ Inputs
 
@@ -146,23 +148,15 @@ bundle_12se1_48h/
 
 ## 3. Stage 2 — Running Simulations (HPC GPUs, Workstation, Colab, CPU)
 
-The four workflow scripts (`preprocess_cmaq.py`/`preprocess_12se1.py`, `run_12se1_gpu.py`, `evaluate_12se1.py`, `verify_12se1_sensitivities.py`) take **exactly one argument: the path to a YAML/JSON config file**, given positionally or as `--config <file>`. They have no per-option command-line flags: any other command-line argument is rejected, and so is any unknown config key. Option values resolve as
+The four workflow scripts (`preprocess_cmaq.py`, `run_12se1_gpu.py`, `evaluate_12se1.py`, `verify_12se1_sensitivities.py`) take **exactly one argument: the path to a YAML/JSON config file**, given positionally or as `--config <file>`. They have no per-option command-line flags: any other command-line argument is rejected, and so is any unknown config key. Option values resolve as
 `built-in defaults < shared: section < stage section`.
 
 Three small utilities are the exception and take ordinary command-line flags (see [Command-Line Utilities](#command-line-utilities) below).
 
+For the preprocess, run and evaluate commands, see [First run](#first-run). The same config also has a verify stage:
+
 ```bash
-# 1. Preprocess raw CMAQ NetCDFs into an hourly .npz bundle (CPU)
-python scripts/preprocess_12se1.py --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
-
-# 2. Run 3D forward simulation (GPU or CPU)
-XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py \
-  --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
-
-# 3. Evaluate against EPA CMAQ v6.0 NetCDF reference (CPU)
-python scripts/evaluate_12se1.py --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
-
-# 4. Verify 1st/2nd-order AD self-consistency & Taylor accuracy (GPU)
+# Verify 1st/2nd-order AD self-consistency & Taylor accuracy (GPU)
 XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 python scripts/verify_12se1_sensitivities.py \
   --config configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 ```
@@ -214,7 +208,7 @@ Three helper scripts keep ordinary command-line flags:
    ```
 
 2. **Recommended HPC practices:**
-   - **Split CPU and GPU jobs:** Run `preprocess_12se1.py` and `evaluate_12se1.py` on cheap CPU partitions; submit `run_12se1_gpu.py` to a single-GPU node (A100, H100, L4, or V100 with `float64` support). *(Current release targets 1 GPU per run; multi-GPU domain decomposition via `jax.sharding` is planned.)*
+   - **Split CPU and GPU jobs:** Run `preprocess_cmaq.py` and `evaluate_12se1.py` on cheap CPU partitions; submit `run_12se1_gpu.py` to a single-GPU node (A100, H100, L4, or V100 with `float64` support). *(Current release targets 1 GPU per run; multi-GPU domain decomposition via `jax.sharding` is planned.)*
    - **GPU memory preallocation:** Use `XLA_PYTHON_CLIENT_PREALLOCATE=false` only when several programs share a GPU. For adjoint and HVP runs, leave preallocation on (`true`) and set `XLA_PYTHON_CLIENT_MEM_FRACTION=0.95` so JAX claims GPU memory as one block; claiming it in pieces can split free memory and cause out-of-memory errors during the backward pass.
    - **Point `cache_dir` (in `shared:` or `run:`) to fast shared scratch** (e.g., `/scratch/$USER/cmaq_jax_xla_cache`) so subsequent jobs skip XLA cold compilation.
    - **Handle cluster walltime limits cleanly** using `restart_every: 24`. For the next job, set `run.restart.resume_from: <out_dir>` (the latest `restart_hour_*.npz` is selected and `start_hour` is inferred), or name a specific `restart_hour_0024.npz`.
@@ -230,7 +224,6 @@ Three helper scripts keep ordinary command-line flags:
    #SBATCH --time=02:00:00
    #SBATCH --output=logs/%x_%j.out
 
-   export XLA_PYTHON_CLIENT_PREALLOCATE=false
    source .venv/bin/activate
 
    # Set cache_dir in the YAML, e.g. shared.cache_dir: /scratch/$USER/cmaq_jax_xla_cache
@@ -253,7 +246,7 @@ With `chem_chunk_size: auto` (the default), the chemistry chunk is the smaller o
 - **Speed target:** a number of cells per streaming multiprocessor (SM), read from the GPU at startup. For forward runs it is 72 cells per SM, or 26 for `ROS3` on GPUs with slow `float64` (L4, L40, T4, A10 and RTX cards). `ddm`, `hddm`, `adjoint` and `hvp` use 18. The target does not depend on the grid. On one captured 12SE1 midday step (`fp64`), the fastest sizes were `4096` (`EBI`) and `1536` (`ROS3`) on an L4, and `8192` (`EBI`) and `6144` to `12288` (`ROS3`) on an A100. H100, H200, GH200 and B200 have not been measured. To measure a GPU, run `tools/chem_sort/time_chem.py`.
 - **Memory cap:** the largest chunk that fits the memory budget. It applies for second-order modes on small GPUs and for large domains (e.g. `12US1` on an 80 GB GPU).
 
-**For the fastest forward run**, set `chem_sort: step_count` and leave the chunk sizes at `auto`. The provided forward configs already do this. The code default is `none`, so add the key to config files written before v1.1 (see [Upgrading from v1.0](../CHANGELOG.md#upgrading-from-v10)). Speeds are listed in [EVALUATION_12SE1.md](EVALUATION_12SE1.md#current-speed-v11).
+**For the fastest forward run**, set `chem_sort: step_count` and leave the chunk sizes at `auto`. `run_12se1.yaml` and `12se1_cmaq_v6.0_benchmark_parity.yaml` already do this; `minimal_12se1.yaml` does not set `chem_sort`. The code default is `none`, so add the key to that file if you want the speedup, and to config files written before v1.1 (see [Upgrading from v1.0](../CHANGELOG.md#upgrading-from-v10)). Speeds are listed in [EVALUATION_12SE1.md](EVALUATION_12SE1.md#current-speed-v11).
 
 `run_summary.json` records which limit applied (`chem_chunk_basis`: `speed`, `memory` or `user`) and the GPU's SM count. Rematerialization (`checkpoint_chunks`, `checkpoint_operators`) is turned on automatically only for `adjoint` and `hvp`, the modes that have a reverse pass. An explicit `chem_chunk_size` always overrides `auto`.
 
@@ -261,7 +254,7 @@ With `chem_chunk_size: auto` (the default), the chemistry chunk is the smaller o
 | :--- | :---: | ---: | ---: | :--- |
 | **NVIDIA H100 / H200** | `fp64` | `auto` (about `9300`, not yet measured) | `auto` | Archived H100 NVL run: `28.1 s/hr` warm `fp64` on 12SE1 with chem `16384`; a chunk-size sweep is pending. The 12SE1 reverse hour needs about 55 GB. |
 | **NVIDIA A100 40–80 GB** | `fp64` | `auto` (about `7600`) | `auto` | 48h 12SE1 `fp64` forward with `chem_sort: step_count`: `16.2 s/hr` with `EBI` (v1.1.1, A100 40 GB, chunk `8192`, `13.0 GB` peak), `29.6 s/hr` with `ROS3` (v1.1.0, chunk `6144`). 2h daytime `ROS3` adjoint (v1.1.1, A100 80 GB): `42.4 GB` peak, `465 s` per warm backward hour. |
-| **NVIDIA L4 24 GB** | `fp64` | `auto` (about `4100` `EBI`, `1500` `ROS3`) | not feasible for 12SE1 | 48h 12SE1 `fp64` `EBI` forward with `chem_sort: step_count`: `61.5 s/hr`, `12.3 GB` peak. `mixed` remains an option to save memory. The 12SE1 adjoint/HVP reverse hour (about 55 GB) does not fit. |
+| **NVIDIA L4 24 GB** | `fp64` | `auto` (about `4100` `EBI`, `1500` `ROS3`) | not feasible for 12SE1 | 48h 12SE1 `fp64` `EBI` forward with `chem_sort: step_count`: `61.5 s/hr`, `12.3 GB` peak. `mixed` is an option if you need to save memory. The 12SE1 adjoint/HVP reverse hour (about 55 GB) does not fit. |
 | **CPU (testing)** | `fp64` | `auto` (`1024`) | `auto` | Small bundles only. |
 
 ---
@@ -320,7 +313,7 @@ See annotated templates in [`configs/12se1_cmaq_v6.0_benchmark_parity.yaml`](../
 | `phot_surface_albedo` | `PHOTOLYSIS_ALBEDO.F` (`GET_ALBEDO`) | `auto` | Compute per-step spectral surface albedo from collapsed land-use reference weights (`grid.phot_alb_ref`, `grid.phot_alb_scheme`) with CMAQ's zenith, seasonal, snow, and sea-ice corrections (`NLCD40`, `NLCD50`, `MODIS`, `USGS24`). `auto` uses it when `phot_alb_ref` is in `grid.npz` and falls back to CMAQ's fixed albedo (`0.05`/`0.10`) with a `WARNING` otherwise; `true` requires `phot_alb_ref`; `false` uses the fixed albedo. |
 | `phot_o3_column_timing` | `o3totcol.f` daily-map timing | `"cmaq"` | `"cmaq"` reproduces CMAQ's `o3totcol.f` quirk for parity (like `isorropia_p13`): selects the 00 UTC `(yesterday, today)` OMI map pair per UTC date from `grid.phot_omi_maps` and extrapolates linearly (`x1 > 1`) after ~12 UTC without interpolating across midnight (staying invariant across mid-day restarts). `"interpolate"` uses the hourly-interpolated `phot_total_o3_col` (bracketing maps chosen at every time—physically sensible). If `grid.phot_omi_maps` is missing, `"cmaq"` falls back to `"interpolate"` with a `WARNING`. |
 | `chem_solver` | `EBI` vs. `ROS3` | `"ros3"` | Gas-phase chemistry solver: `"ros3"` (default, mechanism-agnostic, differentiable) or `"ebi"` (CMAQ v6.0 EBI for `cb6r5_ae7_aq`, forward-only for EPA parity). |
-| `chem_sort` | (none) | `"none"` | Which cells share a chemistry chunk, for speed only. `"step_count"` is recommended for forward runs, and the provided forward configs set it. `"none"` keeps grid order; `"no_conc"` sorts by `NO`; `"step_count"` sorts by the solver count of the previous sync step (3x3 neighborhood maximum first; `NO` on the first step of each hour). Results return in grid order. |
+| `chem_sort` | (none) | `"none"` | Which cells share a chemistry chunk, for speed only. `"step_count"` is recommended for forward runs, and `run_12se1.yaml` and `12se1_cmaq_v6.0_benchmark_parity.yaml` set it (`minimal_12se1.yaml` does not). `"none"` keeps grid order; `"no_conc"` sorts by `NO`; `"step_count"` sorts by the solver count of the previous sync step (3x3 neighborhood maximum first; `NO` on the first step of each hour). Results return in grid order. |
 | `rtol`, `atol`, `ros3_dt_min`, `ros3_max_steps` | `ROS3` tolerances & step budget | `1e-3`, `1e-7`, `1e-15`, `128` | Stiff gas solver tolerances (`atol` in ppm, `ros3_dt_min` in minutes) and step budget per sync step. Check `ros3_unfinished_cells_total` in `run_summary.json` before lowering `ros3_max_steps`. |
 | `*_max_substeps` / `*_n_substeps` | Substep limits | `64/16/32/11` | Bounded CFL budgets (set `*_n_substeps` for fixed jump-free AD). |
 | `hadv_cfl` | `CTM_ADV_CFL` | `0.95` | Courant limit for the per-layer horizontal advection substeps. `0.95` as in the EPA run scripts (CMAQ's code default is `0.75`). |

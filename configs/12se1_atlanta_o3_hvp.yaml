@@ -8,7 +8,7 @@
 # `sfc_hono: true`).
 #
 # Usage (GPU):
-#   XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py \
+#   XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 python scripts/run_12se1_gpu.py \
 #     configs/12se1_atlanta_o3_hvp.yaml
 #
 # See also scripts/run_atlanta_hvp_matched.sh for the full 3-step HVP +

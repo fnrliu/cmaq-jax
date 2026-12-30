@@ -9,7 +9,7 @@
 # Usage:
 #   1. Preprocess (CPU): python scripts/preprocess_cmaq.py configs/cracmm3_template.yaml
 #   2. Simulate   (GPU): python scripts/run_12se1_gpu.py   configs/cracmm3_template.yaml
-#   3. Verify AD  (GPU): python scripts/verify_12se1_sensitivities.py configs/cracmm3_template.yaml
+#   3. Verify AD  (GPU): XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 python scripts/verify_12se1_sensitivities.py configs/cracmm3_template.yaml
 # =============================================================================
 
 shared:

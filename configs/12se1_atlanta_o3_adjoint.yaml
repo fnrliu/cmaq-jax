@@ -7,7 +7,7 @@
 # UTC = 11:00..19:00 EDT).
 #
 # Usage (GPU):
-#   XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py \
+#   XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 python scripts/run_12se1_gpu.py \
 #     configs/12se1_atlanta_o3_adjoint.yaml
 # =============================================================================
 

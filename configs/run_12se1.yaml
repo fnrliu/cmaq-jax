@@ -2,7 +2,7 @@
 # CMAQ-JAX Standalone 3D Simulation Configuration (EPA CMAQ v6.0 12SE1)
 # =============================================================================
 # Usage (NVIDIA GPU or CPU):
-#   XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py configs/run_12se1.yaml
+#   python scripts/run_12se1_gpu.py configs/run_12se1.yaml
 #
 # All physics toggles are positive (true = enabled, matching CMAQ `Y`).
 # Hardware chunking and rematerialization are auto-tuned to your GPU/CPU by
@@ -14,7 +14,7 @@ output_dir: ./outputs/fwd_48h
 cache_dir: ./outputs/xla_cache
 
 mode: forward                      # forward | ddm | adjoint | hddm | hvp
-precision: fp64                    # fp64 (default) | mixed (recommended for 24 GB GPUs)
+precision: fp64                    # fp64 (default) | mixed (optional, uses less memory)
 start_hour: null                   # null = 0 for new start, or auto-inferred from restart.resume_from
 hours: 48
 dt_sec: 300.0                      # Fixed synchronization time step [s]

@@ -2,7 +2,7 @@
 # CMAQ-JAX minimal run configuration (12SE1)
 # =============================================================================
 # Usage:
-#   XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py configs/minimal_12se1.yaml
+#   python scripts/run_12se1_gpu.py configs/minimal_12se1.yaml
 #
 # Everything not listed here uses defaults that match the EPA CMAQ v6.0 run scripts
 # (run_cctm_Bench_2022_12SE1.csh): CTM_SFC_HONO=Y (whenever the bundle has PURB/LAI),
@@ -16,5 +16,5 @@
 bundle_dir: ./data/bundle_12se1_48h
 output_dir: ./outputs/fwd_48h
 cache_dir: ./outputs/xla_cache
-precision: fp64                    # fp64 | mixed (recommended for 24 GB GPUs)
+precision: fp64                    # fp64 | mixed (optional, uses less memory)
 hours: 48

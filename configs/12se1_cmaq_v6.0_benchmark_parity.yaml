@@ -8,7 +8,7 @@
 #   1. Preprocess (CPU): python scripts/preprocess_cmaq.py configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 #   2. Simulate   (GPU): python scripts/run_12se1_gpu.py   configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 #   3. Evaluate   (CPU): python scripts/evaluate_12se1.py  configs/12se1_cmaq_v6.0_benchmark_parity.yaml
-#   4. Verify AD  (GPU): python scripts/verify_12se1_sensitivities.py configs/12se1_cmaq_v6.0_benchmark_parity.yaml
+#   4. Verify AD  (GPU): XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 python scripts/verify_12se1_sensitivities.py configs/12se1_cmaq_v6.0_benchmark_parity.yaml
 #
 # All physics toggles are positive (true = enabled, matching CMAQ `Y`).
 # Hardware chunking and rematerialization default to `auto` (detected from GPU VRAM / CPU).
@@ -71,7 +71,7 @@ preprocess:
 run:
   output_dir: ./outputs/fwd_48h
   mode: forward                      # forward | ddm | adjoint | hddm | hvp
-  precision: fp64                    # fp64 (default) | mixed (recommended for 24 GB GPUs)
+  precision: fp64                    # fp64 (default) | mixed (optional, uses less memory)
   start_hour: 0
   hours: 48
   dt_sec: 300.0                      # Fixed synchronization time step [s]
