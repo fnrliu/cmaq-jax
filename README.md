@@ -67,4 +67,4 @@ If you use CMAQ-JAX in your research, please cite it using [CITATION.cff](CITATI
 
 CMAQ-JAX is released under the [MIT License](LICENSE) (Copyright © 2026 Jiachen Liu). It is an independent implementation of the science in EPA's CMAQ v6.0 and includes selected unmodified CMAQ mechanism and lookup tables under their own MIT License. See the [third-party notices](THIRD_PARTY_NOTICES.md).
 
-Development of CMAQ-JAX was assisted by Google Gemini.
+Development of CMAQ-JAX was assisted by Google Gemini and Anthropic Claude. The author is responsible for the code and results.
