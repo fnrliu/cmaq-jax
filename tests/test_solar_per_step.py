@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 from pathlib import Path
 
 import jax
@@ -44,10 +45,7 @@ from cmaq_jax.phot import COS85, solar_geometry
 from cmaq_jax.phot_data import load_csqy_data, load_optics_data
 from cmaq_jax.solvers.ros3 import ROS3Config
 
-_V3_BUNDLE_DIR = Path(
-    "/Users/el662/Library/CloudStorage/GoogleDrive-jiachen.liu.app@gmail.com"
-    "/My Drive/cmaq_jax/bundle_12se1_48h_v3"
-)
+_V3_BUNDLE = os.environ.get("CMAQ_JAX_V3_BUNDLE")
 
 
 @pytest.fixture(scope="module")
@@ -407,10 +405,10 @@ def test_solar_per_step_yaml_config(tmp_path) -> None:
         )
 
 
-@pytest.mark.skipif(not _V3_BUNDLE_DIR.is_dir(), reason="12SE1 v3 bundle not present")
+@pytest.mark.skipif(not _V3_BUNDLE, reason="CMAQ_JAX_V3_BUNDLE is not set (12SE1 v3 bundle folder)")
 def test_v3_bundle_exact_hour_cos_sza_and_midpoint_delta(model) -> None:
     """On the v3 bundle: exact-hour solar matches stored phot_cos_sza (float32 prec) & midpoint matches sza.log."""
-    loader = HourlyBundleLoader(_V3_BUNDLE_DIR, n_spc=model.mech.n_species, prefetch=False)
+    loader = HourlyBundleLoader(Path(_V3_BUNDLE), n_spc=model.mech.n_species, prefetch=False)
     grid = loader.grid
     met17 = loader.load_hour(17)
     met18 = loader.load_hour(18)

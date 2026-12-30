@@ -33,7 +33,9 @@ from cmaq_jax.cldproc import CloudMet3D, cldproc_3d_step
 from cmaq_jax.io_cmaq import convert_mcip_units
 from cmaq_jax.mechanisms import get_mechanism_spec
 
-SCRATCH = Path(os.environ.get("CLOUD_AUDIT_DIR", "/Users/el662/.gemini/antigravity/brain/4be25842-ff82-4c83-8ca6-97ce7981bcac/scratch"))
+if not os.environ.get("CLOUD_AUDIT_DIR"):
+    raise SystemExit("Set CLOUD_AUDIT_DIR to the scratch folder that holds the audit data, CMAQ source and Fortran builds.")
+SCRATCH = Path(os.environ["CLOUD_AUDIT_DIR"])
 DATA = SCRATCH / "data"
 CMAQ_MECH = SCRATCH / "cmaq_v6/repo/CCTM/src/MECHS/cb6r5_ae7_aq"
 DRIVER_F32 = SCRATCH / "cldproc_build/cldproc_driver"

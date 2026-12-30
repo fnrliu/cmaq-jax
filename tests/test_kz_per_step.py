@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 from pathlib import Path
 
 import jax
@@ -56,10 +57,7 @@ from cmaq_jax.solvers.ros3 import ROS3Config
 
 jax.config.update("jax_enable_x64", True)
 
-_V3_BUNDLE_DIR = Path.home() / (
-    "Library/CloudStorage/GoogleDrive-jiachen.liu.app@gmail.com/"
-    "My Drive/cmaq_jax/bundle_12se1_48h_v3"
-)
+_V3_BUNDLE = os.environ.get("CMAQ_JAX_V3_BUNDLE")
 
 
 @pytest.fixture(scope="module")
@@ -800,10 +798,10 @@ def test_forward_checkpoint_reuse_refuses_kz_per_step_mismatch(model, tmp_path):
         )
 
 
-@pytest.mark.skipif(not _V3_BUNDLE_DIR.is_dir(), reason="12SE1 v3 bundle not present")
+@pytest.mark.skipif(not _V3_BUNDLE, reason="CMAQ_JAX_V3_BUNDLE is not set (12SE1 v3 bundle folder)")
 def test_v3_bundle_exact_hour_kz_and_5min_step_false_parity(model):
     """On the real 12SE1 v3 bundle: exact-hour Kz matches stored Kz and kz_per_step=False is bit-identical."""
-    loader = HourlyBundleLoader(_V3_BUNDLE_DIR, n_spc=model.mech.n_species, prefetch=False)
+    loader = HourlyBundleLoader(Path(_V3_BUNDLE), n_spc=model.mech.n_species, prefetch=False)
     grid = loader.grid
     met0 = loader.load_hour(0)
     met1 = loader.load_hour(1)

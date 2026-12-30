@@ -906,7 +906,9 @@ def fmt_stats(jax_v: np.ndarray, ftn_v: np.ndarray, floor: float = 1e-30) -> str
 
 
 def main():
-    scratch = Path(os.environ.get("AERO_REPLAY_DIR", "/Users/el662/.gemini/antigravity/brain/c8a6b056-2d49-4e68-a02b-e3ac3b3cf767/scratch"))
+    if not os.environ.get("AERO_REPLAY_DIR"):
+        raise SystemExit("Set AERO_REPLAY_DIR to the scratch folder that holds the replay inputs and Fortran builds.")
+    scratch = Path(os.environ["AERO_REPLAY_DIR"])
     bench_dir = scratch / "bench_data"
     harness_bin = scratch / "aero_build" / "aero_harness"
     nml_dir = scratch / "nml_cb6r5"
