@@ -67,6 +67,33 @@ need() {
 }
 
 run_model() { python scripts/run_12se1_gpu.py "${CFG}/$1"; }
+run_with_profile_timeout() {
+  local limit="${PROFILE_TIMEOUT:-45m}"
+  local rc=0
+  timeout -k 30s "${limit}" "$@" || rc=$?
+  if [[ "${rc}" -eq 124 ]]; then
+    echo "ERROR: step 7 (operator profile) timed out after ${limit}. JAX 0.12.1 is known to hang at the start of the profiler trace; set PROFILE_VENV_DIR in paths.env to a JAX 0.12.2 environment (see runs/h200/README.md)." >&2
+    return "${rc}"
+  elif [[ "${rc}" -eq 137 ]]; then
+    echo "ERROR: step 7 (operator profile) was killed (exit 137, SIGKILL), either by the ${limit} time limit (for example, the known JAX 0.12.1 profiler hang) or by running out of memory (OOM). Check memory usage and set PROFILE_VENV_DIR in paths.env to a JAX 0.12.2 environment (see runs/h200/README.md)." >&2
+    return "${rc}"
+  fi
+  return "${rc}"
+}
+run_profile() {
+  local py="python"
+  if [[ -n "${PROFILE_VENV_DIR:-}" ]]; then
+    py="${PROFILE_VENV_DIR}/bin/python"
+    if [[ ! -x "${py}" ]]; then
+      echo "ERROR: PROFILE_VENV_DIR=${PROFILE_VENV_DIR} has no executable bin/python (see runs/h200/README.md)." >&2
+      return 1
+    fi
+    VIRTUAL_ENV="${PROFILE_VENV_DIR}" PATH="${PROFILE_VENV_DIR}/bin:${PATH}" \
+      run_with_profile_timeout "${py}" runs/h200/tools/operator_profile.py "${OUT_ROOT}"
+    return $?
+  fi
+  run_with_profile_timeout "${py}" runs/h200/tools/operator_profile.py "${OUT_ROOT}"
+}
 # 3D parity audits against EPA's CCTM_CGRID (hours 24 and 48): every CGRID species, particle-number
 # profiles by layer band (edge vs interior), and the sulfur and NOy budgets. Text goes to the eval folder.
 audits() {
@@ -149,7 +176,7 @@ for step in "${STEPS[@]}"; do
       ;;
     7)
       need "${OUT_ROOT}/02_ros3_forward_48h/restart_hour_0015.npz" 2
-      part 07_operator_profile python runs/h200/tools/operator_profile.py "${OUT_ROOT}"
+      part 07_operator_profile run_profile
       ;;
     6)
       need "${OUT_ROOT}/02_ros3_forward_48h/run_summary.json" 2

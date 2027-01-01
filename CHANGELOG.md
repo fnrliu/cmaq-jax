@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Documentation
+
+- Added v1.1.1 `12SE1` benchmark summaries and Atlanta sensitivity figures measured on one NVIDIA GH200 (`docs/results/v1.1.1/`), replacing the archived v1.0.0 Atlanta adjoint figures and summary.
+- Updated `docs/EVALUATION_12SE1.md`, `docs/SENSITIVITY_ATLANTA.md`, `docs/TECHNICAL_DETAILS.md`, `docs/CMAQ_PARITY_OVERVIEW.md`, `docs/USER_GUIDE.md`, and `notebooks/cmaq_jax_12se1_colab.ipynb` with the v1.1.1 GH200 forward (`EBI` and `ROS3`), 23-hour adjoint, 8-hour HVP/DDM/HDDM, and 2-hour AD verification results.
+
+### `runs/h200`
+
+- Set `guardrails.max_vram_gb: 72` in `runs/h200/configs/04_hvp_8h_atlanta.yaml` so 8-hour HVP auto-chunking fits cleanly within memory on larger GPUs.
+- Added optional `PROFILE_VENV_DIR` and `PROFILE_TIMEOUT` (default 45 minutes) to `runs/h200/run_all.sh` and `runs/h200/paths.env.example` so step 7 can run in a separate JAX 0.12.2 environment and fail cleanly instead of hanging under JAX 0.12.1.
+- Added measured GH200 run times to `runs/h200/README.md` alongside setup commands for the step-7 profiling environment.
+
 ## v1.1.1 (2026-12-28)
 
 Over the 48-hour `12SE1` `EBI` benchmark against CMAQ v6.0, surface biases drop from +0.91% to +0.08% for O3, -1.99% to -0.06% for NO2, -0.97% to +0.26% for HNO3, -0.90% to +0.01% for PM2.5, -3.45% to +0.09% for PM2.5 nitrate (R² 0.908 to 0.9998) and -2.74% to -0.24% for PM2.5 ammonium. Forward `EBI` speed on an A100 40 GB improves from 17.0 to 16.2 s per model hour (17.0 min total with compilation, 13.0 GB peak), and a 2-hour daytime `ROS3` adjoint on an A100 80 GB matches central differences within 0.08% for isoprene (±10%) and 0.49% for NOx (±5%). A few wet-deposition and hour-48 aloft biases grew slightly (wet fine nitrate +1.4%, aloft fine NH4 +2.2% and fine Cl +3.8%). See [docs/EVALUATION_12SE1.md](docs/EVALUATION_12SE1.md).
@@ -31,6 +44,8 @@ Over the 48-hour `12SE1` `EBI` benchmark against CMAQ v6.0, surface biases drop 
 - H100, H200, GH200 and B200 GPUs have not been timed with v1.1.1.
 - The 23-hour Atlanta adjoint results in `docs/SENSITIVITY_ATLANTA.md` are still from v1.0.0.
 - One run uses one GPU.
+
+Update, 31 December 2026: the 48-hour ROS3 run, the 23-hour adjoint, and the DDM, HDDM and HVP runs have since been done with v1.1.1 on a GH200. See [docs/EVALUATION_12SE1.md](docs/EVALUATION_12SE1.md).
 
 ## v1.1.0 (2026-12-26)
 

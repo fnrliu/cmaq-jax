@@ -118,8 +118,8 @@ On EPA's 48-hour Southeast US `12SE1` benchmark (280,000 cells at 12 km, 1–2 J
 - Surface `PM10_TOT`: `NMB = +0.01%`, `NME = 0.18%`, `R² = 1.0000`
 - 3D `O3` at hour 48: `NMB = +0.04%`, `NME = 0.17%`, `R² = 1.0000`
 - No non-finite values in 48 hours
-- Speed: `16.2 s/hr` with `EBI` (v1.1.1, A100 40 GB, `13.0 GB` peak); `29.6 s/hr` with `ROS3` (measured with v1.1.0; not re-measured with v1.1.1)
-- Adjoint check (v1.1.1, 2-hour daytime `ROS3`, Atlanta `5 × 5` surface `O3`, one A100 80 GB): matches central differences within `-0.08%` (`ISOP` ±10%), `-0.49%` (`NOx` ±5%) and `-1.74%` (`NOx` ±10%); `42.4 GB` peak, `465 s` per warm backward hour, `0` unfinished `ROS3` cells
+- Speed (48-h `12SE1` forward, `fp64`, v1.1.1): `16.2 s/hr` with `EBI` on one A100 40 GB (`13.0 GB` peak); on one NVIDIA GH200, `9.56 s/hr` with `EBI` (`569 s` total, `13.96 GB` peak) and `17.85 s/hr` with `ROS3` (`963 s` total, `14.13 GB` peak).
+- Adjoint checks (v1.1.1, `ROS3`, `fp64`, Atlanta `5 × 5` surface `O3`): on one NVIDIA GH200, a 23-hour adjoint takes `6567 s` (`43.8 GB` peak) and matches central forward differences within `0.10%` (`NOx ±5%`) and `0.07%` (`ISOP ±10%`); on one A100 80 GB, a 2-hour daytime check takes `465 s` per warm backward hour (`42.4 GB` peak) and matches within `-0.08%` (`ISOP ±10%`), `-0.49%` (`NOx ±5%`) and `-1.74%` (`NOx ±10%`), all with `0` unfinished `ROS3` cells.
 
 See the full parity table, remaining differences, figures, and JSON summaries in [docs/EVALUATION_12SE1.md](EVALUATION_12SE1.md), and the end-to-end workflow and option reference in [docs/USER_GUIDE.md](USER_GUIDE.md).
 

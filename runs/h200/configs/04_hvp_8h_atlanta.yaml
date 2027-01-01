@@ -35,3 +35,4 @@ run:
     ros3_max_steps: 128
   guardrails:
     fail_on_ros3_unfinished: true
+    max_vram_gb: 72                # cap auto-chunking budget so 8-h HVP fits cleanly on 80-96 GB GPUs (peaked at 68.4 GB on GH200); never raises budget on smaller GPUs
