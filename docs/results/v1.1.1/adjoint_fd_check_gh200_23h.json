@@ -1,0 +1,17 @@
+{
+  "objective": {
+    "adjoint_loss": 45.030676573069385,
+    "bruteforce_baseline": 45.030673111305745,
+    "rel_diff": 7.68756746208723e-08
+  },
+  "NOx": {
+    "bruteforce_ppb": 6.679491805196918,
+    "adjoint_ppb": 6.672898700798513,
+    "rel_diff": 0.0009870667695519157
+  },
+  "ISOP": {
+    "bruteforce_ppb": 2.48733034369927,
+    "adjoint_ppb": 2.485510109893284,
+    "rel_diff": 0.0007318021953123148
+  }
+}
