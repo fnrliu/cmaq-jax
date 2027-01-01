@@ -71,8 +71,11 @@ run_with_profile_timeout() {
   local limit="${PROFILE_TIMEOUT:-45m}"
   local rc=0
   timeout -k 30s "${limit}" "$@" || rc=$?
-  if [[ "${rc}" -eq 124 || "${rc}" -eq 137 ]]; then
+  if [[ "${rc}" -eq 124 ]]; then
     echo "ERROR: step 7 (operator profile) timed out after ${limit}. JAX 0.12.1 is known to hang at the start of the profiler trace; set PROFILE_VENV_DIR in paths.env to a JAX 0.12.2 environment (see runs/h200/README.md)." >&2
+    return "${rc}"
+  elif [[ "${rc}" -eq 137 ]]; then
+    echo "ERROR: step 7 (operator profile) was killed (exit 137, SIGKILL), either by the ${limit} time limit (for example, the known JAX 0.12.1 profiler hang) or by running out of memory (OOM). Check memory usage and set PROFILE_VENV_DIR in paths.env to a JAX 0.12.2 environment (see runs/h200/README.md)." >&2
     return "${rc}"
   fi
   return "${rc}"

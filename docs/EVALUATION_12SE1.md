@@ -114,7 +114,7 @@ Remaining differences in the v1.1.1 48-hour `EBI` run (A100 40 GB):
 - **Hour 48 aloft (3D `CGRID`):** upper-layer `NO2` (layers 15–35) R² `0.9180` (`0.918`, NMB `-1.10%`, unchanged from v1.1.0 R² `0.9181`), fine `NH4` (`ANH4J`) `+2.24%` (was `+1.47%`; NME dropped from `4.62%` to `3.50%`), and fine `Cl` (`ACLJ`) `+3.81%` (was `+2.97%`; NME dropped from `7.74%` to `6.06%`).
 
 Additional solver differences in the v1.1.1 48-hour `ROS3` run (one NVIDIA GH200, compared with CMAQ v6.0 `EBI`):
-- **Surface `NO`:** NMB `-9.90%` (NME `10.09%`, R² `0.9928`). The mean difference is `-0.006 ppb` (`0.0508` vs `0.0563 ppb`) and happens at night.
+- **Surface `NO`:** NMB `-9.90%` (NME `10.09%`, R² `0.9928`). The mean difference is `-0.006 ppb` (`0.0508` vs `0.0563 ppb`). The relative bias is largest at night (down to `-90%` in the hourly domain mean), while the absolute difference is present in all hours and peaks around sunrise (about `-0.019 ppb` at hour index 10, 10 UTC).
 - **Surface `N2O5`:** NMB `+7.49%` (NME `8.52%`, R² `0.9899`, mean `0.000236` vs `0.000220 ppb`).
 
 ---

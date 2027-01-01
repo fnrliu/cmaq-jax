@@ -88,17 +88,19 @@ The brute-force runs of steps 3 and 4 cost about as much as the forward runs of 
 
 With the pinned `jax[cuda12]==0.12.1`, step 7 (`07_operator_profile`) hung three times on a GH200 at the start of the profiler trace (0% GPU, no CPU progress). With `jax[cuda12]==0.12.2`, the unmodified step 7 tool finished in under 8 minutes.
 
-To keep steps 0–6 on the pinned `0.12.1` while running step 7 with `0.12.2`, create a second environment and point `PROFILE_VENV_DIR` to it in `runs/h200/paths.env`:
+To keep steps 0–6 on the pinned `0.12.1` while running step 7 with `0.12.2`, create a second environment **outside `OUT_ROOT`** (so `collect.sh` does not scan or pack files from it) and point `PROFILE_VENV_DIR` to it in `runs/h200/paths.env`:
 
 ```bash
+PROFILE_VENV=/path/to/venv_profile   # must be outside OUT_ROOT
+
 # With uv:
-uv venv --python 3.12 "$OUT_ROOT/venv_profile"
-uv pip install --python "$OUT_ROOT/venv_profile/bin/python" -e ".[dev]" "jax[cuda12]==0.12.2"
+uv venv --python 3.12 "$PROFILE_VENV"
+uv pip install --python "$PROFILE_VENV/bin/python" -e ".[dev]" "jax[cuda12]==0.12.2"
 
 # Or with standard venv/pip:
-python3 -m venv "$OUT_ROOT/venv_profile"
-"$OUT_ROOT/venv_profile/bin/pip" install --upgrade pip
-"$OUT_ROOT/venv_profile/bin/pip" install -e ".[dev]" "jax[cuda12]==0.12.2"
+python3 -m venv "$PROFILE_VENV"
+"$PROFILE_VENV/bin/pip" install --upgrade pip
+"$PROFILE_VENV/bin/pip" install -e ".[dev]" "jax[cuda12]==0.12.2"
 ```
 
 Then set in `runs/h200/paths.env`:

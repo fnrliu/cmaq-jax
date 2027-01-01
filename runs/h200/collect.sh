@@ -9,7 +9,7 @@ STAMP="$(date +%Y%m%d_%H%M)"
 TARBALL="${OUT_ROOT}/cmaq_jax_h200_results_${STAMP}.tar.gz"
 LIST="$(mktemp)"
 {
-  find . -path ./xla_cache -prune -o -path '*_ckpt' -prune -o -type f \( \
+  find . \( -path ./xla_cache -o -path '*_ckpt' -o \( -type d -exec test -f '{}/pyvenv.cfg' \; \) \) -prune -o -type f \( \
        -name 'run_summary.json' -o -name 'resolved_config.json' -o -name 'eval_summary.json' \
     -o -name '*_sensitivities.npz' -o -name 'sensitivity_verification.json' \
     -o -name '*.png' -o -name '*.json' -o -name '*.csv' -o -name '*.txt' \
